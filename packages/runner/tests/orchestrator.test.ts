@@ -21746,12 +21746,16 @@ describe("R259: runNamedMutants' probes", () => {
     });
     const handed: string[][] = [];
     const scored: string[] = [];
+    const laneStarted: string[] = [];
+    const laneFinished: string[] = [];
     const res = await runNamedMutants({
       ...fx.cfg,
       emit: [
         ...(fx.cfg.emit ?? []),
         (e) => {
           if (e.type === "mutant-scored") scored.push(e.mutant.mutantId);
+          if (e.type === "mutant-lane-started") laneStarted.push(e.mutantId);
+          if (e.type === "mutant-lane-finished") laneFinished.push(e.mutantId);
         },
       ],
       // A probe's method must have run at the baseline: OVER2 does through M0001's request.
@@ -21781,6 +21785,9 @@ describe("R259: runNamedMutants' probes", () => {
     expect(res.probes?.[0]?.outcome.killingTestRef).toEqual(OVER2);
     // A progress reader counts mutant-scored events: only the two requested mutants emit one.
     expect(scored).toEqual(["M0001", "M0002"]);
+    // Likewise for lane events: a probe (M0002 again, and M0003) puts none on the stream.
+    expect(laneStarted).toEqual(["M0001", "M0002"]);
+    expect(laneFinished).toEqual(["M0001", "M0002"]);
   });
 
   test("a rerun in a session a probe used is not fresh: probe rows stay in the run's store", async () => {

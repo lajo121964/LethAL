@@ -533,6 +533,36 @@ export type RunEventInput =
        * `buildReport` stopped reading a hand-assembled bag, and nothing replaced it until this.
        */
       readonly permissionRefusedTest?: string;
+      /** The lane that ran this mutant (0 on the serial path). Absent for a mutant no lane ran, such as an uncovered one. */
+      readonly lane?: number;
+    }
+  | {
+      /**
+       * A lane began running one mutant. A progress view reads it to show what each lane is on.
+       * A start can stay unpaired: a stop, a budget cut or an error can leave the mutant out. A
+       * reader should therefore clear its lanes on `phase-left` or `session-finished`.
+       */
+      readonly type: "mutant-lane-started";
+      readonly lane: number;
+      readonly mutantId: string;
+      readonly batchIndex: number;
+      /** The manifest entry's `procedureName`, else its `triggerName`; absent when both are empty. */
+      readonly procedureName?: string;
+      readonly codeunitName?: string;
+    }
+  | {
+      /**
+       * A lane finished one mutant. Sent in finishing order, before the ordered commit writes the
+       * mutant's `mutant-scored` line, so it can come earlier than the scored lines of mutants
+       * that were started first. A `mutant-scored` does not always follow: the ordered commit can
+       * drop it after another lane's stop. `durationMs` is the lane's wall time, not the
+       * `durationMs` of `mutant-scored`.
+       */
+      readonly type: "mutant-lane-finished";
+      readonly lane: number;
+      readonly mutantId: string;
+      readonly batchIndex: number;
+      readonly durationMs: number;
     }
   | {
       /**

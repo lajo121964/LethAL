@@ -1629,6 +1629,81 @@
         "permissionRefusedTest": {
           "type": "string"
         },
+        "lane": {
+          "type": "number"
+        },
+        "seq": {
+          "type": "number"
+        },
+        "atMs": {
+          "type": "number"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "lane",
+        "mutantId",
+        "batchIndex",
+        "seq"
+      ],
+      "properties": {
+        "type": {
+          "const": "mutant-lane-started"
+        },
+        "lane": {
+          "type": "number"
+        },
+        "mutantId": {
+          "type": "string"
+        },
+        "batchIndex": {
+          "type": "number"
+        },
+        "procedureName": {
+          "type": "string"
+        },
+        "codeunitName": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "number"
+        },
+        "atMs": {
+          "type": "number"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "lane",
+        "mutantId",
+        "batchIndex",
+        "durationMs",
+        "seq"
+      ],
+      "properties": {
+        "type": {
+          "const": "mutant-lane-finished"
+        },
+        "lane": {
+          "type": "number"
+        },
+        "mutantId": {
+          "type": "string"
+        },
+        "batchIndex": {
+          "type": "number"
+        },
+        "durationMs": {
+          "type": "number"
+        },
         "seq": {
           "type": "number"
         },

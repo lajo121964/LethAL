@@ -44,7 +44,12 @@ const fresh = (): string => {
   mkdirSync(d, { recursive: true });
   return d;
 };
-const test = process.platform === "win32" ? bunTest.skip : bunTest;
+// PR-614: most tests here start bash and bun processes (the wrapper, its advice, guard and sampler), and under a
+// fork-heavy load they outlast bun's 5 s default (12 fork-loop burners on 2 cores: master failed 10-13 tests per run, the
+// R934 order test among them). The budget only bounds a hang; no assertion here reads a time.
+const SPAWN_MS = 60_000;
+const test = (name: string, fn: Parameters<typeof bunTest>[1], ms = SPAWN_MS) =>
+  (process.platform === "win32" ? bunTest.skip : bunTest)(name, fn, ms);
 const PS = parsePs(["PID PPID PGID COMMAND", "1 0 1 init", "100 1 100 bun x.ts"].join("\n"));
 const verdict = (
   held: readonly ("baseapp" | "other" | undefined)[],
@@ -433,9 +438,22 @@ describe("R934 heavy-slot.sh --wait: a FIFO queue", () => {
       return [];
     }
   };
-  const until = async (cond: () => boolean, ms = 8000) => {
+  // PR-614: 30 s (was 8): under load a waiter's bun advice alone can take seconds before its ticket appears.
+  const until = async (cond: () => boolean, ms = 30_000) => {
     for (let t = 0; t < ms && !cond(); t += 25) await Bun.sleep(25);
     return cond();
+  };
+  /**
+   * PR-614: a sequence point, not a guess at time. True once waiter `pid` sleeps between polls: its only
+   * child is `sleep`, so it has finished at least one pass over the queue and the slots, and holds no slot.
+   */
+  const asleep = (pid: number): boolean => {
+    try {
+      const kids = readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim().split(/\s+/);
+      return kids.length === 1 && readFileSync(`/proc/${kids[0]}/comm`, "utf8").trim() === "sleep";
+    } catch {
+      return false;
+    }
   };
 
   test("the order is kept: the older waiter runs first, even when the younger polls faster", async () => {
@@ -451,10 +469,13 @@ describe("R934 heavy-slot.sh --wait: a FIFO queue", () => {
     writeFileSync(join(cg, "memory.current"), `${2 ** 30}\n`);
     writeFileSync(join(cg, "memory.max"), `${64 * 2 ** 30}\n`);
     const order = join(dir, "order");
-    const a = startIn(dir, cg, "0.4", "--wait", "other", "sh", "-c", `echo A >> "${order}"`);
+    // PR-614: A sleeps 3 s between polls and B 0.05 s, and the slot frees only once BOTH sleep (each has made a
+    // pass, so neither holds a slot). Without FIFO, B wakes and takes the slot long before A: "B" comes first.
+    const a = startIn(dir, cg, "3", "--wait", "other", "sh", "-c", `echo A >> "${order}"`);
     expect(await until(() => tickets(dir).length === 1)).toBe(true);
-    const b = startIn(dir, cg, "0.02", "--wait", "other", "sh", "-c", `echo B >> "${order}"`);
+    const b = startIn(dir, cg, "0.05", "--wait", "other", "sh", "-c", `echo B >> "${order}"`);
     expect(await until(() => tickets(dir).length === 2)).toBe(true);
+    expect(await until(() => asleep(a.pid) && asleep(b.pid))).toBe(true);
     process.kill(pids[0] ?? 0, "SIGKILL");
     await a.exited;
     await b.exited;
@@ -493,16 +514,42 @@ describe("R934 heavy-slot.sh --wait: a FIFO queue", () => {
     const dir = fresh();
     const p1 = await holdSlot(dir, 1, "other");
     for (const n of SLOTS.slice(1)) await holdSlot(dir, n, "other"); // every slot held (R-963: SLOTS)
+    // PR-614: a roomy fake cgroup (1 of 64 GiB), so the guard ADMITS the plain caller into the freed slot and only
+    // the queue can refuse it. Without one the count rule refused it beside five held slots, and this test passed
+    // with the queue check removed.
+    const cg = join(dir, "cgroup");
+    mkdirSync(cg);
+    writeFileSync(join(cg, "memory.current"), `${2 ** 30}\n`);
+    writeFileSync(join(cg, "memory.max"), `${64 * 2 ** 30}\n`);
     // The waiter polls every 30 s, so the freed slot stays free while the plain caller tries.
-    const w = start(dir, "30", "--wait", "other", "true");
+    // PR-614: the slot frees only once the waiter sleeps (its first pass is over), never after a guessed 200 ms:
+    // under load the waiter was still mid-pass, took the freed slot, and held it through its guard.
+    const w = startIn(dir, cg, "30", "--wait", "other", "true");
     expect(await until(() => tickets(dir).length === 1)).toBe(true);
-    await Bun.sleep(200);
+    expect(await until(() => asleep(w.pid))).toBe(true);
     process.kill(p1, "SIGKILL");
     expect(await until(() => !slotHeld(dir, 1))).toBe(true);
-    const plain = start(dir, "0.05", "other", "touch", join(dir, "plain"));
+    const plain = startIn(dir, cg, "0.05", "other", "touch", join(dir, "plain"));
     expect(await plain.exited).toBe(75);
     expect(existsSync(join(dir, "plain"))).toBe(false);
     w.kill("SIGKILL");
+  });
+
+  // PR-614: the other direction of the test above, so its 75 is the queue's: with no waiter, the same plain caller
+  // is admitted into the same freed slot under the same cgroup.
+  test("with no waiter, that plain caller takes the freed slot", async () => {
+    const dir = fresh();
+    const p1 = await holdSlot(dir, 1, "other");
+    for (const n of SLOTS.slice(1)) await holdSlot(dir, n, "other");
+    const cg = join(dir, "cgroup");
+    mkdirSync(cg);
+    writeFileSync(join(cg, "memory.current"), `${2 ** 30}\n`);
+    writeFileSync(join(cg, "memory.max"), `${64 * 2 ** 30}\n`);
+    process.kill(p1, "SIGKILL");
+    expect(await until(() => !slotHeld(dir, 1))).toBe(true);
+    const plain = startIn(dir, cg, "0.05", "other", "touch", join(dir, "plain"));
+    expect(await plain.exited).toBe(0);
+    expect(existsSync(join(dir, "plain"))).toBe(true);
   });
 
   // Review: a waiter SIGKILLed whose pid is reused by an unrelated process must not block forever.
@@ -556,7 +603,7 @@ describe("R934 heavy-slot.sh --wait: a FIFO queue", () => {
 
   // R991: a large waiter the memory rule refuses must not be overtaken forever. Injected readings: the
   // container uses 4 of 32 GiB; slot 1 holds a job that declared 12 GiB, so a --peak 20 waiter is
-  // refused (12 + 20 + 4 = 36 > 32) while a --peak gate (2 GiB) caller fits on every rule.
+  // refused (12 + 20 + 4 = 36 > 32) while a --peak 2 (2 GiB) caller fits on every rule.
   describe("R991: a waiter refused for long holds the head", () => {
     // `poll`: the big waiter's poll. Its out-of-turn retry holds a free slot (declaring 20 GiB) for the
     // length of its guard, so where a small caller must race it, it polls every 30 s (R967's cure).
@@ -575,7 +622,8 @@ describe("R934 heavy-slot.sh --wait: a FIFO queue", () => {
       return { dir, cg, p1, w, big, marker: () => join(dir, "heavy-queue", refused() ?? "") };
     };
     const small = (dir: string, cg: string) =>
-      startIn(dir, cg, "0.05", "--peak", "gate", "other", "touch", join(dir, "small"));
+      // PR-426: a 2 GiB job (the small-job size), named by number since the gate preset is 3
+      startIn(dir, cg, "0.05", "--peak", "2", "other", "touch", join(dir, "small"));
 
     test("refused for longer than the limit: a later small job that fits is NOT admitted", async () => {
       // poll 30 s: the waiter does not retry during the small call, so only the queue can refuse it
@@ -714,7 +762,7 @@ describe("R952 (R953) admission by memory", () => {
   });
   test("parsePeak: the four names, a positive number, nothing else", () => {
     expect(["serve", "baseline", "gate", "build", "2.5"].map(parsePeak)).toEqual([
-      8, 12, 2, 3, 2.5,
+      7, 12, 3, 3.5, 2.5,
     ]);
     expect(["0", "-1", "x", "", "toString", "1e3"].map(parsePeak)).toEqual([
       undefined,
@@ -766,7 +814,7 @@ describe("R952 (R953) admission by memory", () => {
     };
     test("a job whose default peak does not fit exits 75 and does not run; --peak gate fits and runs", () => {
       const dir = fresh();
-      const cg = cgroup(21, 32); // 21 + 8 (other's default) + 4 = 33 > 32; 21 + 2 + 4 = 27
+      const cg = cgroup(21, 32); // 21 + 8 (other's default) + 4 = 33 > 32; 21 + 3 + 4 = 28
       const ran = join(dir, "ran");
       const r = run(dir, cg, "other", "touch", ran);
       expect(r.exitCode).toBe(75);
@@ -774,18 +822,18 @@ describe("R952 (R953) admission by memory", () => {
       expect(r.stderr.toString()).toContain("REFUSED (used + peak + reserve = 33.0 > 32.0)");
       const g = run(dir, cg, "--peak", "gate", "other", "sh", "-c", `cat "${dir}/heavy.1.class"`);
       expect(g.exitCode).toBe(0);
-      expect(g.stdout.toString()).toMatch(/^other \d+ 2\n$/);
+      expect(g.stdout.toString()).toMatch(/^other \d+ 3\n$/); // PR-426: the gate preset is 3
     });
     test("a held slot's declared peak counts while its job is young; two capped serve runs fit", async () => {
       const dir = fresh();
       await hold(dir, 1, "other");
       const pid = holders.at(-1);
       if (pid === undefined) throw new Error("no holder");
-      writeFileSync(join(dir, "heavy.1.class"), `other ${pid} 21\n`); // declares 21 GiB, uses ~nothing yet
+      writeFileSync(join(dir, "heavy.1.class"), `other ${pid} 22\n`); // declares 22 GiB, uses ~nothing yet
       const cg = cgroup(3, 32);
-      expect(run(dir, cg, "--peak", "serve", "other", "true").exitCode).toBe(75); // 21 + 8 + 4 = 33
-      expect(run(dir, cg, "--peak", "build", "other", "true").exitCode).toBe(0); // 21 + 1 + 4 = 26
-      // an undeclared held `other` slot reads as its default, 8: a serve run fits beside it (8 + 8 + 4)
+      expect(run(dir, cg, "--peak", "serve", "other", "true").exitCode).toBe(75); // 22 + 7 + 4 = 33
+      expect(run(dir, cg, "--peak", "build", "other", "true").exitCode).toBe(0); // 22 + 3.5 + 4 = 29.5
+      // an undeclared held `other` slot reads as its default, 8: a serve run fits beside it (8 + 7 + 4)
       writeFileSync(join(dir, "heavy.1.class"), `other ${pid}\n`);
       expect(run(dir, cg, "--peak", "serve", "other", "true").exitCode).toBe(0);
     });
@@ -813,7 +861,7 @@ describe("R952 (R953) admission by memory", () => {
         writeFileSync(join(dir, `heavy.${n}.class`), `baseapp ${pid} 2\n`); // small declared peaks
       }
       const ran = join(dir, "ran");
-      const fits = run(dir, cgroup(5, 32), "--peak", "gate", "baseapp", "touch", ran); // 5+2+4, 6+2+4
+      const fits = run(dir, cgroup(5, 32), "--peak", "gate", "baseapp", "touch", ran); // 5+3+4, 6+3+4
       expect(fits.exitCode).toBe(0);
       expect(existsSync(ran)).toBe(true);
       // the same slots on a host with no cgroup limit: the count rule (two jobs with BaseApp) refuses
@@ -846,7 +894,7 @@ describe("R952 (R953) admission by memory", () => {
           dir,
           cgroup(3, 32),
           "--peak",
-          "gate",
+          "2", // PR-426: a 2 GiB (small) job by number; the gate preset is 3, over the allowance
           "other",
           "sh",
           "-c",
@@ -870,7 +918,7 @@ describe("R952 (R953) admission by memory", () => {
       test("used memory does not fit: refused, no ledger line", async () => {
         const dir = fresh();
         await holdDeclared(dir, 1, 27);
-        const g = run(dir, cgroup(27, 32), "--peak", "gate", "other", "true"); // 27 + 2 + 4 = 33
+        const g = run(dir, cgroup(27, 32), "--peak", "2", "other", "true"); // 27 + 2 + 4 = 33
         expect(g.exitCode).toBe(75);
         expect(ledger(dir)).toEqual([]);
       });
@@ -879,7 +927,7 @@ describe("R952 (R953) admission by memory", () => {
         const dir = fresh();
         await holdDeclared(dir, 1, 20);
         await hold(dir, 2, "none"); // counted at the larger default, 12: 20 + 12 + 2 + 4 = 38
-        expect(run(dir, cgroup(3, 32), "--peak", "gate", "other", "true").exitCode).toBe(75);
+        expect(run(dir, cgroup(3, 32), "--peak", "2", "other", "true").exitCode).toBe(75);
         expect(ledger(dir)).toEqual([]);
       });
 
@@ -888,10 +936,10 @@ describe("R952 (R953) admission by memory", () => {
         await holdDeclared(dir, 1, 1, true);
         await holdDeclared(dir, 2, 1, true);
         await holdDeclared(dir, 3, 27); // 27 + 1 + 1 + 2 + 4 = 35 > 32; used 3 + 2 + 4 fits
-        expect(run(dir, cgroup(3, 32), "--peak", "gate", "other", "true").exitCode).toBe(75);
+        expect(run(dir, cgroup(3, 32), "--peak", "2", "other", "true").exitCode).toBe(75);
         const pid2 = holders.at(-2);
         writeFileSync(join(dir, "heavy.2.class"), `other ${pid2} 1\n`); // now only one small job held
-        expect(run(dir, cgroup(3, 32), "--peak", "gate", "other", "true").exitCode).toBe(0);
+        expect(run(dir, cgroup(3, 32), "--peak", "2", "other", "true").exitCode).toBe(0);
         expect(ledger(dir)).toHaveLength(1);
       });
 
@@ -906,7 +954,7 @@ describe("R952 (R953) admission by memory", () => {
 
       test("every admitted job leaves a declared-vs-measured line in heavy-peaks.tsv", () => {
         const dir = fresh();
-        expect(run(dir, cgroup(3, 32), "--peak", "gate", "other", "sleep", "0.5").exitCode).toBe(0);
+        expect(run(dir, cgroup(3, 32), "--peak", "2", "other", "sleep", "0.5").exitCode).toBe(0);
         const lines = readFileSync(join(dir, "heavy-peaks.tsv"), "utf8").trim().split("\n");
         expect(lines).toHaveLength(1);
         const f = lines[0]?.split("\t") ?? [];
@@ -923,7 +971,7 @@ describe("R952 (R953) admission by memory", () => {
         // becomes bun (it removed the class file and the ticket).
         const dir = fresh();
         for (let i = 0; i < 4; i++)
-          expect(run(dir, cgroup(3, 32), "--peak", "gate", "other", "true").exitCode).toBe(0);
+          expect(run(dir, cgroup(3, 32), "--peak", "2", "other", "true").exitCode).toBe(0);
         const lines = readFileSync(join(dir, "heavy-peaks.tsv"), "utf8").trim().split("\n");
         expect(lines).toHaveLength(4);
         for (const l of lines) {
@@ -943,7 +991,7 @@ describe("R952 (R953) admission by memory", () => {
             dir,
             cgroup(3, 32),
             "--peak",
-            "gate",
+            "2",
             "other",
             "sh",
             "-c",
@@ -978,7 +1026,7 @@ describe("R952 (R953) admission by memory", () => {
     });
     test("R960: with no slot held at all, a job whose peak does not fit is still refused", () => {
       const dir = fresh();
-      const r = run(dir, cgroup(25, 32), "--peak", "serve", "other", "true"); // 25 + 8 + 4 = 37
+      const r = run(dir, cgroup(26, 32), "--peak", "serve", "other", "true"); // 26 + 7 + 4 = 37
       expect(r.exitCode).toBe(75);
       expect(r.stderr.toString()).toContain("REFUSED (used + peak + reserve = 37.0 > 32.0)");
     });
@@ -1067,9 +1115,25 @@ describe("PR-179 (R992 ruling) partial counting of held slots", () => {
     maxBytes: 32 * GIB,
     source: "/fake/memory.max",
   });
-  test("build declares 3 GiB, over the small-job allowance", () => {
-    expect(parsePeak("build")).toBe(3);
+  // PR-426 (R992 revisit, kraken's ruling for the owner): v3 gates measured up to 3.06 GiB (PR-424: 21 of 124 above 2).
+  // Red: either definition back at 2, or the two apart.
+  test("gate declares 3 GiB, in heavy-slot.sh's --peak case and in PEAK_GIB alike", () => {
+    expect(parsePeak("gate")).toBe(3);
+    const sh = readFileSync(join(import.meta.dir, "heavy-slot.sh"), "utf8");
+    expect(sh.match(/^\s*gate\) peak=(\d+(?:\.\d+)?) ;;/m)?.[1]).toBe(String(PEAK_GIB.gate));
+  });
+  test("build declares 3.5 GiB, over the small-job allowance", () => {
+    expect(parsePeak("build")).toBe(3.5);
     expect(PEAK_GIB.build).toBeGreaterThan(SMALL_JOB_MAX_GIB);
+  });
+  // PR-582 (owner's yes to PR-580, data /coord/handoff/PR-580/result.md): serve 7, build 3.5. Red: either definition
+  // back at its old value (8, 3), or heavy-slot.sh's case and PEAK_GIB apart.
+  test("serve declares 7 and build 3.5, in heavy-slot.sh's --peak case and in PEAK_GIB alike", () => {
+    expect(PEAK_GIB.serve).toBe(7);
+    expect(PEAK_GIB.build).toBe(3.5);
+    const sh = readFileSync(join(import.meta.dir, "heavy-slot.sh"), "utf8");
+    expect(sh.match(/^\s*serve\) peak=(\d+(?:\.\d+)?) ;;/m)?.[1]).toBe(String(PEAK_GIB.serve));
+    expect(sh.match(/^\s*build\) peak=(\d+(?:\.\d+)?) ;;/m)?.[1]).toBe(String(PEAK_GIB.build));
   });
   test("a reading below 0.8 x declared counts 0.8 x declared; above it, the reading as is", () => {
     expect(countedPeakGiB(12, 3)).toBeCloseTo(9.6);

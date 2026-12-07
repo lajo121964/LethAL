@@ -84,10 +84,15 @@ export function writeSlotClass(
  * daemon at 5,988 MiB plus LethAL and the rest; its baseline 7.8 GB) -> 8; a BaseApp-class v3 run
  * 3.8-5.3 GB, a BaseApp instrumentation job about 10.6 GB -> 12 (R-942's DO baseline reached 30.8 GB
  * and was OOM-killed: such a job declares its own, larger peak and runs under a watchdog); the v3 gate
- * about 2.0 GB -> 2; a module pool build 0.37-0.55 GB -> 1, PR-179: 2.2-3.0 GiB measured -> 3. A job that declares nothing gets its
+ * about 2.0 GB -> 2, PR-426 (R992's revisit, PR-424: 21 of 124 gate jobs measured above 2, up to 3.06 GiB) -> 3; a
+ * module pool build 0.37-0.55 GB -> 1, PR-179: 2.2-3.0 GiB measured -> 3. A job that declares nothing gets its
  * class's default: `other` 8 (a capped serve run), `baseapp` 12.
+ * PR-582 (owner's yes to PR-580, q-20261201T190954-b4af7bd0; data /coord/handoff/PR-580/result.md, heavy-peaks.tsv
+ * 2026-11-14..12-01): serve 8 -> 7 (1,189 jobs declared 8: p95 3.61, max 7.12 GiB, one above 7); build 3 -> 3.5 (18
+ * cargo builds of alrunner-cli measured 3.01-3.18 GiB, none above 3.5). baseline 12 and gate 3 unchanged. The class
+ * defaults above are not presets and stay.
  */
-export const PEAK_GIB = { serve: 8, baseline: 12, gate: 2, build: 3 } as const;
+export const PEAK_GIB = { serve: 7, baseline: 12, gate: 3, build: 3.5 } as const;
 // PR-179 (R992 measurement, 2,060 jobs): a build measured 2.2-3.0 GiB, so it declares 3 (over the
 // small-job allowance's 2 GiB, so it uses the normal checks). A DO single `lethal run` on v3 declares at
 // least 8 GiB and a Base Application Fixed Asset run at least 10 GiB: both went above lower declarations.
@@ -106,6 +111,45 @@ export const SMALL_JOBS_MAX = 2;
 /** R992: the ledger (in the lock folder) of admissions that passed only by the small-job allowance:
  *  time, slot, class, peak GiB, used GiB, held declared peaks GiB, max GiB, the heavy-slot.sh pid. */
 export const SMALL_ADMITS_LEDGER = "heavy-small-admits.tsv";
+/**
+ * R1211 (PR-425): one line per admission event, admission-neutral (a failed write never changes a verdict): `queue` (heavy-slot.sh
+ * takes a --wait ticket) and the guard's `admit`, `small`, `refuse`, `never`, and `count-admit` / `count-refuse` (no cgroup
+ * limit). Columns: UTC, event, who (heavy.<n> or ticket <seq>), class, declared peak GiB, the job's pid (its heavy-slot.sh),
+ * used GiB, used + peak + reserve, the held slots' counted peaks, held + peak + reserve, max GiB. A reading the event does not
+ * have is `-`. A waiter's wait is its `queue` line to its `admit` line (same pid); R992's symptom is a `refuse` whose
+ * used + peak + reserve is under max (memory had room, the declared sum said no).
+ */
+export const EVENTS_LEDGER = "heavy-events.tsv";
+/** R1211: the readings a guard event carries (bytes from the cgroup sample, GiB for peaks). */
+export function eventLine(
+  at: Date,
+  event: string,
+  who: string,
+  cls: string,
+  peakGiB: number,
+  pid: string,
+  sample: { readonly usedBytes: number; readonly maxBytes?: number } | undefined,
+  heldPeaksGiB: readonly number[] | undefined,
+  reserveGiB: number,
+): string {
+  const f = (n: number) => n.toFixed(2);
+  const used = sample === undefined ? undefined : sample.usedBytes / 2 ** 30;
+  const held = heldPeaksGiB?.reduce((s, p) => s + p, 0);
+  const max = sample?.maxBytes === undefined ? undefined : sample.maxBytes / 2 ** 30;
+  return `${[
+    at.toISOString(),
+    event,
+    who,
+    cls,
+    peakGiB,
+    pid,
+    used === undefined ? "-" : f(used),
+    used === undefined ? "-" : f(used + peakGiB + reserveGiB),
+    held === undefined ? "-" : f(held),
+    held === undefined ? "-" : f(held + peakGiB + reserveGiB),
+    max === undefined ? "-" : f(max),
+  ].join("\t")}\n`;
+}
 /** R992: the ledger (in the lock folder) of every admitted heavy job's declared and measured peak. */
 export const PEAKS_LEDGER = "heavy-peaks.tsv";
 
@@ -235,4 +279,54 @@ export function memoryVerdict(
     };
   }
   return { refuse: true, message: `${head} REFUSED (${why} > ${f(max)})` };
+}
+
+/** One held slot as `passVerdict` sees it: its declared peak, its fresh measured RSS, and whether it is a passer. */
+export interface PassSlot {
+  readonly declaredGiB: number;
+  readonly rssGiB: number | undefined;
+  /** Admitted after the head starved (its class file is younger than the starvation). */
+  readonly passer: boolean;
+}
+
+/**
+ * R1259 (PR-522): may a job pass a STARVED queue head (R991)? Only when it cannot delay it, so the head fits once the
+ * slots held before it starved end, under BOTH of the head's own checks:
+ *   - declared: the passers' FULL declared peaks + this job + the head + the reserve <= max;
+ *   - in use: the memory used outside every held slot (used now minus every held slot's fresh RSS, never below 0), plus
+ *     the passers' full declared peaks, plus this job, plus the head, plus the reserve <= max.
+ * Passers count at their full declared peak, never the 0.8 discount, because they may still grow to it. Unknown is not
+ * no: no `memory.max`, a head peak that cannot be read (an old script's empty ticket), or a held slot with no fresh RSS
+ * reading refuses every pass.
+ */
+export function passVerdict(
+  sample: { readonly usedBytes: number; readonly maxBytes?: number } | undefined,
+  held: readonly PassSlot[],
+  peakGiB: number,
+  headPeakGiB: number | undefined,
+  headTicket: string,
+  reserveGiB: number = MEMORY_RESERVE_GIB,
+): { readonly refuse: boolean; readonly message: string } {
+  const no = (why: string) => ({
+    refuse: true,
+    message: `pass: ${why} -> not passing the starved head (ticket ${headTicket})`,
+  });
+  if (sample?.maxBytes === undefined) return no("no memory.max to read");
+  if (headPeakGiB === undefined || !(headPeakGiB > 0)) return no("the head's peak cannot be read");
+  if (held.some((s) => s.rssGiB === undefined))
+    return no(
+      "a held slot has no fresh RSS reading, so the memory used outside the slots is unknown",
+    );
+  const f = (n: number) => n.toFixed(1);
+  const max = sample.maxBytes / GIB;
+  const passers = held.filter((s) => s.passer).reduce((t, s) => t + s.declaredGiB, 0);
+  const heldRss = held.reduce((t, s) => t + (s.rssGiB ?? 0), 0);
+  const outside = Math.max(0, sample.usedBytes / GIB - heldRss);
+  const declared = passers + peakGiB + headPeakGiB + reserveGiB;
+  const inUse = outside + declared;
+  const head = `pass: passers' declared peaks ${f(passers)} (${held.filter((s) => s.passer).length}) + this job ${f(peakGiB)} + the starved head ${f(headPeakGiB)} (ticket ${headTicket}) + reserve ${f(reserveGiB)} = ${f(declared)}; with the ${f(outside)} GiB used outside the slots, ${f(inUse)}; max ${f(max)} GiB ->`;
+  // inUse >= declared (outside >= 0), so this one comparison covers both of the head's checks.
+  return inUse <= max
+    ? { refuse: false, message: `${head} passes (it cannot delay the head)` }
+    : { refuse: true, message: `${head} NOT passing (it would delay the head)` };
 }

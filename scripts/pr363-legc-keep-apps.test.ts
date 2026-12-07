@@ -13,6 +13,7 @@ import {
 import {
   KEEP_SELECTIONS,
   type KeepSelection,
+  checkKeepAppsCompile,
   resolveSelections,
   writeKeepApps,
 } from "./pr363-legc-keep-apps";
@@ -35,7 +36,8 @@ const FULL_APP_SHA256: Readonly<Record<string, string>> = {
   "record-filters": "69fad4adff9a0a49cf54366a2d5a64c48918ca090fddd36801616a79070511dd",
   "dates-formulas": "6a65cf96715c3d02047a59d8925690fb35b10d706f19b3ff80289a8d15b9c107",
   "json-text": "0649a0922166627e88adc80ce2e70c32559e55ef02443ae9440b4af0890153eb",
-  "t10-refusals": "4abcc4bd8b51546a67c4dc1b4d65a3840170b6db0ac55af69ab9d14dc03da30a",
+  // PR-516 (R1251): moved on purpose (was 4abcc4bd8b51…): the Page.Run RecordRef cell goes through a Variant, as BC's alc accepts
+  "t10-refusals": "edb86632363b4fc0486a337b898c85824770d85f67e8986568e07e716daa096e",
   "t12-refusals": "f8e1ace355f5b4e5df749d8a121616203843d4a795ec19e134656b0d4bc7230a",
   "x2-refusals": "91c55ee57dbe697a80591963d8022726e9fe23ce8aafd96f189bb85100c483b9",
   "x3-refusals": "0ef4566f0993242f904d4bf385ef39dc917ae0fa6c41ea369d4a00afa903888c",
@@ -49,6 +51,68 @@ const FULL_APP_SHA256: Readonly<Record<string, string>> = {
   "language-region": "333844813808aa878779a1116f79dea0a0a4c000fa9c85f84191c907cb1f3e51",
   // PR-375: the app bc4 and main-bf3a3e863 ran (the emitted AL equals /coord/handoff/PR-375/bc-check/src)
   "zip-blob": "6a2d30155dd6fee92991184e7c262e1e1a72139fe8e4ef785a6bfe424ab89b0e",
+  // PR-431: the app smoked on edge e5176a9fd (/coord/handoff/PR-431/legc-smoke/)
+  "edge-refusals": "6dd6764b0ad6b67d8e3065c4dddcdad1b6c00feeff6de12e1ad9fa6158ec20a2",
+  // PR-487: the app bc1 and edge-e5176a9fd ran (the emitted AL equals /coord/handoff/PR-487/bc-check/src)
+  "errors-temp": "177c7b36385a73c844a7f61345ba5789558af1184a53257507e6555376e52d88",
+  // PR-488: the app bc1 and edge-e5176a9fd ran (the emitted AL equals /coord/handoff/PR-488/bc-check/src)
+  "numbers-text": "d8795712500ecf537353c67485c72f1c77a20d550eb995be510eeb2b27d683f6",
+  // PR-489: the app bc1 and edge-e5176a9fd ran (the emitted AL equals /coord/handoff/PR-489/bc-check/src)
+  "io-streams": "eec477a3eb97f38e6ba4e42dddb8f1f701257b62d48e79cd910b2ae3669c5dae",
+  // PR-500: the apps edge-e5176a9fd ran (the emitted AL equals /coord/handoff/PR-500/<family>/bc-check/src); both families also ran on bc1, BC 28.4, on 2026-11-28 (PR-500)
+  "errors-temp-2": "d2277abba2a812d1c4c58956f72da6405b40dfe28538c8bded90f388dd00df41",
+  "io-streams-2": "1f26a827dafe00c627dba003a90046a6115fe28771c8e4b7a345f73622f7def4",
+  // PR-523: the apps alc compiled to 0 errors and 0 warnings on 2026-11-29; BC and al-runner runs follow
+  queries: "fa6040cf8a214bccf7f717c5440aceaa2268149dad31067d422173a3c7fa74c1",
+  "report-items": "5f431fa47c76f2f7ec705c2c9fdf1378edcf0ce38cad6ec35935634e307e906b",
+  // PR-524: the apps alc compiled to 0 errors and 0 warnings on 2026-11-29; BC and al-runner runs follow
+  "events-binding": "67f53e5c2ffbf80ff34cdab437f54424b6859c5c681a294b1acb67c882ebd8fa",
+  "interfaces-collections": "cf3e2528831c833585a8c0c70b49a506eefa17d89c9d089febd71f5aa84ca316",
+  // PR-526: the app alc compiled to 0 errors and 0 warnings on 2026-11-29; BC and al-runner runs follow
+  transactions: "ce9b4ee1d1358ff39433c4d7366d5cede3d493dd7a5882c60f1a7ce56a660c09",
+  // PR-527: the app alc compiled to 0 errors and 0 warnings on 2026-11-29; BC and al-runner runs follow
+  "record-ops": "af8800b7878969f39bff54d84e5393ac9c1fab449999220fd53f88054236da8b",
+  // PR-529: the app alc compiled to 0 errors and 0 warnings on 2026-11-29; BC and al-runner runs follow
+  "value-semantics": "d617c4b73d796e174e4923056437d914e2bf7df0a37903f2812d2f4a059a6574",
+  // PR-530: the app alc compiled to 0 errors and 0 warnings on 2026-11-29; BC and al-runner runs follow
+  // PR-531: moved on purpose (was 5f77b3fc87e6…): UI.TwoMsgHandlers' handlers add 1 and 10
+  "test-framework": "b28a46d44debe4afef46775ba6602fef4739d501a503e2c142aa50479b5ed7e5",
+  // PR-533: a new family (no earlier output to equal), pinned at its first emit
+  "c6-refusals": "152b9d6a5e544e6887931e87690079a11aebf31c99c976340acb8bae199e65f3",
+  // PR-548: a new family (no earlier output to equal), pinned at its first emit; alc compiled it to 0 errors and 0 warnings on 2026-11-30
+  // PR-548 fix round: moved on purpose (was 78dcfbbc7499…): Add resets both key fields after Init, and RefsSet's TableId differs from its RecordId's table
+  "followups-1130": "e1338ae70f2ebd7099aa716871c6e6a00fadee3fbe5f67c99a7a5d31da20895f",
+  // PR-607: added with the family (the app al-runner and BC ran on 2026-12-02)
+  // PR-608: 4 cells appended (the app al-runner and BC ran on 2026-12-02, 15:4xZ)
+  // PR-638: 15 NodeXPath cells appended (the app al-runner and BC ran on 2026-12-03)
+  "xml-dom": "d81c9cc56ff8186711c2fa8f52b1448f17a817b368141d3c976ea745aa4e1201",
+  // PR-609: added with the family (the app al-runner and BC ran on 2026-12-02)
+  "hash-guid-recordid": "e069c9dc30b6163b34abb54375d0067a4339bbf0368cea8ccf127065db19c072",
+  // PR-610: added with the family (the app al-runner and BC ran on 2026-12-02)
+  "enums-options": "1e51cdaa125ec5b121668f8d9c40cc8de0abeb954cd17d79782a86c700edf642",
+  // PR-611: added with the family (the app al-runner and BC ran on 2026-12-02)
+  "captions-languages": "f344ac578bd9a127fc6f3bc54e72f871076c0aea0d4007e9d108c7754d850fa1",
+  // PR-612: added with the family (the app al-runner and BC ran on 2026-12-02)
+  "code-keys": "d71c959a8214e103632d91b1b4982395e2a8a83edda0b788baedf73b6389f78a",
+  // PR-616: added with the family (the app al-runner and BC ran on 2026-12-02)
+  "date-keys": "c9dd7bd214ad42e40193f450912727795a0e05d4f4466f470b0475b0fb66b7ca",
+  // PR-637: added with the family (the app al-runner and BC ran on 2026-12-03)
+  "record-views": "404ce2dfcd502f7eebd0e6d58a62a0a73fa01d836f1ab1aa7513b0aba7d3d542",
+  // PR-638: added with the families (the apps al-runner and BC ran on 2026-12-03)
+  "isolated-storage": "acc55ac76fa6207ae646ecb473efb3f71b8727a5bc619f25a138b54ec06cc937",
+  "array-len": "ade78db41e9bc734a9368e42e167a2fb77357b18556b3058f76f6597efba941a",
+  // PR-652: added with the family (the 67-cell app al-runner ran on 2026-12-04, after the Opus review)
+  "notices-write-tx": "93eda5f678227abd35cc00df068dd5ab9b95c32cf3c94d93aa1c69b670d2cf74",
+  // PR-654: added with the family (the 50-cell app before its Opus review; re-pinned if the review changes it)
+  "log-page-xmltext": "79c376329854fc6a28a562c27e3d58006db446d8a19b242eaefd262c7400e73a",
+  // PR-655: added with the family (the 26-cell app after its Opus review: CurDependencies reads Get only past 0)
+  "module-env": "ab1de22574881802b7e0377ed47e30b5b442ec74cd434601d0dea4b648e1ef78",
+  // PR-660: added with the family (49 cells, r2 after its Opus review: no StartSession, English first, more Px and Tf)
+  "assumptions-9625": "391381583aad394706cc4bd7f57aa564febcf8ef3ac6bdea136a03c25a207b34",
+  // PR-687: added with the family (67 cells, after its Opus review; the app bc1 and edge-2dc353892 ran)
+  flowfields: "bee895b03273a4ac0687da86f97c47c30221e5d38f74d72da5f303b0c56392d5",
+  // PR-690: added with the family (79 cells, after its Opus review; the app bc1 and edge-2dc353892 ran)
+  "field-validation": "2d80b493076b82e36c309be0fab87c967c4056ddebbe8daf385cfb5e12fae8cb",
 };
 
 describe("PR-363: emitApp's subset option", () => {
@@ -84,11 +148,11 @@ describe("PR-363: emitApp's subset option", () => {
 
 describe("PR-363: the generator", () => {
   // Red: delete a cell from a family, or edit a selection's state: the selector throws by name.
-  test("every one of the 47 selections names exactly one existing cell; 10 families", () => {
-    expect(KEEP_SELECTIONS).toHaveLength(V3_KEEP_CASES); // 47: the contract checks the manifest against this count
+  test("every one of the 53 selections names exactly one existing cell; 12 families", () => {
+    expect(KEEP_SELECTIONS).toHaveLength(V3_KEEP_CASES); // 53 (PR-619): the contract checks the manifest against this count
     const byFamily = resolveSelections();
     expect(byFamily.size).toBe(V3_KEEP_APP_FAMILIES);
-    expect([...byFamily.values()].reduce((n, v) => n + v.length, 0)).toBe(47);
+    expect([...byFamily.values()].reduce((n, v) => n + v.length, 0)).toBe(53);
   });
 
   test("a missing cell, a missing family and a doubly chosen cell each throw by name", () => {
@@ -112,7 +176,11 @@ describe("PR-363: the generator", () => {
     try {
       const manifest = writeKeepApps(out);
       expect(manifest).toHaveLength(V3_KEEP_APP_FAMILIES);
-      expect(manifest.reduce((n, m) => n + m.cases.length, 0)).toBe(47);
+      expect(manifest.reduce((n, m) => n + m.cases.length, 0)).toBe(53);
+      // PR-533: only c6-refusals' app runs with local dependencies (red: drop `keepLocalDeps` or the manifest spread)
+      expect(manifest.filter((m) => m.localDeps === true).map((m) => m.family)).toEqual([
+        "c6-refusals",
+      ]);
       const ids = new Set<string>();
       for (const m of manifest) {
         const al = readFileSync(join(m.dir, "src", "Cells.al"), "utf8");
@@ -136,6 +204,64 @@ describe("PR-363: the generator", () => {
     } finally {
       rmSync(out, { recursive: true, force: true });
     }
+  });
+});
+
+describe("PR-516 (R1251): the keep apps are AL that BC's alc accepts", () => {
+  const manifest = [
+    { family: "fam-a", dir: "/x/fam-a", cases: [] },
+    { family: "fam-b", dir: "/x/fam-b", cases: [] },
+    { family: "fam-c", dir: "/x/fam-c", cases: [] },
+  ];
+
+  // Red: make checkKeepAppsCompile ignore the compiler's errors, or stop at the first family it refuses.
+  test("a family alc refuses throws, naming every such family and its errors", () => {
+    const seen: string[] = [];
+    const compile = (dir: string) => {
+      seen.push(dir);
+      return dir.endsWith("fam-b") ? [] : [`${dir.slice(-5)}.al(1,1): error AL0133: x`];
+    };
+    expect(() => checkKeepAppsCompile(manifest, compile)).toThrow(
+      "2 keep app(s) are AL that BC's alc refuses (R1251): fam-a: fam-a.al(1,1): error AL0133: x; fam-c: fam-c.al(1,1): error AL0133: x",
+    );
+    expect(seen).toEqual(["/x/fam-a", "/x/fam-b", "/x/fam-c"]);
+  });
+
+  test("every family compiling clean passes", () => {
+    expect(() => checkKeepAppsCompile(manifest, () => [])).not.toThrow();
+  });
+
+  // Red: restore the old cell text `Page.Run(Page::"T10 Page", RR);` (AL0133 on BC 28/29, AL0666 on 27).
+  test("the page-run-recordref cell passes the RecordRef through a Variant", () => {
+    const al = emitApp(FAMILIES["t10-refusals"] ?? ({} as never))["src/Cells.al"] ?? "";
+    expect(al).toContain('V := RR;\n        Page.Run(Page::"T10 Page", V);');
+    expect(al).not.toContain('Page.Run(Page::"T10 Page", RR)');
+  });
+
+  // Red: re-add the retired KeyRef selection: no legal cell reaches its refusal (the legal form answers on al-runner).
+  test("the KeyRef entry no valid AL reaches is not selected", () => {
+    expect(KEEP_SELECTIONS.map(([e]) => e)).not.toContain("keyref-method-never-assigned");
+  });
+
+  // Red: drop the restored selection, or point it at another cell. PR-619 (R1312): BC 28.4 answers this legal cell (false).
+  test("PR-619: the legal ReadFrom cell (an InStream never opened) is the XmlDocument entry's case, under its own id", () => {
+    const f = FAMILIES["t10-refusals"];
+    if (f === undefined) throw new Error("no t10-refusals");
+    const sel = KEEP_SELECTIONS.filter(([e]) => e === "xmldocument-readfrom-not-instream");
+    expect(sel).toEqual([
+      [
+        "xmldocument-readfrom-not-instream",
+        "t10-refusals",
+        "XmlDocument",
+        "ReadFrom",
+        "untouched InStream",
+      ],
+    ]);
+    const i = f.cells.findIndex((c) => c.type === "XmlDocument" && c.method === "ReadFrom");
+    expect(f.cells[i]?.call).toBe("B := XmlDocument.ReadFrom(InS, XD);");
+    expect(f.cells[i]?.vars).toContain("InS: InStream;");
+    const al = emitApp(f, undefined, [i])["src/Cells.al"] ?? "";
+    expect(al).toContain(`codeunit ${BASE_ID + 1 + i} `);
   });
 });
 
@@ -172,7 +298,8 @@ const UNJUDGED: ReadonlyMap<string, string> = new Map([
     `denial-read-system-table denial-read-system-table-writes denial-read-flowfield-system-table
      denial-modify-missing-row saveas-layout-statement saveas-layout-sales-invoice company-open-subscriber-writes
      relation-field-no-dimension-set-entry-dimension-code relation-field-no-sales-invoice-header-ship-to-post-code
-     relation-field-no-sales-invoice-header-dimension-set-id`,
+     relation-field-no-sales-invoice-header-dimension-set-id
+     placeholder-pdf-read-standard-statement placeholder-pdf-read-standard-sales-invoice`,
   ),
   // produced one-shot only: in serve the cell refuses with a text no entry keeps (also two of R1153's 12)
   ...word("serve-text-unkept", "geturl-company-characters geturl-object-type-or-arguments"),
@@ -185,7 +312,10 @@ const UNJUDGED: ReadonlyMap<string, string> = new Map([
   ),
   // the old wording, which no family cell produces on current
   ...word("old-wording-no-cell", "company-table-read company-findset"),
-  // no family cell yet (a later item may add cells)
+  // (PR-431: PR-408's and PR-419's three edge-rewording entries are replaced by rows the edge-refusals cases judge)
+  // no family cell yet (a later item may add cells). PR-411's run-request-page-parameters-no-xml-declaration: the t9/t10
+  // family cells DO give its exact text, but only after a Commit (PR-74 H1); no case measures it inside a write transaction,
+  // where DO reaches it, so it is pinned here rather than judged by that cell (build review 2).
   ...word(
     "no-family-cell-yet",
     `find-empty-set-u8013 find-empty-set-time-zone file-name-got-guid sql-counter-stored
@@ -193,8 +323,15 @@ const UNJUDGED: ReadonlyMap<string, string> = new Map([
      user-windows-sid deleteall-filter-group-1 consistent-filter-group-1 autoformat-expression-procedure
      database-sid-no-user clear-xmlwriteoptions removecookie-last error-errorinfo-not-created
      query-metadata-al-namespace xml-name-empty evaluate-now-date evaluate-now-time evaluate-format-2
-     httpclient-relative-path`,
+     httpclient-relative-path evaluate-boolean-global-language-1044
+     run-request-page-parameters-no-xml-declaration`,
   ),
+  // PR-516 (R1251): only AL that BC's alc refuses reached these refusals (AL0192). PR-619: the XmlDocument entry has a
+  // legal cell again and is judged by its case; the KeyRef entry's legal form answers on al-runner, so it stays here.
+  ...word("no-valid-al-cell", "keyref-method-never-assigned"),
+  // PR-635 amendment 3: no case of its own; leg C's cascade-manual-binding case (B_BindAgain) is judged under it on an
+  // ADR-083 build, and on `current` no row carries ranAfterRefused, so a case of its own would read nothing there.
+  ...word("no-family-cell-yet", "ran-after"),
 ]);
 
 describe("PR-363: every keep entry is judged by a case or pinned with its reason", () => {
@@ -203,14 +340,17 @@ describe("PR-363: every keep entry is judged by a case or pinned with its reason
   const fresh = new Set(KEEP_SELECTIONS.map(([e]) => e));
 
   // Red: add a key to V3_SERVE_SAFE_REFUSALS (or drop a name from UNJUDGED): the three sets no longer cover it.
-  test("SERVE_CASES, the 47 new cases and the pinned map are exactly the keep list, with no overlap", () => {
+  test("SERVE_CASES, the 53 new cases and the pinned map are exactly the keep list, with no overlap", () => {
     const pinned = new Set(UNJUDGED.keys());
-    // a name listed twice would collapse in the Map and fall short; PR-365 added 3 RelationFieldNo rows (BaseApp tables)
-    expect(UNJUDGED.size).toBe(72);
+    // a name listed twice would collapse in the Map and fall short; PR-365 added 3 RelationFieldNo rows (BaseApp tables);
+    // PR-411 the 4 R1205 rows (2 placeholder Pdf reads of BaseApp reports, Evaluate, RunRequestPage); PR-431 removed
+    // PR-408's 2 edge rewordings and PR-419's '1=18' one (now judged by edge-refusals' 4 cases); PR-516 moved 2 retired cases here;
+    // PR-619 took the XmlDocument one back out (judged by its case again); PR-635 added ran-after
+    expect(UNJUDGED.size).toBe(78);
     for (const e of fresh) expect(old.has(e)).toBe(false);
     for (const e of pinned) expect(old.has(e) || fresh.has(e)).toBe(false);
     expect([...old, ...fresh, ...pinned].sort()).toEqual([...all].sort());
-    expect(new Set(KEEP_SELECTIONS.map((s) => s[0])).size).toBe(47);
+    expect(new Set(KEEP_SELECTIONS.map((s) => s[0])).size).toBe(53);
   });
 
   test("the reasons are exactly the spec's categories", () => {
@@ -220,6 +360,7 @@ describe("PR-363: every keep entry is judged by a case or pinned with its reason
         "needs-dependency-or-baseapp",
         "needs-no-client",
         "no-family-cell-yet",
+        "no-valid-al-cell",
         "old-wording-no-cell",
         "r1153-not-kept-today",
         "serve-text-unkept",

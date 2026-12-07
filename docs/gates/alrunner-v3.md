@@ -11,6 +11,40 @@ X (d)'s scratch setup is amended by `docs/superpowers/specs/2026-10-21-r586-alru
 (`al-runner-v3-itest-setup-does-not-compile`). A differing verdict, killing test, note set, refusal set or Sleep
 index size in any leg is a BLOCK.
 
+**A binary with a `dotnet-sidecar/` beside it is never measured as it is (PR-685, R1017).** al-runner loads that
+folder whatever the config says, so the gate's sidecar-free legs and leg ED would run with a sidecar. `current` has one.
+
+**The bare command works on `current` (R1369).** With `LETHAL_ALRUNNER_V3_PATH` unset, and the binary in a build folder
+directly under `/work/tools/al-runner-v3` with a `.gated`, the itest makes a plain copy itself before any leg:
+- It copies `al-runner` into a fresh temp folder and checks the bytes are equal.
+- It sets both variables below in its own process (the processes it starts inherit them; nothing outside the run sees
+  them), and prints one line naming the copy and the folder.
+- It deletes the folder when the process exits, and on SIGINT or SIGTERM when nothing else handles the signal. During a
+  session, LethAL's own graceful stop (R955) handles the signal, and the exit after it deletes the folder. A SIGKILL
+  (an OOM kill, say) leaves the folder in the temp directory.
+
+Anything else with a sidecar beside it is refused by name before any leg, and the refusal prints the exact command, with
+the folder filled in. That covers a `LETHAL_ALRUNNER_V3_PATH` that names it (a path you set is never replaced), a folder
+not directly under the root, and a folder with no `.gated`.
+
+**The route underneath (R1360), for any other build:** gate it through `scripts/al-runner-v3-update.ts` (it runs a plain
+copy), or point `LETHAL_ALRUNNER_V3_PATH` at a copy of the binary in a folder without `dotnet-sidecar/` AND set
+`LETHAL_ALRUNNER_V3_GATED_FROM` to the build folder it was copied from. A copy has no `.gated` of its own, and copying one is not the route: the itest and every session read the source
+folder's `.gated` in place, and only when that folder resolves to a build directly under `/work/tools/al-runner-v3`, the
+copy's sha256 equals that folder's `al-runner`, and the `.gated` names it. A folder elsewhere, a different binary, a
+`.gated` naming another sha256 or version, a missing folder, or one with no `al-runner` or no `.gated` is refused by name
+(`al-runner-v3-ungated-build`), never passed to the gate manifest. The variable applies to every session in the process
+(`lethal run` and `doctor` too), so unset it after the run. Two things this route does not change: a record run is
+still refused (R849: the copy is not `current`), and a session warns that the pinned sidecar is missing (the copy has
+none beside it, which is the point), as on the update script's plain copy. By hand, for `current` (what the itest
+now does itself):
+
+```bash
+d=$(mktemp -d) && cp /work/tools/al-runner-v3/current/al-runner "$d/" &&
+  LETHAL_ALRUNNER_V3_PATH="$d/al-runner" LETHAL_ALRUNNER_V3_GATED_FROM=$(readlink -f /work/tools/al-runner-v3/current) \
+  LETHAL_ITEST_ALRUNNER_V3=1 bun run itest:alrunner-v3; rm -rf "$d"
+```
+
 **The full gate** also sets `LETHAL_ITEST_V3_TABLES=1` (leg T) and `LETHAL_ITEST_V3_CDO=<the CDO checkout at 5f2a71d with its pinned
 `Test/.alpackages`>` (legs D1, D1c). Without them those legs do not run, and since R913 the PASS line says so: `PASS (PARTIAL, not the full
 gate: D1, D1c LETHAL_ITEST_V3_CDO unset; T LETHAL_ITEST_V3_TABLES unset)`. A receipt with that note is not the full gate.
@@ -18,13 +52,94 @@ The leg-by-leg tables live in those pre-commitments and are asserted by the ites
 
 The legs:
 
+- PR-680 (R1327 step 3 prerequisite), leg EM: run by the update script on a PASS only (after leg SC, never on a refresh
+  or a private gate, never changing the outcome) as `timeout <ECHO_MODE_TIMEOUT_S> bun scripts/al-runner-v3-echo-mode-facts.ts
+  --bin <binary> --out <file> --assembly-dir <dir> ... --probe-assembly <name> --probe-type <type>`, on the build WITH its
+  .NET sidecar beside it. It measures DO's shape only: a daemon started with `--dotnet-sidecar <the build's own sidecar
+  dll>` and one `--dotnet-assembly-dir` per folder of the gate's echo-mode entry (`<gate root>/echo-mode.config.json`:
+  `assemblyDirs` and `probeType`; the repo names no path). With no entry, or an empty one, both keys read `unmeasurable`,
+  no daemon is started and nothing is recorded.
+  - R1371: such a pass is not a full pass, and it says so. A leg EM that measured nothing (skipped, refused, failed, or
+    no key matched) writes `echoModeStatus` into `.gated`, a line `<tag>: EM: <why>: not a full pass`, `; EM: <why>` on
+    the pass line, and `; EM: <why> on <tag>` on the script's final line.
+  - R1371 carry: a re-gate whose record already holds EM keys measured under the same inputs (binary sha256, sidecar
+    sha256, config file sha256, the realpath'd folders' sha, the folders' contents as leg EM fingerprints them (hash and
+    file count), and `echoDropCodeSha`, the sha of EM's own code) copies those keys and logs `leg EM carried from the
+    record gated at ...`; no daemon starts. Any input that differs, or is missing, runs leg EM again (about 30 min).
+    `echoDropCodeSha` hashes `EM_CODE_FILES` (in the update script) in both the gate worktree and the update script's
+    own checkout, with the fact list from both. A test pins that every repo import of every listed file is listed too,
+    or exempted by name with a reason. `al-runner-v3-backend.ts` is listed (its row decoder shapes what EM reads; a
+    stale carry would be silent). Its cost: that file changes most days, so a regate after any change to it runs leg EM
+    again, about 30 min. A new binary runs EM anyway.
+  - Making the entry on a fresh gate root: write `<gate root>/echo-mode.config.json` as
+    `{"assemblyDirs": ["<folder>"], "probeType": {"assembly": "Newtonsoft.Json", "type": "Newtonsoft.Json.Linq.JObject"}}`.
+    `<folder>` is the absolute path of a folder holding the BC service tier's .NET assemblies (`Newtonsoft.Json.dll`
+    among them). On server1 it is the folder DO's run configs name in `assemblyProbingPaths`, and PR-680's smoke
+    measured both keys `matches` with it (2026-12-06, edge-2dc353892). The type must be top-level, with a public no-arg
+    constructor (`parseEchoModeConfig` refuses anything else).
+
+  Its readers are PR-442's own AL, renamed mechanically (ids and the name
+  prefix only, pinned by a test), plus one pinned addition: `A_Reader1` reads the selector, round-trips its own resource
+  through `System.AppContext` and resolves the probe type from the folders, reporting `dn=` and `asm=`. It measures whether
+  every entry's selector reads its own resource, and whether any of PR-442's other channels carries: `echo-drop:sidecar`
+  (no stop) and `echo-drop:sidecar+stop` (PR-256's stop groups). There is no plain kind and no `echo-drop:stop`: al-runner
+  starts an embedded .NET helper whenever .NET 8 is reachable (R1351), so a daemon with no sidecar cannot be had, and the
+  sets `{}` and `{stop}` never lift. Invented ids 50810-50829; spec `docs/superpowers/specs/2026-12-05-pr680-echo-drop-modes.md`.
+  First a warm step: one daemon of a COPY of the binary (in `<root>/warm-bin/`, sha256 checked equal to the real binary's,
+  nothing beside it: al-runner loads a `dotnet-sidecar/` beside its binary with no flag, PR-685) with NO sidecar answers one
+  `es` request in the probe's own fresh cache (`ALRUNNER_CACHE`), so al-runner builds its embedded helper there; it counts only when its `es` reads its own nonce, its
+  `base` (`AppContext.BaseDirectory`) is not the passed sidecar's folder, and an `AlDotNetSidecar.dll` exists under
+  `<cache>/dotnet-sidecar/`. Then 12 fresh daemons (replay x mode x run). Each answers the backend's real warm-up request
+  (built by `encodeGroups`), then `ECHO_MODE_REQUESTS` (600) requests: N's plan (no echo, ECHOED, no echo) or P's plan (stop,
+  stop ECHOED, stop, no stop, stop) first, then the plan repeated, every request with FRESH resource names and judged at
+  full strength. One daemon per run, in the production-default cell (`LONG_NO_ECHO_CELL`: login replay off, T-flag),
+  sends no echo after its first plan cycle, so the sample holds the long echo-free run production sends once the drop is
+  on. The probe's echo codeunit lives in its target app next to the selector, as production's does; the first measured
+  request and the first ECHOED request are judged at once (fail fast). Two `es` entries sit first and last of each request, the readers adjacent; each reports its own nonce, its
+  `base` (must be the passed sidecar's folder, after realpath), so the PASSED sidecar is proved positively, request by
+  request. There is no cwd read: al-runner's policy refuses every AL route to the cwd (Directory, File, Path, Environment,
+  AppDomain, Process). Instead the warm cache is `<root>/warm` and each measured daemon k has its OWN cache `<root>/d<k>`,
+  seeded before it starts with a copy of the warm build (sha256 checked), and after it closes that folder must hold a
+  compile cache entry, `dotnet-sidecar/run/` and the copied build with the same sha256, which shows the cache setting
+  reached THAT daemon (a miss or failed copy reads that daemon's key unmeasurable, with the folder's listing as evidence).
+  Stated limit: production shares one cache across a session's daemons; the probe gives each its own; the echo question is
+  asked inside one daemon (owner ruling 2026-12-05). A helper switch inside a request is not seen (stated limit). A key is written to `echoDropFacts` (`.gated` and the ledger row) only when its output entry has
+  `measured: true` and `matches`, with `echoDropSidecarSha`, `echoDropAssemblyDirs` (realpaths in config order; `.gated`
+  ONLY, since the committed ledger row keeps no machine path (R886) and carries `echoDropAssemblyDirsSha`, their
+  newline-joined sha256, instead; a record with no folder list keeps its echoes), `echoDropAssemblyHash`
+  (sha256 of the sorted `folder, relative path, size, mtime` lines; a same-size rewrite that keeps its mtime is not seen),
+  `echoDropAssemblyFiles`, `echoDropRequests` and `echoDropPool` (the 12 measured daemons run 4 at a time, each in its own cache,
+  because 12 in sequence take about 49 minutes; the pool size is provenance, the consumer does not read it). **Leg EM's
+  time:** about 31 min on `current` (edge-2dc353892, 2026-12-05: warm step 12 s, then three pool rounds of 9-11 min), so
+  the update gate's PASS takes that much longer; its child's limit, `ECHO_MODE_TIMEOUT_S`, is 5700 s (3x, a safety bound).
+  A refresh strips all of them, a re-gate replaces them, and an output
+  naming another binary sha256, another sidecar sha256 or another folder list than the gate config's is refused by name.
+  `diverged` prints `al-runner-v3-echo-mode-carry: <key>`. The consumer (the backend) drops a request's echoes only for a
+  PASSED sidecar whose sha256 (re-hashed at each daemon start) is the record's, with the same folder list and listing hash
+  (both computed by the one function the output uses), on a daemon that has served no more than `echoDropRequests`
+  requests (later ones keep their echoes, counted `echoKeptDepth`), and only on the key of its exact set; a stop session's
+  no-stop request needs both keys. Leg C, the itest legs and every frozen figure do not move. The smoke run on `current`
+  still has to record each key's reading, every `es` value, the cache listing and the run time, and set `ECHO_MODE_TIMEOUT_S`.
 - R790/R798: the speculative baseline (the baseline's one-shot calls run while alc proves the batch) is OFF by default and opt-in (`LETHAL_V3_SPECULATE_BASELINE=1`). No leg sets it, so every figure below is the sequential path's; the measured wash is in `docs/roadmap/R790.md`.
 - R762: a normal SESSION may replay a cached, fully passing probe (`.probe-cache-<digest>.json` beside `.gated`),
   keyed by the binary sha256, LethAL's probe code, bcVersion, the packages folder, alc, the cache dir and the `.gated`
   commit. This gate never does: it sets `LETHAL_V3_FRESH_PROBE=1` for every session it starts, and leg C calls
   `runV3ContractProbe` directly, so the figures below are always measured fresh. The update gate runs this gate.
-- C: the contract probe, 36 facts (`runV3ContractProbe`, `V3_LEG_C_FACTS`) of four kinds: 9 defect, 18 contract,
-  1 warn and 8 capability (r9, below; capability since PR-114a). The 8 capability facts
+- C: the contract probe, 53 facts (`runV3ContractProbe`, `V3_LEG_C_FACTS`): 9 defect, 18 contract,
+  1 warn and 8 capability (r9, below; capability since PR-114a), plus the carry fact `batch-sequential-carry`
+  (PR-340), `stop-groups` (PR-342), since PR-442 the 14 `entry-no-cross-*` facts and, since PR-452,
+  `stop-groups-earlier-killer` (PR-256 amendments 6-7, invented ids 50790-50792): one fresh daemon, `testIsolation`
+  test, three requests over a codeunit whose GLOBAL `TestPage` its first test leaves open. It reads `matches` only when
+  the second test fails "The TestPage is already open." in the plain request, is skipped with the stop text naming the
+  first in a stop-grouped one, and passes alone. Gate-only and not a precondition of `alRunnerV3.stopGroups`: a
+  `diverged` never fails the gate and prints `al-runner-v3-stop-groups-earlier-killer-moved`; `unmeasurable` is an
+  `infra-fail`; the reading rides in `batchFacts`. The 14 entry facts
+  (`V3_ENTRY_FACTS`, spec `docs/superpowers/specs/2026-11-25-pr442-entry-no-cross-facts.md`) measure that no state
+  crosses the ENTRIES of one serve request, on two mutant-shaped daemons (login replay off and on) over invented ids
+  50450-50469. They are gate-only like `stop-groups`: a `diverged` never fails the gate, and leg C prints
+  `al-runner-v3-entry-carry: <fact>` (a state crossed) or `al-runner-v3-entry-probe-dead: <fact>` (the probe did not
+  measure: wrong rows, or a positive control that reads the default); `unmeasurable` is an `infra-fail`. The readings
+  ride in the build's record (`batchFacts`). The 8 capability facts
   (`V3_CAPABILITY_FACTS`, spec `docs/superpowers/specs/2026-11-17-pr114a-batching-capability-facts.md`) are what
   baseline batching (PR-114b) will rest on, each one made of 1, 2 or 3 serve requests of LethAL's batch body over its own
   invented app (ids 50700-50779): `batch-no-cross-singleinstance`, `-library-global`, `-row` and `-subscriber` (no state
@@ -129,6 +244,22 @@ The legs:
     echo mismatches 0. Warning set `[]`.
   - It is in `V3_GATE_LEGS`, so `current` cannot move to a build whose serve path breaks the default.
   - On a build with no serve path (alpha.2) it reads "not applicable", as N1E does.
+- ED (PR-679, R1327 step 2; pre-commitment `docs/superpowers/specs/2026-12-05-pr679-echo-drop.md`):
+  - What it runs: S1E's session again with the per-group echo entries dropped. The backend's `echoDropRecord` seam
+    forces condition 1 (the build's record), so every candidate measures the drop; every group is then judged by its
+    entries' `resourcesHash`. It also sets `noEmbeddedHelper` (PR-688, R1351): sandbox-app makes no .NET call, so ED
+    still measures the drop's own path, while no production session drops an echo (al-runner builds and starts its
+    embedded .NET helper whenever .NET 8 is reachable, and no fact measured the drop with it).
+  - Judged against S1E from the same run: per mutant equal (verdict, killingTest, text), 3 / 17 / 6 over 26; no group
+    echo sent; `entriesSent` exactly S1E's less S1E's group echoes; `resourcesHashMismatches`, `hashlessNotRun`, the three
+    fallbacks (cut, batch, kept), the three kept-on-an-unmeasured-path counters and `echoMismatches` all 0; pairs, live, bound checks,
+    warm-ups and the pair-batch counters equal to S1E's. Warning set `[]`.
+  - Every other leg runs `echoDrop: "off"`, so no frozen figure depends on the record of the build being gated.
+    `entries-resources-hash-mismatch` is pre-committed at 0 on every leg.
+  - It is in `V3_GATE_LEGS`. Only a pass with ED `pass` and the receipt's `edMeasured: true` (set after ED's last
+    check) writes `echoDropFacts: {"echo-drop-leg": "matches"}` into `.gated` and the ledger row; without it no
+    session drops an echo. A refresh strips it, and a re-gate replaces it.
+  - When S1E reads "not applicable", so does ED, and it writes no fact.
 - N1S (R763; pre-commitment `docs/superpowers/specs/2026-10-25-r763-n1s-precommitment.md`, master b965aa13):
   - What it runs: N1's names fixture with the `Dot.Step` test cut (a scratch copy; the leg fails closed unless exactly
     one test is cut), first one-shot, then serve-entries. The two are compared per mutant: 44 / 0 / 4 over 48 each (R855; was 33 / 0 / 3 over 36).
@@ -157,6 +288,21 @@ The legs:
     Selector ids 77249/77248/77247 lie inside the target's id range (outside it alc rejects the app and all mutants read `error`).
     First live reading: 15 killed / 3 survived / 104 no-coverage over 122, identical in both sessions; daemon baseline 4 requests for 4 codeunits, 2 sampled.
   - It is a default leg, outside `V3_GATE_LEGS`, as DB and DBI are.
+- DBI-W (PR-707, R1190; pre-commitment `docs/superpowers/specs/2026-11-25-pr434-per-test-baseline-spread.md` r3,
+  outcome 3): two sessions inside leg DBI, run after DBI passes.
+  - What it runs: `fixtures/sandbox-optin` and `-tests` (4 test codeunits of one test each, so 4 codeunit groups;
+    DBI's `sandbox-tests` has one, which never reaches a second daemon) under `--isolate-tests` with the daemon
+    baseline, at `workers` 1 and at `workers` 2. At workers 2 the per-test baseline fill is spread over lane 0's and
+    lane 1's daemons, and every daemon reads lane 0's tree. The lane gates' memory is fixed (1 GiB used of 32 GiB, a
+    64 GiB declared peak), so lane 1 is admitted on every host.
+  - Asserts, self-relative as DBM: per mutant the two sessions agree. Neither drops its daemon baseline. The fill was
+    answered by 1 daemon, then by 2 (`perTestDaemons` counts the daemons that answered). At workers 1: 4 per-test
+    requests and at least one served answer.
+  - Also asserted: `perTestRequests`, `sampledPerTest`, every skip list and `sampledSkipped` agree. `compared` less
+    `laneSampleCompares` agrees, and so does `served` plus `laneSampleCompares` (a lane sample is answered by its
+    fresh process).
+  - Warning sets (`GATE_WARNINGS`, keys `dbiw-1` and `dbiw-2`): dbm-daemon's plus `al-runner-v3-isolate-tests`, and
+    at workers 2 also `al-runner-v3-lanes-started`. Pre-committed, not yet observed live.
 - O1 (R784; pre-commitment `docs/superpowers/specs/2026-10-25-r784-order-probe-leg-precommitment.md`, master 6aa7700c):
   - What it runs: ONE `al-runner serve` daemon takes five requests, each entry one codeunit of
     `fixtures/sandbox-order-tests` (Writer sets, Reader reports): `[R]`, `[W,R]`, `[R,W]`, `[W1,R1,W2,R2,R3]`, then a
@@ -376,6 +522,32 @@ Pre-committed in `docs/superpowers/specs/2026-11-23-pr347-refused-cut-tail-defau
 - **The leg fails by name** (`judgeTailcutLeg`, BEFORE the own-baseline compare), in order: `TC: no PR-250 cut` (TC-off or TC-on read 0 cut entries; it prints T0's evidence), `TC: the tail route did not run` (the stability notice does not name T1, T2, T3, T5, T6 and T7 stable and T4 unstable, or 0 tail alone calls under a mutant), `TC: packing did not run as pre-committed` (PR-393, (a3): TC-on's `packs` is not exactly 2, or `failedPacks` is not 0; `servedFromPack` is recorded only), then any row of the three tables, TC-on differing from TC-alone anywhere but `IsBig` `N >= 5`, and a tail kill without its note.
 - **Warning sets** (PREDICTED, from RC's `[]` and ISO's, never observed): `al-runner-v3/TC-off` `[al-runner-v3-baseline-refused-cut]`; `TC-on` that, `al-runner-v3-refused-cut-tail` and `alone-confirm`; `TC-alone` `[al-runner-v3-isolate-tests]`. A first-run difference is pre-committed in an amendment before the record run.
 - **The flip's side effects:** every default v3 run now carries ` refused-cut-tail` in its lending build and the key `v3RefusedCutTail` in its fingerprint, so rows lent by older builds no longer match and a `--resume` of an older run is refused by name (`refused-cut-tail-resume-refused`, naming `"refusedCutTail": false` as the way to resume it). Per-test, method-isolation and one-shot runs are tagged too, though no cut acts there.
+
+### Leg SR: the shaped-survivor recheck under `auto` (PR-537)
+
+Pre-committed in `docs/superpowers/specs/2026-11-29-pr537-shaped-survivor-recheck.md`, amendment 1. It is a default itest
+leg, after TC, and it is NOT in `V3_GATE_LEGS`. Its baseline, `al-runner-v3.shaped.baseline.json`, is recorded once by
+R332 and R849, equal per mutant to a pre-committed expected file. It was recorded on 2026-11-29 (4 killed, all by
+`B_ValueIsRight`), and the leg refuses to start without it.
+
+- **Why it exists:** under `"isolation": "auto"` a test codeunit whose baseline passes both ways stays on `test`, where
+  its once-per-codeunit setup runs only for its first test (R1269). The recheck re-runs such survivors under `method`.
+  Every fixture that holds a shaped codeunit runs in a leg that sets `"test"` (RC, TC), so without SR no gate exercised it.
+- **No fixture:** the leg WRITES the invented Initialize pair (`SR_FILES` in `itest/alrunner-v3-legs.ts`, PR-534's pair
+  renamed; ids 76200-76299) into its scratch folder, so no `fixtures/` project and no symbol tar is involved. "Shaped Calc":
+  `Compute` returns `Base * 7` with `Base := 6`. "Shaped Pair Tests": `Initialize()` guarded by `IsInitialized`, then
+  `A_SetupRuns` (calls it) and `B_ValueIsRight` (calls it and checks 42).
+  - The sources are pinned by sha256 (`SR_SOURCES_SHA256`); an edit fails the leg by name.
+- **One session:** serve-entries, `"isolation": "auto"`, one worker. The recheck is `v3ShapedRecheckOf`, the CLI's own
+  code, with a nested backend under `method`.
+- **The 4 mutants** of `Compute`: each `survived` in the main pass, then `killed` by `B_ValueIsRight` in the recheck,
+  reproduced, each with `shapedRecheck` naming `Shaped Pair Tests`. `SessionReport.shapedRecheck`: targets 4, killed 4,
+  the nested baseline 2 tests, not skipped. The caveat `shaped-recheck-kills` is present.
+- **The leg fails by name** (`judgeShapedLeg`, BEFORE the own-baseline compare) on the sources' sha256, the mutant count,
+  any row not killed by `B_ValueIsRight` with its mark, the session figures, or the caveat.
+- **Warning set** (amendment 2, observed on the first live run): `al-runner-v3/SR` `[al-runner-v3-test-data-off]`. The
+  main session's one-shot baseline calls print al-runner's notice that the build's demo data is not cached, as legs T
+  and the carry legs do; the pair reads no data.
 
 ## `--workers N` (R766 step b)
 
@@ -723,7 +895,8 @@ Leg T is judged against the committed alpha.2 baseline with the pinned keys over
     "al-runner-v3.multiobject.baseline.json": { "killed": 7, "survived": 1, "no-coverage": 6 },
     "al-runner-v3.wrapped.baseline.json": { "killed": 64, "survived": 39, "no-coverage": 13 },
     "al-runner-v3.recheck.baseline.json": { "killed": 4, "error": 4 },
-    "al-runner-v3.tailcut.baseline.json": { "killed": 10, "survived": 1, "error": 1 }
+    "al-runner-v3.tailcut.baseline.json": { "killed": 10, "survived": 1, "error": 1 },
+    "al-runner-v3.shaped.baseline.json": { "killed": 4 }
   }
 }
 ```

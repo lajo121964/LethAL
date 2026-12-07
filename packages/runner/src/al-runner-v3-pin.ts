@@ -11,7 +11,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { adoptV3Pin, findGatedBuild, newestGatedRelease } from "./al-runner-v3-pins";
 import { homeDir } from "./home";
 
@@ -19,6 +19,8 @@ export const AL_RUNNER_V3_ROOT = "/work/tools/al-runner-v3";
 export const AL_RUNNER_V3_DEFAULT_PATH = `${AL_RUNNER_V3_ROOT}/current/al-runner`;
 /** R814: the hand pin a candidate is judged by; read only in candidate mode. */
 export const V3_PIN_FROM_ENV = "LETHAL_V3_PIN_FROM";
+/** R1360: the gated build folder a plain copy (no `.gated` beside it) was copied from; see `checkGated`. */
+export const V3_GATED_FROM_ENV = "LETHAL_ALRUNNER_V3_GATED_FROM";
 
 /** PR-294: the resolved target of the `current` link, or `undefined` when no link resolves. */
 export function currentV3Build(linkPath: string = AL_RUNNER_V3_DEFAULT_PATH): string | undefined {
@@ -69,6 +71,60 @@ export interface GatedBuild {
   /** PR-117: leg C's capability readings, written only by a gate whose DBM batched and passed.
    *  The build's own record of whether baseline batching is allowed (`baselineBatchingOffReason`). */
   readonly batchFacts?: Readonly<Record<string, string>>;
+  /**
+   * PR-676 (R1327 step 1): the gate-only facts run on this build WITH its .NET sidecar (leg SC, outside leg C), by name.
+   * Written by a candidate's pass or a re-gate of `current`; never inherited. Absent: not measured, which R1327 step 2
+   * must read as "not matches". Never changes how a build gates.
+   */
+  readonly sidecarFacts?: Readonly<Record<string, string>>;
+  /**
+   * PR-676: the git blob sha of al-runner's `.NET` policy file (`crates/al-vm/src/dotnet/policy.txt`) that the
+   * `sidecarFacts` reading was taken under. Step 2 trusts a reading only under the build's own policy. Absent: unknown.
+   */
+  readonly sidecarPolicySha?: string;
+  /**
+   * PR-679 (R1327 step 2): `{ "echo-drop-leg": "matches" }` only when this build's own gate pass ran leg ED and it
+   * passed. Never inherited: a refresh strips it, a re-gate replaces it. Absent: echoes are never dropped.
+   */
+  readonly echoDropFacts?: Readonly<Record<string, string>>;
+  /**
+   * PR-680: the sha256 of the .NET sidecar file leg EM measured the `echo-drop:*` keys under. A session lifts a set that
+   * names the sidecar only when its own sidecar has this sha256. Written with those keys, stripped with them.
+   */
+  readonly echoDropSidecarSha?: string;
+  /**
+   * PR-680 (r5b): what leg EM measured the keys under besides the sidecar: the sorted realpath list of the assembly
+   * folders, their listing hash and file count, and the requests per daemon it measured (the consumer's depth cap). All
+   * four are written with the keys and stripped with them; a session whose folders differ keeps its echoes.
+   */
+  readonly echoDropAssemblyDirs?: readonly string[];
+  readonly echoDropAssemblyHash?: string;
+  /**
+   * PR-680 (S1): sha256 of the ordered realpath list above, one per line joined with "\n". `.gated` carries the list
+   * (a local file); the committed ledger row carries only this sha, never a machine path.
+   */
+  readonly echoDropAssemblyDirsSha?: string;
+  readonly echoDropAssemblyFiles?: number;
+  readonly echoDropRequests?: number;
+  /** PR-680: how many measured daemons leg EM ran at once (provenance; the consumer does not read it). */
+  readonly echoDropPool?: number;
+  /**
+   * PR-680: the gate's echo-mode config file leg EM read: its absolute path and the sha256 of its contents (or the
+   * literal "missing"). Written whenever leg EM RAN, whatever its outcome (also with no keys); stripped on a refresh.
+   */
+  readonly echoDropConfigPath?: string;
+  readonly echoDropConfigSha?: string;
+  /**
+   * R1371: why leg EM measured nothing on the pass that wrote this record (`skipped (...)`, `refused (...)`,
+   * `failed (...)`, or `ran, but no key ...`). Absent: EM recorded keys, or was not wired. Informational: nothing reads
+   * it to decide; it says a pass without EM's keys was not a full pass.
+   */
+  readonly echoModeStatus?: string;
+  /**
+   * R1371: sha256 of the LethAL code leg EM ran (`emCodeSha` in scripts/al-runner-v3-update.ts), written with EM's keys.
+   * One input of EM's carry key: a re-gate carries the keys only when it matches. Absent: the keys never carry.
+   */
+  readonly echoDropCodeSha?: string;
   /** R639 M5: a pass of `--edge-rejudge`: the kept folder its binary came from (no tarball). */
   readonly rejudgedFrom?: string;
   /** R814: the hand pin whose readings this build passed on (a mechanical pin). */
@@ -115,6 +171,71 @@ const batchFactsField = (x: unknown): { batchFacts?: Readonly<Record<string, str
   return b !== undefined ? { batchFacts: b } : {};
 };
 
+/** PR-676: `{ sidecarFacts }` with only the verdicts of `x`, or `{}` when none are left. */
+const sidecarFactsField = (x: unknown): { sidecarFacts?: Readonly<Record<string, string>> } => {
+  const s = warnFactReadings(x);
+  return s !== undefined ? { sidecarFacts: s } : {};
+};
+
+/** PR-679: `{ echoDropFacts }` with only the verdicts of `x`, or `{}` when none are left. */
+const echoDropFactsField = (x: unknown): { echoDropFacts?: Readonly<Record<string, string>> } => {
+  const s = warnFactReadings(x);
+  return s !== undefined ? { echoDropFacts: s } : {};
+};
+
+/** PR-680: `{ echoDropSidecarSha }` when `x` is a 64-hex sha256, else `{}`. */
+const echoDropSidecarShaField = (x: unknown): { echoDropSidecarSha?: string } =>
+  typeof x === "string" && /^[0-9a-f]{64}$/.test(x) ? { echoDropSidecarSha: x } : {};
+
+/** PR-680: a config file's recorded sha256: 64 hex, or the literal "missing" (the file was not there). */
+export const ECHO_CONFIG_SHA = /^(?:[0-9a-f]{64}|missing)$/;
+
+/** PR-680 (r5b): the folder list, listing hash, file count and request depth, each only when well formed. */
+const echoDropAssemblyFields = (
+  from: object,
+): Pick<
+  GatedBuild,
+  | "echoDropAssemblyDirs"
+  | "echoDropAssemblyHash"
+  | "echoDropAssemblyDirsSha"
+  | "echoDropAssemblyFiles"
+  | "echoDropRequests"
+  | "echoDropPool"
+  | "echoDropConfigPath"
+  | "echoDropConfigSha"
+> => {
+  const g = from as Record<string, unknown>;
+  const dirs = g.echoDropAssemblyDirs;
+  const count = (x: unknown): x is number => typeof x === "number" && Number.isInteger(x) && x >= 0;
+  return {
+    ...(Array.isArray(dirs) &&
+    dirs.length > 0 &&
+    dirs.every((d) => typeof d === "string" && d !== "")
+      ? { echoDropAssemblyDirs: dirs as string[] }
+      : {}),
+    ...(typeof g.echoDropAssemblyHash === "string" && /^[0-9a-f]{64}$/.test(g.echoDropAssemblyHash)
+      ? { echoDropAssemblyHash: g.echoDropAssemblyHash }
+      : {}),
+    ...(typeof g.echoDropAssemblyDirsSha === "string" &&
+    /^[0-9a-f]{64}$/.test(g.echoDropAssemblyDirsSha)
+      ? { echoDropAssemblyDirsSha: g.echoDropAssemblyDirsSha }
+      : {}),
+    ...(count(g.echoDropAssemblyFiles) ? { echoDropAssemblyFiles: g.echoDropAssemblyFiles } : {}),
+    ...(count(g.echoDropRequests) ? { echoDropRequests: g.echoDropRequests } : {}),
+    ...(count(g.echoDropPool) && g.echoDropPool >= 1 ? { echoDropPool: g.echoDropPool } : {}),
+    ...(typeof g.echoDropConfigPath === "string" && isAbsolute(g.echoDropConfigPath)
+      ? { echoDropConfigPath: g.echoDropConfigPath }
+      : {}),
+    ...(typeof g.echoDropConfigSha === "string" && ECHO_CONFIG_SHA.test(g.echoDropConfigSha)
+      ? { echoDropConfigSha: g.echoDropConfigSha }
+      : {}),
+  };
+};
+
+/** PR-676: `{ sidecarPolicySha }` when `x` is a 40-hex git blob sha, else `{}`. */
+const sidecarPolicyField = (x: unknown): { sidecarPolicySha?: string } =>
+  typeof x === "string" && /^[0-9a-f]{40}$/.test(x) ? { sidecarPolicySha: x } : {};
+
 /** The binary is not a gated build. Extends `Error` directly. */
 export class AlRunnerV3UngatedBuildError extends Error {
   constructor(detail: string) {
@@ -144,6 +265,7 @@ export function parseGated(text: string, where: string): GatedBuild {
   }
   const warnFacts = warnFactReadings(g.warnFacts);
   const batchFacts = warnFactReadings(g.batchFacts);
+  const sidecarFacts = warnFactReadings(g.sidecarFacts);
   const sc = g.dotnetSidecar as Record<string, unknown> | undefined;
   if (
     g.dotnetSidecar !== undefined &&
@@ -173,6 +295,17 @@ export function parseGated(text: string, where: string): GatedBuild {
     ...(typeof g.gatedAt === "string" ? { gatedAt: g.gatedAt } : {}),
     ...(warnFacts !== undefined ? { warnFacts } : {}),
     ...(batchFacts !== undefined ? { batchFacts } : {}),
+    ...(sidecarFacts !== undefined ? { sidecarFacts } : {}),
+    ...sidecarPolicyField(g.sidecarPolicySha),
+    ...echoDropFactsField(g.echoDropFacts),
+    ...echoDropSidecarShaField(g.echoDropSidecarSha),
+    ...echoDropAssemblyFields(g),
+    ...(typeof g.echoModeStatus === "string" && g.echoModeStatus !== ""
+      ? { echoModeStatus: g.echoModeStatus }
+      : {}),
+    ...(typeof g.echoDropCodeSha === "string" && /^[0-9a-f]{64}$/.test(g.echoDropCodeSha)
+      ? { echoDropCodeSha: g.echoDropCodeSha }
+      : {}),
     ...(typeof g.rejudgedFrom === "string" ? { rejudgedFrom: g.rejudgedFrom } : {}),
     ...(typeof g.readingsFrom === "string" ? { readingsFrom: g.readingsFrom } : {}),
   };
@@ -191,6 +324,15 @@ export async function sha256OfFile(path: string): Promise<string> {
  * read and the measured sha256 is returned with an empty `lethalCommit`; `LETHAL_V3_PIN_FROM` then
  * names the hand pin it is judged by. R814: with no `.gated`, the manifest's release entry for this
  * exact binary stands in for one. A `.gated` that exists always decides.
+ *
+ * R1360: `gatedFrom` (else `LETHAL_ALRUNNER_V3_GATED_FROM`) names the gated build folder a plain copy
+ * was copied from, so the itest can gate `current` through a copy with no `dotnet-sidecar/` beside it
+ * (PR-685). Read only when the copy has no `.gated` of its own, and before the manifest. That folder's
+ * `.gated` is read IN PLACE, never copied: one source of truth. It stands in only when the folder's
+ * `al-runner` has the copy's sha256 AND its `.gated` names that sha256 and version, and only for a
+ * folder that resolves to a build directly under `AL_RUNNER_V3_ROOT` (LethAL's own gated builds), so
+ * the env never vouches for a hand-made folder. Anything else is refused by name, never passed to the
+ * manifest.
  */
 export async function checkGated(
   alRunnerPath: string,
@@ -198,6 +340,10 @@ export async function checkGated(
   opts: {
     readonly candidate?: boolean;
     readonly pinFrom?: string;
+    /** R1360: the gated build folder this binary was copied from (else `V3_GATED_FROM_ENV`). */
+    readonly gatedFrom?: string;
+    /** Tests: the root a `gatedFrom` folder must sit directly under (`AL_RUNNER_V3_ROOT`). */
+    readonly gatedRoot?: string;
     /** Tests: the manifest lookup. */
     readonly findBuild?: typeof findGatedBuild;
   } = {},
@@ -215,6 +361,16 @@ export async function checkGated(
   try {
     text = await readFile(where, "utf8");
   } catch {
+    const from = opts.gatedFrom ?? process.env[V3_GATED_FROM_ENV];
+    if (from !== undefined && from !== "") {
+      const { text: sourceText, where: source } = await gatedOfSource(
+        alRunnerPath,
+        sha,
+        from,
+        opts.gatedRoot ?? AL_RUNNER_V3_ROOT,
+      );
+      return acceptGated(alRunnerPath, version, sha, sourceText, source);
+    }
     const listed = (opts.findBuild ?? findGatedBuild)(version, sha);
     if (listed?.track === "release")
       return {
@@ -224,13 +380,66 @@ export async function checkGated(
         gatedAt: listed.gatedAt,
         ...(listed.warnFacts !== undefined ? { warnFacts: listed.warnFacts } : {}),
         ...batchFactsField(listed.batchFacts),
+        ...sidecarFactsField(listed.sidecarFacts),
+        ...sidecarPolicyField(listed.sidecarPolicySha),
+        ...echoDropFactsField(listed.echoDropFacts),
+        ...echoDropSidecarShaField(listed.echoDropSidecarSha),
+        ...echoDropAssemblyFields(listed),
         readingsFrom: listed.readingsFrom,
         source: "manifest",
       };
     throw new AlRunnerV3UngatedBuildError(
-      `${alRunnerPath} is "${version}" (sha256 ${sha}), which is not a gated build: it has no ${where} and the gate manifest does not list it; only a gated build runs. ${v3InstallHint()}`,
+      `${alRunnerPath} is "${version}" (sha256 ${sha}), which is not a gated build: it has no ${where} and the gate manifest does not list it; only a gated build runs. A byte-identical copy of a gated build can name the folder it was copied from in ${V3_GATED_FROM_ENV}. ${v3InstallHint()}`,
     );
   }
+  return acceptGated(alRunnerPath, version, sha, text, where);
+}
+
+/**
+ * R1360: `from`'s `.gated` text and path, when `from` is a build folder of LethAL's own (resolved, a
+ * direct child of `root`, so the env cannot vouch for a hand-made folder) holding the build
+ * `alRunnerPath` is a byte-identical copy of. Every read uses the resolved folder, so a `current` that
+ * moves meanwhile can only make `acceptGated` refuse.
+ */
+async function gatedOfSource(
+  alRunnerPath: string,
+  sha: string,
+  from: string,
+  root: string,
+): Promise<{ readonly text: string; readonly where: string }> {
+  const refuse = (why: string): never => {
+    throw new AlRunnerV3UngatedBuildError(
+      `${alRunnerPath} has no .gated beside it, and ${V3_GATED_FROM_ENV}=${from} ${why}. Unset ${V3_GATED_FROM_ENV} unless this binary is a copy of that build (R1360)`,
+    );
+  };
+  if (!existsSync(from)) return refuse("does not exist");
+  const folder = realpathSync(from);
+  const rootReal = existsSync(root) ? realpathSync(root) : root;
+  if (dirname(folder) !== rootReal)
+    return refuse(`resolves to ${folder}, which is not a build folder directly under ${rootReal}`);
+  const sourceBin = join(folder, "al-runner");
+  if (!existsSync(sourceBin)) return refuse(`has no al-runner (${sourceBin})`);
+  const sourceSha = await sha256OfFile(sourceBin);
+  if (sourceSha !== sha)
+    return refuse(
+      `holds a different binary: its al-runner has sha256 ${sourceSha}, the copy ${sha}`,
+    );
+  const where = join(folder, ".gated");
+  try {
+    return { text: await readFile(where, "utf8"), where };
+  } catch {
+    return refuse(`has no .gated (${where})`);
+  }
+}
+
+/** The `.gated` at `where` pins exactly this binary: its sha256 and its version line. */
+function acceptGated(
+  alRunnerPath: string,
+  version: string,
+  sha: string,
+  text: string,
+  where: string,
+): GatedBuild {
   const gated = parseGated(text, where);
   if (gated.binarySha256 !== sha) {
     throw new AlRunnerV3UngatedBuildError(

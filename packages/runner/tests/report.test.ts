@@ -226,6 +226,7 @@ describe("Caveat union", () => {
       "stop-hung-sessions": true,
       "stop-answer-400": true,
       resumed: true,
+      "resume-baseline-drift": true,
       "untargeted-triggers": true,
       "attribution-unplaceable": true,
       "platform-artifact-kills": true,
@@ -238,6 +239,8 @@ describe("Caveat union", () => {
       "tests-compiled-out": true,
       "test-symbols-unverified": true,
       "project-symlink-skipped": true,
+      "run-timings-void": true,
+      "run-froze": true,
       "baseline-test-stopped": true,
       "al-runner-v3-serve-default-fallback": true,
       "al-runner-v3-serve-default-fallback-warmup": true,
@@ -246,10 +249,20 @@ describe("Caveat union", () => {
       "nondebuggable-no-coverage": true,
       "withheld-kills": true,
       "isolated-recheck-kills": true,
+      "recheck-budget-exhausted": true,
+      "shaped-recheck-kills": true,
+      "alone-recheck-verdicts": true,
       "workdate-changed": true,
       "survivors-beside-unrun-tests": true,
+      "resumed-across-restart": true,
+      "kill-ledger-off": true,
+      "client-no-coverage": true,
+      "client-mode-risks": true,
+      "client-suite-restore-failed": true,
+      "prune-audit-mismatch": true,
+      "bc-reach-prune-sampled": true,
     };
-    expect(Object.keys(all).length).toBe(39);
+    expect(Object.keys(all).length).toBe(52); // PR-537: + shaped-recheck-kills; PR-538: + alone-recheck-verdicts; PR-584: + run-timings-void; PR-595: + resume-baseline-drift; PR-596: + recheck-budget-exhausted; PR-658: + run-froze; PR-671: + prune-audit-mismatch, + bc-reach-prune-sampled
   });
 });
 
@@ -357,6 +370,117 @@ describe("buildReport: hangCapable travels the site property path (R196)", () =>
     expect(
       buildReport(STATICS, seq([warn("something-else"), ...base])).validity.caveats,
     ).not.toContain("project-symlink-skipped");
+    // PR-584: the same rule for the host suspend log: only `run-timings-void` raises its caveat.
+    expect(
+      buildReport(STATICS, seq([warn("run-timings-void"), ...base])).validity.caveats,
+    ).toContain("run-timings-void");
+    expect(
+      buildReport(STATICS, seq([warn("run-suspend-log"), ...base])).validity.caveats,
+    ).not.toContain("run-timings-void");
+    // PR-658: only `run-froze` raises its caveat; a blind watch never does (it is not a freeze).
+    expect(buildReport(STATICS, seq([warn("run-froze"), ...base])).validity.caveats).toContain(
+      "run-froze",
+    );
+    expect(
+      buildReport(STATICS, seq([warn("run-freeze-watch-blind"), ...base])).validity.caveats,
+    ).not.toContain("run-froze");
+    // PR-596: only the recheck's own budget warning raises its caveat; the recheck's failure warning does not.
+    expect(
+      buildReport(STATICS, seq([warn("recheck-budget-exhausted"), ...base])).validity.caveats,
+    ).toContain("recheck-budget-exhausted");
+    expect(
+      buildReport(STATICS, seq([warn("withheld-recheck-failed"), ...base])).validity.caveats,
+    ).not.toContain("recheck-budget-exhausted");
+  });
+
+  test("PR-595: resume-baseline-drift events fold into resumeBaselineDrift; only a flip raises the caveat", () => {
+    const base: RunEventInput[] = [
+      {
+        type: "mutation-set-generated",
+        siteCount: 0,
+        deployedCount: 0,
+        hangCapableCount: 0,
+        totalFiles: 0,
+        instrumentableFiles: 0,
+        notInstrumentedFiles: [],
+        declarativeSiteFiles: [],
+        preprocExcludedFiles: [],
+        excludedByOnly: 0,
+        excludedByExclude: 0,
+        excludedByOperator: 0,
+      },
+      { type: "baseline-batch-finished", batchIndex: 0, verdicts: [] },
+      { type: "session-finished", elapsedMs: 1 },
+    ];
+    const drift = (o: {
+      batchIndex: number;
+      tests?: {
+        test: string;
+        now: "green" | "not-green";
+        earlier: { runId: number; grade: "green" | "not-green" }[];
+      }[];
+      mutants?: string[];
+      coverageUnknown?: string[];
+      unknownRuns?: number[];
+      chainCut?: boolean;
+    }): RunEventInput => ({
+      type: "resume-baseline-drift",
+      batchIndex: o.batchIndex,
+      tests: o.tests ?? [],
+      mutants: o.mutants ?? [],
+      coverageUnknown: o.coverageUnknown ?? [],
+      unknownRuns: o.unknownRuns ?? [],
+      chainCut: o.chainCut ?? false,
+    });
+    // Two batches merge: tests keep their batch, mutants and runs are unioned and sorted.
+    const r = buildReport(
+      STATICS,
+      seq([
+        drift({
+          batchIndex: 0,
+          tests: [{ test: "T.Pond", now: "not-green", earlier: [{ runId: 2, grade: "green" }] }],
+          mutants: ["M0003", "M0001"],
+          unknownRuns: [1],
+        }),
+        drift({
+          batchIndex: 1,
+          mutants: ["M0002", "M0001"],
+          coverageUnknown: ["T.Wiz"],
+          unknownRuns: [1],
+          chainCut: true,
+        }),
+        ...base,
+      ]),
+    );
+    expect(r.resumeBaselineDrift).toEqual({
+      tests: [
+        {
+          batchIndex: 0,
+          test: "T.Pond",
+          now: "not-green",
+          earlier: [{ runId: 2, grade: "green" }],
+        },
+      ],
+      mutants: ["M0001", "M0002", "M0003"],
+      coverageUnknown: ["T.Wiz"],
+      unknownRuns: [1],
+      chainCut: true,
+    });
+    expect(r.validity.caveats).toContain("resume-baseline-drift");
+    const out = renderConsole(r);
+    expect(out).toContain(
+      "resume baseline drift: 1 test(s) graded differently from an earlier carried run (3 mutant(s) may rest on the other grade; 1 red test(s) with no stored green coverage, their mutants not listed); run(s) 1 stored no baseline to compare (unknown, not unchanged); the resume chain reaches a run stored before PR-595 (earlier runs not compared). See resumeBaselineDrift (R1298).",
+    );
+    // Unknown only: the field and the line, no caveat. No event: neither.
+    const unknown = buildReport(
+      STATICS,
+      seq([drift({ batchIndex: 0, unknownRuns: [4] }), ...base]),
+    );
+    expect(unknown.resumeBaselineDrift?.unknownRuns).toEqual([4]);
+    expect(unknown.validity.caveats).not.toContain("resume-baseline-drift");
+    const none = buildReport(STATICS, seq(base));
+    expect(none.resumeBaselineDrift).toBeUndefined();
+    expect(renderConsole(none)).not.toContain("resume baseline drift");
   });
 
   test("R939: serve-daemon-closed events become v3DaemonCloses and a TIMING sub-line; none, neither", () => {

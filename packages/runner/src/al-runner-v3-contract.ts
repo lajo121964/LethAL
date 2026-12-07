@@ -22,7 +22,7 @@
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { V3_TIMEOUT_MESSAGE, isV3RefusalText } from "./al-runner-rows";
+import { V3_TIMEOUT_MESSAGE, isV3RefusalText, ranAfterRefusedRow } from "./al-runner-rows";
 import {
   AlRunnerServer,
   AlRunnerServerRequestError,
@@ -40,7 +40,7 @@ import {
   v3MissingDependencyStop,
 } from "./al-runner-v3-backend";
 import { baseAppJson, probeV3PredefinedSymbols } from "./al-runner-v3-probe";
-import { v3ChildEnv } from "./al-runner-v3-seed";
+import { v3ChildEnv, v3MutantDaemonEnv } from "./al-runner-v3-seed";
 import { BC_HTTP_HUB_TEXT } from "./al-runner-v3-texts";
 import { AlcCompileError, ArtifactCompiler, type ArtifactIo, defaultArtifactIo } from "./artifact";
 import { monoNow } from "./clock";
@@ -99,9 +99,13 @@ export function isRefusalRow(r: V3Row | undefined): boolean {
   );
 }
 
-/** r9: the exit a call must give for its rows: 1 for any plain fail, else 7 for any notRun, else 0. */
+/**
+ * r9: the exit a call must give for its rows: 1 for any plain fail, else 7 for any notRun, else 0. PR-635: a row
+ * the decoder rewrote from a fail (`ranAfterRefused`) was a plain fail to al-runner.
+ */
 export function impliedExit(rows: readonly V3Row[]): number {
-  if (rows.some((r) => r.status === "fail" && !r.notRun)) return 1;
+  if (rows.some((r) => (r.status === "fail" && !r.notRun) || r.ranAfterRefused !== undefined))
+    return 1;
   return rows.some((r) => r.notRun) ? 7 : 0;
 }
 
@@ -1230,6 +1234,25 @@ const PLAIN_FAIL_TEXT: Readonly<Record<string, string>> = {
  * rule's, so a refused row with NO message is unkept too, and every row of the request is checked,
  * not only the judged ones (an unjudged refused row closes a real warm-up just the same).
  */
+/**
+ * PR-635 (Opus review): a serve line as a live run decodes it (`serveRow` applies the same `ranAfterRefusedRow`), so
+ * the keep judgement sees the withheld kill a live daemon sees. A wrong shape reads as a `wrong-shape` status: a move.
+ */
+export const asLiveRow = (t: ServerTestLine): ServerTestLine => {
+  const { ranAfterRefused, ...rest } = t;
+  const status = t.status;
+  if (status !== "pass" && status !== "fail" && status !== "error") return rest;
+  const after = ranAfterRefusedRow(status, t.message, t.notRun, ranAfterRefused);
+  if (after === undefined) return rest;
+  if (typeof after === "string") return { ...rest, status: `wrong-shape: ${after}` };
+  return {
+    ...rest,
+    status: after.status,
+    notRun: after.notRun,
+    ...(after.message !== undefined ? { message: after.message } : {}),
+  };
+};
+
 const unkeptRefusal = (r: ServerTestLine | undefined): boolean =>
   r !== undefined &&
   r.notRun === true &&
@@ -1249,12 +1272,18 @@ export interface V3KeepApp {
   readonly dir: string;
   /** The entry each test must be refused under, and the serve test name (`Codeunit<id>.<method>`). */
   readonly cases: readonly { readonly entry: string; readonly name: string }[];
+  /**
+   * PR-533: this app's daemon takes `V3ProbeEnv.packagesDir` as its package folder, so every dependency comes from it as in
+   * LethAL's runs (a refusal that holds only then, upstream #9714, does not hang on al-runner's artifact cache). Absent:
+   * no package folder, as before.
+   */
+  readonly localDeps?: true;
 }
 
 /** PR-363: how many family apps the generator pins; fewer in `V3ProbeEnv.keepApps` reads `unmeasurable`. */
-export const V3_KEEP_APP_FAMILIES = 10;
+export const V3_KEEP_APP_FAMILIES = 12; // PR-431: + edge-refusals; PR-533: + c6-refusals
 /** PR-363 (build review L1): how many cases the family apps pin in all; a manifest with another count is `unmeasurable`. */
-export const V3_KEEP_CASES = 47;
+export const V3_KEEP_CASES = 53; // PR-431: + 4 (one per R1214 row); PR-516 (R1251): - 2 (cells BC's alc refuses); PR-533: + 3; PR-619 (R1312): + 1 (xmldocument-readfrom-not-instream, legal AL again)
 
 /** R612: the stop the update gate's serve daemon runs with (leg C's `timeout-classified` N). */
 const SERVE_TEST_TIMEOUT_S = 3;
@@ -1310,7 +1339,7 @@ async function serveKeepReasons(env: V3ProbeEnv, app: string, root: string): Pro
     );
     rows = (
       await server.runTests({ sourcePaths: [app, tests], testIsolation: "test" }, SERVE_DEADLINE_MS)
-    ).tests;
+    ).tests.map(asLiveRow);
   } catch (err) {
     return fact("serve-keep-reasons", "warn", "unmeasurable", expected, String(err));
   } finally {
@@ -1359,7 +1388,14 @@ async function serveKeepReasons(env: V3ProbeEnv, app: string, root: string): Pro
       r.notRun === true &&
       r.status === "error" &&
       r.message !== undefined &&
-      V3_SERVE_SAFE_REFUSALS[entry]?.test(r.message) === true;
+      (V3_SERVE_SAFE_REFUSALS[entry]?.test(r.message) === true ||
+        // PR-635 amendment 3: ADR-083 made R1019's binding cascade a ran-after row, kept under `ran-after`.
+        // Review: as strict as R1019's entry, the exact "already bound" failure.
+        (entry === "cascade-manual-binding" &&
+          V3_SERVE_SAFE_REFUSALS["ran-after"]?.test(r.message) === true &&
+          r.message.endsWith(
+            "this failure is not trusted: The binding of codeunit 50684 was unsuccessful. The codeunit has already been bound.",
+          )));
     // R705: never a negated optional-chain form (r?.x !== ...): no row would read as fine.
     const pm = plainFailOk ? plainFailMessage(r) : undefined;
     const plainFail =
@@ -1391,7 +1427,7 @@ async function serveKeepReasons(env: V3ProbeEnv, app: string, root: string): Pro
     try {
       await fam.start(
         SERVE_DEADLINE_MS,
-        [],
+        app.localDeps === true ? [env.packagesDir] : [],
         SERVE_TEST_TIMEOUT_S,
         env.environment !== undefined ? ["--environment", env.environment] : [],
       );
@@ -1412,11 +1448,12 @@ async function serveKeepReasons(env: V3ProbeEnv, app: string, root: string): Pro
       continue;
     }
     const names = new Set(app.cases.map((c) => c.name));
-    for (const t of res.tests)
+    const famRows = res.tests.map(asLiveRow);
+    for (const t of famRows)
       if (!names.has(t.name) && unkeptRefusal(t))
         unkept.push(`${app.family} (unjudged): UNKEPT ${t.name}: ${t.message ?? "(no message)"}`);
     for (const c of app.cases) {
-      const r = res.tests.find((t) => t.name === c.name);
+      const r = famRows.find((t) => t.name === c.name);
       if (unkeptRefusal(r)) {
         unkept.push(`${app.family} ${c.entry}: UNKEPT ${c.name}: ${r?.message ?? "(no message)"}`);
         continue;
@@ -2207,18 +2244,24 @@ const BATCH_FACTS: readonly BatchFactSpec[] = [
     base: 50770,
     al: batchLaneAl(50770),
     expected:
-      'with strictOrder: true (NOT LethAL\'s body) the reader (50773) is re-run: a first reader row that fails with "store is 0", then a second that passes',
+      "with strictOrder: true (NOT LethAL's body) the reader (50773) sees the writer's state: EITHER it is re-run (a first reader row that fails with \"store is 0\", then a second that passes; before ADR-070 step 3) OR, upstream's sequential walk (ADR-070 step 3: 6a31851380, f479ec6c13, d328ade49f; PR-403), exactly two rows: the writer (50772) passes, then the reader once, passes",
     judge: async (ask) => {
       const batch = await ask({ excludeTests: ["Codeunit50774."], strictOrder: true });
       const r = rowsOf(batch, 50773);
-      return {
-        ok:
-          r.length === 2 &&
-          r[0]?.status === "fail" &&
-          r[0]?.message === "store is 0" &&
-          r[1]?.status === "pass",
-        measured: rowText(batch.rows),
-      };
+      const rerun =
+        r.length === 2 &&
+        r[0]?.status === "fail" &&
+        r[0]?.message === "store is 0" &&
+        r[1]?.status === "pass";
+      // PR-403: the sequential walk; the batch is exactly the writer then the reader, both passing.
+      const [first, second] = batch.rows;
+      const sequential =
+        batch.rows.length === 2 &&
+        first?.name === "Codeunit50772.StoresFive" &&
+        first.status === "pass" &&
+        second?.name === "Codeunit50773.NeedsFive" &&
+        second.status === "pass";
+      return { ok: rerun || sequential, measured: rowText(batch.rows) };
     },
   },
   {
@@ -2512,20 +2555,24 @@ const stopRowText = (a: StopAnswer): string =>
  * is `unmeasurable`. Cases 2 and 3 never change the verdict (PR-256 treats such a skip as no kill and re-runs the ref
  * alone); whether the later test carried the skip text is RECORDED in `measured`.
  */
+/** The one row named `name` in an answer; undefined when there is none, or more than one. */
+const only = (x: StopAnswer, name: string): StopRow | undefined => {
+  const rs = "rows" in x ? x.rows.filter((r) => r.name === name) : [];
+  return rs.length === 1 ? rs[0] : undefined;
+};
+
+/** Is `r` a row the stop skipped (error, notRun, PR-256's pinned text) naming `test` as the earlier failure? */
+const skipNaming = (r: StopRow | undefined, test: string): boolean => {
+  const m =
+    r?.notRun === true && r.status === "error" ? STOP_SKIP_TEXT.exec(r.message ?? "") : null;
+  return m !== null && `Codeunit${m[1]}.${m[2]}` === test;
+};
+
 export function judgeStopGroups(a: {
   readonly stop: StopAnswer;
   readonly follow: StopAnswer;
   readonly guard: StopAnswer;
 }): { readonly verdict: V3ContractVerdict; readonly measured: string } {
-  const only = (x: StopAnswer, name: string): StopRow | undefined => {
-    const rs = "rows" in x ? x.rows.filter((r) => r.name === name) : [];
-    return rs.length === 1 ? rs[0] : undefined;
-  };
-  const skipNaming = (r: StopRow | undefined, test: string): boolean => {
-    const m =
-      r?.notRun === true && r.status === "error" ? STOP_SKIP_TEXT.exec(r.message ?? "") : null;
-    return m !== null && `Codeunit${m[1]}.${m[2]}` === test;
-  };
   const ran = (r: StopRow | undefined): string =>
     r === undefined ? "no row" : STOP_SKIP_TEXT.test(r.message ?? "") ? "SKIPPED" : "ran";
   const timeoutRow = only(a.guard, "Codeunit50784.Spins");
@@ -2544,11 +2591,23 @@ export function judgeStopGroups(a: {
   return { verdict: ok ? "matches" : "diverged", measured };
 }
 
-/** PR-342: the `stop-groups` fact on its own daemon and scratch folder (leg C only). */
-async function stopGroupsFact(env: V3ProbeEnv, root: string): Promise<V3Fact> {
-  const expected =
-    "group a: Codeunit50781.First a plain fail, then 50781.Second and 50782.Other skipped with the pinned text naming it; group b's 50783.Passes passes; a follow-up request on the same daemon answers; after a timeout or a refusal row the later test is recorded (PR-256, #8564)";
-  const dir = join(root, STOP_GROUPS_FACT);
+/**
+ * PR-342 (PR-452: shared with `stop-groups-earlier-killer`): one fresh daemon over the fact's own scratch folder
+ * `root/<fact>`, `testIsolation` test on every request; `run` sends its requests through `ask` and judges them. An
+ * error before or around `run` (scratch IO, the daemon never ready) reads `unmeasurable`.
+ */
+async function stopDaemonFact(
+  env: V3ProbeEnv,
+  root: string,
+  name: string,
+  expected: string,
+  app: { readonly id: string; readonly name: string; readonly idFrom: number },
+  al: string,
+  run: (
+    ask: (body: Record<string, unknown>) => Promise<StopAnswer>,
+  ) => Promise<{ readonly verdict: V3ContractVerdict; readonly measured: string }>,
+): Promise<V3Fact> {
+  const dir = join(root, name);
   const cache = env.cacheDir !== undefined ? { ALRUNNER_CACHE: resolve(env.cacheDir) } : undefined;
   const spawn: ServerSpawnFn = (argv) =>
     (env.serveSpawn ?? defaultServerSpawn)(argv, { cwd: root, env: v3ChildEnv(cache) });
@@ -2557,14 +2616,9 @@ async function stopGroupsFact(env: V3ProbeEnv, root: string): Promise<V3Fact> {
     await mkdir(join(dir, "src"), { recursive: true });
     await writeFile(
       join(dir, "app.json"),
-      baseAppJson({
-        id: "7a1c0e52-5b8e-4d3a-9f60-2c7b8e1d0780",
-        name: "LethAL PR342 stop-groups",
-        idFrom: 50780,
-        idTo: 50789,
-      }),
+      baseAppJson({ id: app.id, name: app.name, idFrom: app.idFrom, idTo: app.idFrom + 9 }),
     );
-    await writeFile(join(dir, "src", "Stop.Codeunit.al"), STOP_GROUPS_AL);
+    await writeFile(join(dir, "src", "Stop.Codeunit.al"), al);
     const s = new AlRunnerServer(absToolPath(env.alRunnerPath), spawn, [], "serve");
     server = s;
     await s.start(
@@ -2593,16 +2647,838 @@ async function stopGroupsFact(env: V3ProbeEnv, root: string): Promise<V3Fact> {
         return { failed: String(err) };
       }
     };
-    const stop = await ask(STOP_GROUPS_REQUESTS.stop);
-    const follow = "failed" in stop ? stop : await ask(STOP_GROUPS_REQUESTS.follow);
-    const guard = "failed" in follow ? follow : await ask(STOP_GROUPS_REQUESTS.guard);
-    const j = judgeStopGroups({ stop, follow, guard });
-    return fact(STOP_GROUPS_FACT, "capability", j.verdict, expected, j.measured);
+    const j = await run(ask);
+    return fact(name, "capability", j.verdict, expected, j.measured);
   } catch (err) {
-    return fact(STOP_GROUPS_FACT, "capability", "unmeasurable", expected, String(err));
+    return fact(name, "capability", "unmeasurable", expected, String(err));
   } finally {
     await server?.close();
   }
+}
+
+/** PR-342: the `stop-groups` fact on its own daemon and scratch folder (leg C only). */
+const stopGroupsFact = (env: V3ProbeEnv, root: string): Promise<V3Fact> =>
+  stopDaemonFact(
+    env,
+    root,
+    STOP_GROUPS_FACT,
+    "group a: Codeunit50781.First a plain fail, then 50781.Second and 50782.Other skipped with the pinned text naming it; group b's 50783.Passes passes; a follow-up request on the same daemon answers; after a timeout or a refusal row the later test is recorded (PR-256, #8564)",
+    { id: "7a1c0e52-5b8e-4d3a-9f60-2c7b8e1d0780", name: "LethAL PR342 stop-groups", idFrom: 50780 },
+    STOP_GROUPS_AL,
+    async (ask) => {
+      const stop = await ask(STOP_GROUPS_REQUESTS.stop);
+      const follow = "failed" in stop ? stop : await ask(STOP_GROUPS_REQUESTS.follow);
+      const guard = "failed" in follow ? follow : await ask(STOP_GROUPS_REQUESTS.guard);
+      return judgeStopGroups({ stop, follow, guard });
+    },
+  );
+
+/**
+ * PR-452 (PR-256 amendments 6 and 7): the leg-C fact behind amendment 7's form (a), a `killingTest` move from the
+ * TestPage cascade. GATE-ONLY like `stop-groups`, and NOT a precondition of `alRunnerV3.stopGroups` (the flag reads
+ * `stop-groups` alone); a `diverged` prints `al-runner-v3-stop-groups-earlier-killer-moved` and never fails the gate.
+ */
+export const STOP_EARLIER_KILLER_FACT = "stop-groups-earlier-killer";
+
+/** PR-452: the cascade text a later test of the same codeunit fails with while a global TestPage is still open (measured on `current`). */
+export const TESTPAGE_OPEN_TEXT = "The TestPage is already open.";
+
+/** PR-452: the probe's invented AL, ids 50790-50799. The `TestPage` is a codeunit GLOBAL; test order is declaration order. */
+const STOP_EARLIER_KILLER_AL = `table 50790 "Earlier Killer Rec"
+{
+    fields
+    {
+        field(1; Code; Code[20]) { }
+    }
+    keys
+    {
+        key(PK; Code) { Clustered = true; }
+    }
+}
+
+page 50791 "Earlier Killer Card"
+{
+    PageType = Card;
+    SourceTable = "Earlier Killer Rec";
+
+    layout
+    {
+        area(Content)
+        {
+            field(Code; Rec.Code) { }
+        }
+    }
+}
+
+codeunit 50792 "Earlier Killer Tests"
+{
+    Subtype = Test;
+
+    var
+        Card: TestPage "Earlier Killer Card";
+
+    [Test]
+    procedure LeavesPageOpen()
+    begin
+        Card.OpenNew();
+        Error('A fails before Close');
+    end;
+
+    [Test]
+    procedure ReadsField()
+    begin
+        Card.OpenNew();
+        Card.Code.SetValue('B');
+        if Card.Code.Value() <> 'B' then
+            Error('B: Code is %1', Card.Code.Value());
+        Card.Close();
+    end;
+}
+`;
+
+/** PR-452: test A and test B, by their row names. */
+export const EARLIER_KILLER_A = "Codeunit50792.LeavesPageOpen";
+export const EARLIER_KILLER_B = "Codeunit50792.ReadsField";
+
+/** PR-452: the three requests, in the order they go to ONE daemon (amendment 7: kept on one daemon). */
+export const STOP_EARLIER_KILLER_REQUESTS = {
+  /** (a) plain, the whole codeunit. */
+  plain: { entries: [{ id: "p", test: "Codeunit50792." }] },
+  /** (b) one stop group holding the codeunit (PR-342's request shape). */
+  stop: {
+    stopAfterFirstFailure: true,
+    entries: [{ id: "s", test: "Codeunit50792.", stopGroup: "g" }],
+  },
+  /** (c) B alone: `runSelectedOnly`, the entry's `test` naming B exactly. */
+  alone: { runSelectedOnly: true, entries: [{ id: "b", test: EARLIER_KILLER_B }] },
+} as const;
+
+/**
+ * PR-452: the `stop-groups-earlier-killer` verdict. `matches` only when ALL hold:
+ * (a) plain: A a plain fail, and B a plain fail with exactly `TESTPAGE_OPEN_TEXT`;
+ * (b) stop: A a plain fail, and B skipped (error, notRun) with `STOP_SKIP_TEXT` naming A;
+ * (c) alone: B is the only row, and it passes.
+ * A request the build refuses is `diverged`; no answer to any is `unmeasurable`.
+ */
+export function judgeStopEarlierKiller(a: {
+  readonly plain: StopAnswer;
+  readonly stop: StopAnswer;
+  readonly alone: StopAnswer;
+}): { readonly verdict: V3ContractVerdict; readonly measured: string } {
+  const measured = `plain: ${stopRowText(a.plain)}; stop: ${stopRowText(a.stop)}; alone: ${stopRowText(a.alone)}`;
+  if ("failed" in a.plain || "failed" in a.stop || "failed" in a.alone)
+    return { verdict: "unmeasurable", measured };
+  const plainFail = (x: StopAnswer, name: string): StopRow | undefined => {
+    const r = only(x, name);
+    return r?.status === "fail" && !r.notRun ? r : undefined;
+  };
+  const ok =
+    plainFail(a.plain, EARLIER_KILLER_A) !== undefined &&
+    plainFail(a.plain, EARLIER_KILLER_B)?.message === TESTPAGE_OPEN_TEXT &&
+    plainFail(a.stop, EARLIER_KILLER_A) !== undefined &&
+    skipNaming(only(a.stop, EARLIER_KILLER_B), EARLIER_KILLER_A) &&
+    "rows" in a.alone &&
+    a.alone.rows.length === 1 &&
+    only(a.alone, EARLIER_KILLER_B)?.status === "pass" &&
+    only(a.alone, EARLIER_KILLER_B)?.notRun === false;
+  return { verdict: ok ? "matches" : "diverged", measured };
+}
+
+/** PR-452: the `stop-groups-earlier-killer` fact: ONE fresh daemon, three requests (leg C only). */
+export const stopEarlierKillerFact = (env: V3ProbeEnv, root: string): Promise<V3Fact> =>
+  stopDaemonFact(
+    env,
+    root,
+    STOP_EARLIER_KILLER_FACT,
+    `a codeunit-global TestPage left open by ${EARLIER_KILLER_A} (fails before Close): plain, ${EARLIER_KILLER_B} fails "${TESTPAGE_OPEN_TEXT}"; stop-grouped, it is skipped with the pinned text naming ${EARLIER_KILLER_A}; alone, it passes (PR-256 amendments 6-7)`,
+    {
+      id: "7a1c0e52-5b8e-4d3a-9f60-2c7b8e1d0790",
+      name: "LethAL PR452 earlier-killer",
+      idFrom: 50790,
+    },
+    STOP_EARLIER_KILLER_AL,
+    async (ask) => {
+      const plain = await ask(STOP_EARLIER_KILLER_REQUESTS.plain);
+      const stop = "failed" in plain ? plain : await ask(STOP_EARLIER_KILLER_REQUESTS.stop);
+      const alone = "failed" in stop ? stop : await ask(STOP_EARLIER_KILLER_REQUESTS.alone);
+      return judgeStopEarlierKiller({ plain, stop, alone });
+    },
+  );
+
+/**
+ * PR-442: the leg-C facts that no state crosses the ENTRIES of one serve request (what R1221's C1 and R1220's echo drop
+ * need). GATE-ONLY in effect, like `stop-groups`: they sit outside `V3_CAPABILITY_FACTS`, a `diverged` never fails the
+ * gate, and the build's record (`batchFacts`) carries the readings for the consumers. Live channels (their positive
+ * control must carry, or the probe is dead) first, then the rollback channels (clean across entries is all that is asked).
+ */
+export const V3_ENTRY_FACTS = [
+  "entry-no-cross-selector-cache",
+  "entry-no-cross-singleinstance",
+  "entry-no-cross-test-singleinstance",
+  "entry-no-cross-codeunit-global",
+  "entry-no-cross-library-global",
+  "entry-no-cross-workdate",
+  "entry-no-cross-globallanguage",
+  "entry-no-cross-temp-table",
+  "entry-no-cross-manual-subscriber",
+  "entry-no-cross-static-subscriber",
+  "entry-no-cross-rows",
+  "entry-no-cross-isolatedstorage",
+  "entry-no-cross-numbersequence",
+  "entry-no-cross-lasterror",
+] as const;
+
+/** The reader message's `key=value` key of each fact, and whether its positive control is live. */
+export const ENTRY_CHANNELS: Readonly<
+  Record<(typeof V3_ENTRY_FACTS)[number], { readonly key: string; readonly live: boolean }>
+> = {
+  "entry-no-cross-selector-cache": { key: "selector", live: true },
+  "entry-no-cross-singleinstance": { key: "appSI", live: true },
+  "entry-no-cross-test-singleinstance": { key: "testSI", live: true },
+  "entry-no-cross-codeunit-global": { key: "global", live: true },
+  "entry-no-cross-library-global": { key: "lib", live: true },
+  "entry-no-cross-workdate": { key: "workdate", live: true },
+  "entry-no-cross-globallanguage": { key: "language", live: true },
+  "entry-no-cross-temp-table": { key: "temp", live: true },
+  "entry-no-cross-manual-subscriber": { key: "manual", live: true },
+  "entry-no-cross-static-subscriber": { key: "static", live: true },
+  "entry-no-cross-rows": { key: "rows", live: false },
+  "entry-no-cross-isolatedstorage": { key: "iso", live: false },
+  "entry-no-cross-numbersequence": { key: "seq", live: false },
+  "entry-no-cross-lasterror": { key: "lasterr", live: false },
+};
+
+/** The measured text of a `diverged` entry fact starts with one of these; the gate prints the code that fits. */
+export const ENTRY_CARRY_PREFIX = "carry:";
+export const ENTRY_DEAD_PREFIX = "dead probe:";
+
+/**
+ * PR-442's invented AL, ids 50450-50469 (free in this file, the fixtures and the other probes): the TARGET app
+ * (ids 50450-50459: the selector, shaped like `emitResourceSelector`, and the app-side state) and the TESTS app
+ * (ids 50460-50469: a test-side SingleInstance and the test codeunit 50460). Test order: A_Reader1, B_Writer, C_Reader2.
+ * Readers ALWAYS fail with `MEASURED` and every channel's value (`key=value` pairs the judge parses).
+ */
+export const ENTRY_TARGET_AL = `codeunit 50450 "P442 Selector"
+{
+    SingleInstance = true;
+
+    var
+        Loaded: Boolean;
+        ActiveId: Text;
+
+    procedure Current(): Text
+    begin
+        if not Loaded then begin
+            ActiveId := NavApp.GetResourceAsText('active-mutant.txt', TextEncoding::UTF8);
+            Loaded := true;
+        end;
+        exit(ActiveId);
+    end;
+
+    procedure Fresh(): Text
+    begin
+        exit(NavApp.GetResourceAsText('active-mutant.txt', TextEncoding::UTF8));
+    end;
+}
+
+table 50452 "P442 Buf"
+{
+    fields
+    {
+        field(1; "Entry No."; Integer) { }
+    }
+    keys
+    {
+        key(PK; "Entry No.") { Clustered = true; }
+    }
+}
+
+codeunit 50451 "P442 SI State"
+{
+    SingleInstance = true;
+
+    var
+        Value: Integer;
+        TempBuf: Record "P442 Buf" temporary;
+        Sub: Codeunit "P442 Manual Sub";
+
+    procedure SetValue(V: Integer)
+    begin
+        Value := V;
+    end;
+
+    procedure GetValue(): Integer
+    begin
+        exit(Value);
+    end;
+
+    procedure AddTemp(N: Integer)
+    begin
+        TempBuf.Init();
+        TempBuf."Entry No." := N;
+        TempBuf.Insert();
+    end;
+
+    procedure CountTemp(): Integer
+    begin
+        exit(TempBuf.Count());
+    end;
+
+    procedure BindSub()
+    begin
+        BindSubscription(Sub);
+    end;
+}
+
+codeunit 50453 "P442 Events"
+{
+    [IntegrationEvent(false, false)]
+    procedure OnPing(var Hits: Integer)
+    begin
+    end;
+
+    procedure Ping(): Integer
+    var
+        Hits: Integer;
+    begin
+        OnPing(Hits);
+        exit(Hits);
+    end;
+}
+
+codeunit 50454 "P442 Manual Sub"
+{
+    EventSubscriberInstance = Manual;
+
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::"P442 Events", 'OnPing', '', false, false)]
+    local procedure HandlePing(var Hits: Integer)
+    begin
+        Hits += 1;
+    end;
+}
+
+codeunit 50456 "P442 Static SI Sub"
+{
+    SingleInstance = true;
+    EventSubscriberInstance = StaticAutomatic;
+
+    var
+        Seen: Integer;
+
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::"P442 Events", 'OnPing', '', false, false)]
+    local procedure CountPing(var Hits: Integer)
+    begin
+        Seen += 1;
+    end;
+
+    procedure GetSeen(): Integer
+    begin
+        exit(Seen);
+    end;
+}
+
+codeunit 50455 "P442 Lib"
+{
+    var
+        Stored: Integer;
+
+    procedure SetStored(V: Integer)
+    begin
+        Stored := V;
+    end;
+
+    procedure GetStored(): Integer
+    begin
+        exit(Stored);
+    end;
+}
+
+codeunit 50457 "P442 Stores"
+{
+    procedure InsertRow(N: Integer)
+    var
+        Buf: Record "P442 Buf";
+    begin
+        Buf.Init();
+        Buf."Entry No." := N;
+        Buf.Insert();
+    end;
+
+    procedure CountRows(): Integer
+    var
+        Buf: Record "P442 Buf";
+    begin
+        exit(Buf.Count());
+    end;
+
+    procedure SetIso()
+    begin
+        IsolatedStorage.Set('P442', 'written', DataScope::Module);
+    end;
+
+    procedure HasIso(): Boolean
+    begin
+        exit(IsolatedStorage.Contains('P442', DataScope::Module));
+    end;
+
+    procedure InsertSeq()
+    begin
+        if not NumberSequence.Exists('P442Seq') then
+            NumberSequence.Insert('P442Seq', 100, 1);
+    end;
+
+    procedure HasSeq(): Boolean
+    begin
+        exit(NumberSequence.Exists('P442Seq'));
+    end;
+}
+`;
+
+export const ENTRY_TESTS_AL = `codeunit 50461 "P442 Test SI"
+{
+    SingleInstance = true;
+
+    var
+        Value: Integer;
+
+    procedure SetValue(V: Integer)
+    begin
+        Value := V;
+    end;
+
+    procedure GetValue(): Integer
+    begin
+        exit(Value);
+    end;
+}
+
+codeunit 50460 "P442 Entry Tests"
+{
+    Subtype = Test;
+
+    var
+        GlobalInt: Integer;
+        Lib: Codeunit "P442 Lib";
+
+    [Test]
+    procedure A_Reader1()
+    begin
+        Report();
+    end;
+
+    [Test]
+    procedure B_Writer()
+    var
+        Selector: Codeunit "P442 Selector";
+        AppSI: Codeunit "P442 SI State";
+        TestSI: Codeunit "P442 Test SI";
+        Stores: Codeunit "P442 Stores";
+        Events: Codeunit "P442 Events";
+        Seen: Text;
+        Hits: Integer;
+    begin
+        Seen := Selector.Current();
+        AppSI.SetValue(7);
+        TestSI.SetValue(8);
+        GlobalInt := 9;
+        Lib.SetStored(5);
+        WorkDate(DMY2Date(1, 1, 2031));
+        GlobalLanguage(1030);
+        AppSI.AddTemp(1);
+        AppSI.BindSub();
+        Stores.InsertRow(1);
+        Stores.SetIso();
+        Stores.InsertSeq();
+        Hits := Events.Ping();
+        asserterror Error('P442-WRITER-ERROR');
+    end;
+
+    [Test]
+    procedure C_Reader2()
+    begin
+        Report();
+    end;
+
+    local procedure Report()
+    var
+        Selector: Codeunit "P442 Selector";
+        AppSI: Codeunit "P442 SI State";
+        TestSI: Codeunit "P442 Test SI";
+        Stores: Codeunit "P442 Stores";
+        Events: Codeunit "P442 Events";
+        StaticSub: Codeunit "P442 Static SI Sub";
+        LastErr: Text;
+        StaticSeen: Integer;
+        Part1: Text;
+        Part2: Text;
+    begin
+        LastErr := GetLastErrorText();
+        StaticSeen := StaticSub.GetSeen();
+        Part1 := StrSubstNo('MEASURED lasterr=[%1] selector=%2 fresh=%3 appSI=%4 testSI=%5 global=%6 lib=%7 workdate=%8',
+            LastErr, Selector.Current(), Selector.Fresh(), AppSI.GetValue(), TestSI.GetValue(), GlobalInt, Lib.GetStored(),
+            Format(WorkDate(), 0, 9));
+        Part2 := StrSubstNo(' language=%1 temp=%2 static=%3 manual=%4 rows=%5 iso=%6 seq=%7',
+            GlobalLanguage(), AppSI.CountTemp(), StaticSeen, Events.Ping(), Stores.CountRows(), Stores.HasIso(),
+            Stores.HasSeq());
+        Error(Part1 + Part2);
+    end;
+}
+`;
+
+const ENTRY_TARGET_ID = "5b6a2c1e-4f3d-4e8a-9c21-442000000011";
+const ENTRY_TARGET_APP_JSON = JSON.stringify({
+  id: ENTRY_TARGET_ID,
+  name: "PR442 Entry Probe Target",
+  publisher: "LethAL",
+  version: "1.0.0.0",
+  idRanges: [{ from: 50450, to: 50459 }],
+  resourceFolders: ["Res"],
+  runtime: "17.0",
+  platform: "28.0.0.0",
+  application: null,
+});
+const ENTRY_TESTS_APP_JSON = JSON.stringify({
+  id: "5b6a2c1e-4f3d-4e8a-9c21-442000000012",
+  name: "PR442 Entry Probe Tests",
+  publisher: "LethAL",
+  version: "1.0.0.0",
+  dependencies: [
+    {
+      id: ENTRY_TARGET_ID,
+      name: "PR442 Entry Probe Target",
+      publisher: "LethAL",
+      version: "1.0.0.0",
+    },
+  ],
+  idRanges: [{ from: 50460, to: 50469 }],
+  runtime: "17.0",
+  platform: "28.0.0.0",
+  application: null,
+});
+
+export type EntryMode = "T-flag" | "T-plain" | "C-method";
+export const ENTRY_MODES: readonly EntryMode[] = ["T-flag", "T-plain", "C-method"];
+
+const ENTRY_CU = "Codeunit50460";
+export const ENTRY_RESOURCE = "active-mutant.txt";
+/** The resource LethAL sends each entry. */
+export const ENTRY_SENT: Readonly<Record<string, string>> = {
+  e0: "MUT-Z",
+  e1: "MUT-A",
+  e2: "MUT-B",
+};
+
+/** The rows a request must stream, in order: `[entry, method, status]`. */
+const ENTRY_EXPECTED_ROWS: Readonly<
+  Record<EntryMode, readonly (readonly [string, string, string])[]>
+> = {
+  "T-flag": [
+    ["e1", "A_Reader1", "fail"],
+    ["e1", "B_Writer", "pass"],
+    ["e1", "C_Reader2", "fail"],
+    ["e2", "A_Reader1", "fail"],
+  ],
+  "T-plain": [
+    ["e1", "A_Reader1", "fail"],
+    ["e1", "B_Writer", "pass"],
+    ["e1", "C_Reader2", "fail"],
+    ["e2", "A_Reader1", "fail"],
+  ],
+  "C-method": [
+    ["e0", "A_Reader1", "fail"],
+    ["e0", "B_Writer", "pass"],
+    ["e0", "C_Reader2", "fail"],
+    ["e1", "B_Writer", "pass"],
+    ["e2", "A_Reader1", "fail"],
+  ],
+};
+
+/** PR-442: the three request bodies (probe v2's): whole-codeunit entries with LethAL's `excludeTests` cut; no coverage. */
+export function entryRequestBody(
+  mode: EntryMode,
+  roots: readonly string[],
+  cu: string = ENTRY_CU,
+): Record<string, unknown> {
+  const res = (id: string) => ({ [ENTRY_RESOURCE]: ENTRY_SENT[id] });
+  const cut = [`${cu}.B_Writer`, `${cu}.C_Reader2`];
+  const base = { command: "runTests", sourcePaths: [...roots] };
+  const tEntries = [
+    { id: "e1", resources: res("e1"), test: `${cu}.` },
+    { id: "e2", resources: res("e2"), test: `${cu}.`, excludeTests: cut },
+  ];
+  if (mode === "T-flag")
+    return { ...base, testIsolation: "test", runSelectedOnly: true, entries: tEntries };
+  if (mode === "T-plain") return { ...base, testIsolation: "test", entries: tEntries };
+  return {
+    ...base,
+    testIsolation: "codeunit",
+    runSelectedOnly: true,
+    entries: [
+      { id: "e0", resources: res("e0"), test: `${cu}.` },
+      { id: "e1", resources: res("e1"), test: `${cu}.B_Writer` },
+      { id: "e2", resources: res("e2"), test: `${cu}.A_Reader1` },
+    ],
+  };
+}
+
+export interface EntryRow {
+  readonly entry: string;
+  readonly name: string;
+  readonly status: string;
+  readonly message: string | undefined;
+}
+export type EntryAnswer = { readonly rows: readonly EntryRow[] } | { readonly failed: string };
+export interface EntryRun {
+  readonly replay: boolean;
+  readonly mode: EntryMode;
+  readonly answer: EntryAnswer;
+}
+
+/** `key=value` pairs of a reader message; a value is `[...]` or a run of non-space characters. */
+export function parseReaderMessage(m: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const x of (m ?? "").matchAll(/(\w+)=(\[[^\]]*\]|\S+)/g)) {
+    const [, k, v] = x;
+    if (k !== undefined && v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+export interface EntryReading {
+  readonly problem?: string;
+  readonly def: Record<string, string>;
+  readonly ctrl: Record<string, string>;
+  readonly e2: Record<string, string>;
+  readonly ctrlEntry: string;
+}
+
+/**
+ * One run's rows against the expected ones (count, entry ids, names, statuses, order); the three readers' values.
+ * `cu`: the probe's test codeunit (PR-676's sidecar fact uses its own, with the same three methods).
+ */
+export function readEntryRun(
+  mode: EntryMode,
+  rows: readonly EntryRow[],
+  cu: string = ENTRY_CU,
+): EntryReading {
+  const want = ENTRY_EXPECTED_ROWS[mode];
+  const got = rows.map((r) => `${r.entry}:${r.name.replace(`${cu}.`, "")}=${r.status}`);
+  const wanted = want.map(([e, n, s]) => `${e}:${n}=${s}`);
+  const empty = { def: {}, ctrl: {}, e2: {}, ctrlEntry: "" };
+  if (got.length !== wanted.length || got.some((g, i) => g !== wanted[i]))
+    return {
+      ...empty,
+      problem: `rows are not the expected ones (got ${got.join(" ") || "none"}; expected ${wanted.join(" ")})`,
+    };
+  const [first, , third] = rows;
+  const last = rows[rows.length - 1];
+  if (first === undefined || third === undefined || last === undefined) return empty;
+  return {
+    def: parseReaderMessage(first.message),
+    ctrl: parseReaderMessage(third.message),
+    e2: parseReaderMessage(last.message),
+    ctrlEntry: first.entry,
+  };
+}
+
+/** The first reader's literal default of a channel: a dirty state before the probe must not read as "clean". */
+export function isCleanDefault(key: string, v: string): boolean {
+  if (key === "lasterr") return v === "[]";
+  if (key === "language") return v === "1033";
+  if (key === "workdate") return v !== "2031-01-01";
+  if (key === "iso" || key === "seq") return !["Yes", "Ja", "true"].includes(v);
+  return v === "0";
+}
+
+/**
+ * PR-442: the 14 `entry-no-cross-*` verdicts from the six answers (three modes, login replay off and on). A channel
+ * `matches` only when in ALL six runs: the rows are the expected ones; e2's reader value equals the channel's default
+ * (the first reader's value in the run's own first entry, so a date or a localized boolean needs no literal; for the
+ * selector, both `selector` and `fresh` equal the resource sent to e2); and, for a live channel, the positive control
+ * (the first entry's last reader, after the writer) does NOT read the default. A cross-entry value is `diverged`
+ * ("carry:"); a dead probe (wrong rows, a control that reads the default) is `diverged` ("dead probe:"); a run with no
+ * answer, or a missing run, is `unmeasurable`.
+ */
+export function judgeEntryFacts(runs: readonly EntryRun[]): V3Fact[] {
+  const labelOf = (r: { replay: boolean; mode: EntryMode }): string =>
+    `replay=${r.replay ? 1 : 0} ${r.mode}`;
+  const missing: string[] = [];
+  const readings: { label: string; r: EntryReading }[] = [];
+  for (const replay of [false, true])
+    for (const mode of ENTRY_MODES) {
+      const label = labelOf({ replay, mode });
+      const run = runs.find((x) => x.replay === replay && x.mode === mode);
+      if (run === undefined) missing.push(`${label}: no run`);
+      else if ("failed" in run.answer) missing.push(`${label}: ${run.answer.failed.slice(0, 200)}`);
+      else readings.push({ label, r: readEntryRun(mode, run.answer.rows) });
+    }
+  return V3_ENTRY_FACTS.map((name) => {
+    const { key, live } = ENTRY_CHANNELS[name];
+    const expected = `${key} of the channel does not cross entries of one serve request: e2's reader reads the default, in all six runs (T-flag, T-plain, C-method; login replay off and on)${live ? "; the positive control reads another value" : ""}`;
+    if (missing.length > 0)
+      return fact(name, "capability", "unmeasurable", expected, `no answer: ${missing.join("; ")}`);
+    const carry: string[] = [];
+    const dead: string[] = [];
+    const seen: string[] = [];
+    for (const { label, r } of readings) {
+      if (r.problem !== undefined) {
+        dead.push(`${label}: ${r.problem}`);
+        continue;
+      }
+      const sentCtrl = ENTRY_SENT[r.ctrlEntry];
+      if (name === "entry-no-cross-selector-cache") {
+        const [sel, fresh] = [r.e2.selector, r.e2.fresh];
+        seen.push(
+          `${label}: e2 selector=${sel} fresh=${fresh} (sent ${ENTRY_SENT.e2}), control ${r.ctrl.selector}`,
+        );
+        if (sel === undefined || fresh === undefined)
+          dead.push(`${label}: the e2 reader does not report selector and fresh`);
+        else if (sel !== ENTRY_SENT.e2 || fresh !== ENTRY_SENT.e2) carry.push(label);
+        if (r.def.selector !== sentCtrl || r.ctrl.selector !== sentCtrl)
+          dead.push(
+            `${label}: the first entry's readers do not read the resource sent to it (${sentCtrl})`,
+          );
+        continue;
+      }
+      const [d, e, c] = [r.def[key], r.e2[key], r.ctrl[key]];
+      seen.push(`${label}: e2 ${key}=${e} (default ${d}), control ${c}`);
+      if (d === undefined || e === undefined || c === undefined)
+        dead.push(`${label}: the readers do not report ${key}`);
+      else if (!isCleanDefault(key, d))
+        dead.push(`${label}: the first reader's ${key}=${d} is not the clean default`);
+      // workdate: a carry only when e2 reads the WRITTEN value (the control's), never merely another date (midnight).
+      else if (key === "workdate" ? e === c : e !== d) carry.push(label);
+      else if (live && c === d) dead.push(`${label}: the control reads the default ${d}`);
+    }
+    const text = seen.join("; ");
+    if (carry.length > 0)
+      return fact(
+        name,
+        "capability",
+        "diverged",
+        expected,
+        `${ENTRY_CARRY_PREFIX} ${carry.join(", ")}: ${text}`,
+      );
+    if (dead.length > 0)
+      return fact(
+        name,
+        "capability",
+        "diverged",
+        expected,
+        `${ENTRY_DEAD_PREFIX} ${dead.join("; ")}; ${text}`,
+      );
+    return fact(name, "capability", "matches", expected, text);
+  });
+}
+
+/** PR-442: the entry facts, on two serve daemons (login replay off, on), each on the three modes. The apps are written under `root` (the probe's scratch folder, also the daemons' cwd). */
+async function entryFacts(env: V3ProbeEnv, root: string): Promise<V3Fact[]> {
+  const { runs } = await runEntryProbe(env, root, "entry-no-cross", ENTRY_CU, {
+    targetAppJson: ENTRY_TARGET_APP_JSON,
+    targetAl: ENTRY_TARGET_AL,
+    testsAppJson: ENTRY_TESTS_APP_JSON,
+    testsAl: ENTRY_TESTS_AL,
+  });
+  return judgeEntryFacts(runs);
+}
+
+/** The two apps of an entry probe: a target with the `active-mutant.txt` resource folder, and its tests. */
+export interface EntryProbeApps {
+  readonly targetAppJson: string;
+  readonly targetAl: string;
+  readonly testsAppJson: string;
+  readonly testsAl: string;
+}
+
+/**
+ * PR-442's run loop, shared with PR-676's sidecar fact: the apps written under `<root>/<dirName>`, then two serve daemons
+ * (login replay off, on), each on the three modes, with the request bodies of `entryRequestBody(mode, roots, cu)`. Never
+ * throws: a run with no answer is `{ failed }`. `summaries`: each answered run's entry summaries, in run order.
+ */
+export async function runEntryProbe(
+  env: V3ProbeEnv,
+  root: string,
+  dirName: string,
+  cu: string,
+  apps: EntryProbeApps,
+): Promise<{
+  readonly runs: EntryRun[];
+  readonly summaries: (readonly Record<string, unknown>[])[];
+}> {
+  const dir = join(root, dirName);
+  const app = join(dir, "app");
+  const tests = join(dir, "tests");
+  const runs: EntryRun[] = [];
+  const summaries: (readonly Record<string, unknown>[])[] = [];
+  try {
+    await mkdir(join(app, "src"), { recursive: true });
+    await mkdir(join(app, "Res"), { recursive: true });
+    await mkdir(join(tests, "src"), { recursive: true });
+    await writeFile(join(app, "app.json"), apps.targetAppJson);
+    await writeFile(join(app, "src", "Probe.al"), apps.targetAl);
+    await writeFile(join(app, "Res", ENTRY_RESOURCE), "NONE");
+    await writeFile(join(tests, "app.json"), apps.testsAppJson);
+    await writeFile(join(tests, "src", "ProbeTests.al"), apps.testsAl);
+  } catch (err) {
+    for (const replay of [false, true])
+      for (const mode of ENTRY_MODES) runs.push({ replay, mode, answer: { failed: String(err) } });
+    return { runs, summaries };
+  }
+  const cache = env.cacheDir !== undefined ? { ALRUNNER_CACHE: resolve(env.cacheDir) } : undefined;
+  for (const replay of [false, true]) {
+    const spawn: ServerSpawnFn = (argv) =>
+      (env.serveSpawn ?? defaultServerSpawn)(argv, {
+        cwd: root,
+        env: v3MutantDaemonEnv(cache, replay),
+      });
+    const server = new AlRunnerServer(absToolPath(env.alRunnerPath), spawn, [], "serve");
+    let broken: string | undefined;
+    try {
+      // The argv of probe442b, which measured the premise: the packages folder, the BC version, no download.
+      await server.start(SERVE_DEADLINE_MS, [env.packagesDir], SERVE_TEST_TIMEOUT_S, [
+        "--bc-version",
+        env.bcVersion,
+        "--no-download",
+        ...(env.environment !== undefined ? ["--environment", env.environment] : []),
+      ]);
+    } catch (err) {
+      broken = String(err);
+    }
+    try {
+      for (const mode of ENTRY_MODES) {
+        if (broken !== undefined) {
+          runs.push({ replay, mode, answer: { failed: broken } });
+          continue;
+        }
+        try {
+          const a = await server.runEntries(
+            entryRequestBody(mode, [app, tests], cu),
+            env.serveDeadlineMs ?? SERVE_DEADLINE_MS,
+          );
+          summaries.push(a.entrySummaries);
+          runs.push({
+            replay,
+            mode,
+            answer: {
+              rows: a.tests.map((t) => ({
+                entry: String(t.entry),
+                name: String(t.name),
+                status: String(t.status),
+                message: typeof t.message === "string" ? t.message : undefined,
+              })),
+            },
+          });
+        } catch (err) {
+          // a request that failed may still be running: the daemon answers no more requests.
+          broken = String(err);
+          runs.push({ replay, mode, answer: { failed: broken } });
+        }
+      }
+    } finally {
+      await server.close();
+    }
+  }
+  return { runs, summaries };
 }
 
 /** The probe. Never throws for a v3 answer; a fact it could not read is `unmeasurable`. */
@@ -2889,22 +3765,27 @@ export async function runV3ContractProbe(env: V3ProbeEnv): Promise<V3ContractRes
       fact(
         "dependent-fail-after-timeout-is-notrun",
         "contract",
-        cut.exitCode === 7 &&
-          // Review M3: exactly these two rows, so a duplicate row cannot hide behind `rowOf`.
-          cut.rows?.length === 2 &&
+        // Review M3: exactly these two rows, so a duplicate row cannot hide behind `rowOf`.
+        cut.rows?.length === 2 &&
           hd?.notRun === true &&
           hd.message === "Test exceeded 3s timeout." &&
           cc?.notRun === true &&
           cc.status === "error" &&
-          (cc.message ?? "").startsWith(
-            "NotRun: out-of-scope: an earlier test of this codeunit was refused while it ran (HangsDirty: ",
-          ) &&
-          (cc.message ?? "").endsWith("this failure is not trusted: dirty")
+          (cc.message ?? "").endsWith("this failure is not trusted: dirty") &&
+          // Today's shape, or ADR-083's (PR-635 spec §2): a raw fail carrying `ranAfterRefused`, decoded as a
+          // withheld kill, exit 1.
+          ((cut.exitCode === 7 &&
+            cc.ranAfterRefused === undefined &&
+            (cc.message ?? "").startsWith(
+              "NotRun: out-of-scope: an earlier test of this codeunit was refused while it ran (HangsDirty: ",
+            )) ||
+            (cut.exitCode === 1 &&
+              (cc.ranAfterRefused ?? "").startsWith("ran after refused test HangsDirty (")))
           ? "matches"
           : "diverged",
-        'N=3: exit 7, exactly 2 rows, HangsDirty notRun "Test exceeded 3s timeout.", ChecksClean notRun error "...refused while it ran (HangsDirty: ...this failure is not trusted: dirty"',
+        'N=3: exactly 2 rows, HangsDirty notRun "Test exceeded 3s timeout.", ChecksClean notRun error "...this failure is not trusted: dirty"; either exit 7 with "...refused while it ran (HangsDirty: ...", or exit 1 with ranAfterRefused "ran after refused test HangsDirty (..." (PR-635)',
         // Review M2: HangsDirty first, so its divergence shows even when ChecksClean's text is long.
-        `exit ${cut.exitCode}, ${cut.rows?.length ?? "no"} rows, HangsDirty=${JSON.stringify(hd === undefined ? null : { notRun: hd.notRun, message: hd.message })} ChecksClean=${JSON.stringify(cc === undefined ? null : { notRun: cc.notRun, status: cc.status, message: cc.message })}`,
+        `exit ${cut.exitCode}, ${cut.rows?.length ?? "no"} rows, HangsDirty=${JSON.stringify(hd === undefined ? null : { notRun: hd.notRun, message: hd.message })} ChecksClean=${JSON.stringify(cc === undefined ? null : { notRun: cc.notRun, status: cc.status, message: cc.message, ranAfterRefused: cc.ranAfterRefused })}`,
       ),
     );
     // timeout-is-cpu (pre-commitment r14b, R693; fixed counts and r14's calibration both flipped):
@@ -3086,11 +3967,18 @@ export async function runV3ContractProbe(env: V3ProbeEnv): Promise<V3ContractRes
         "defect",
         !pubRefused || rowCount(pub, "LaterFails") === 0
           ? "unmeasurable"
-          : later?.notRun === true
-            ? "defect-present"
-            : later?.status === "fail" && later.message === "later"
+          : // PR-635 amendment 2: ADR-083 RAN it, so the defect is gone; the decoder made the raw fail a withheld kill.
+            later?.ranAfterRefused !== undefined
+            ? later.ranAfterRefused.startsWith("ran after refused test HttpGetPublic (") &&
+              later.message ===
+                `${V3_REFUSAL_PREFIX} ${later.ranAfterRefused}; this failure is not trusted: later`
               ? "gone"
-              : "diverged",
+              : "diverged"
+            : later?.notRun === true
+              ? "defect-present"
+              : later?.status === "fail" && later.message === "later"
+                ? "gone"
+                : "diverged",
         "LaterFails (an Error after a refused HttpGetPublic) is notRun",
         rowsText(pub, "LaterFails"),
       ),
@@ -3241,6 +4129,10 @@ export async function runV3ContractProbe(env: V3ProbeEnv): Promise<V3ContractRes
     facts.push(...(await batchCapabilityFacts(env, root)));
     // PR-342: stop-groups, GATE-ONLY (PR-256 reads the gate's reading from the build's record, never a session's).
     if (env.gateOnlyTrusted === undefined) facts.push(await stopGroupsFact(env, root));
+    // PR-452: stop-groups-earlier-killer, GATE-ONLY like stop-groups (PR-256 amendments 6-7).
+    if (env.gateOnlyTrusted === undefined) facts.push(await stopEarlierKillerFact(env, root));
+    // PR-442: the 14 entry-no-cross facts (two daemons), GATE-ONLY like stop-groups.
+    if (env.gateOnlyTrusted === undefined) facts.push(...(await entryFacts(env, root)));
     // duplicate-key-insert-raises (#5603), r9 §6 (branch F): bc1 FAILS the test at its end.
     const keys = await call(["--codeunit", "50655"], { codeunit: 50655 });
     const k = onlyRow(keys, "DuplicateNamedKey");

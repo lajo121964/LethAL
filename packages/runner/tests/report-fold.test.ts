@@ -1346,3 +1346,101 @@ describe("PR-36 (R1048, #8160): the restrictive-default label, never a verdict c
     expect(lines[0]).toContain("1 kill(s) and 1 survivor(s) rest on them");
   });
 });
+
+describe("foldEvents — degraded-window (R1227)", () => {
+  const scored = (id: string, verdict: "killed" | "survived") =>
+    ({
+      type: "mutant-scored",
+      mutant: mutant(id),
+      verdict,
+      batchIndex: 0,
+      durationMs: 5,
+      coveringTests: [],
+    }) as const;
+  const head: RunEventInput[] = [
+    {
+      type: "mutation-set-generated",
+      siteCount: 3,
+      deployedCount: 3,
+      hangCapableCount: 0,
+      totalFiles: 1,
+      instrumentableFiles: 1,
+      notInstrumentedFiles: [],
+      declarativeSiteFiles: [],
+      preprocExcludedFiles: [],
+      excludedByOnly: 0,
+      excludedByExclude: 0,
+      excludedByOperator: 0,
+    },
+    { type: "baseline-batch-finished", batchIndex: 0, verdicts: [] },
+  ];
+
+  test("turns every outcome scored after afterSeq into error and leaves a pre-window kill a kill", () => {
+    // seq: 1 set, 2 baseline, 3 M1 (before the window), 4 M2, 5 M3, 6 the window event
+    const events = seq([
+      ...head,
+      scored("M0001", "killed"),
+      scored("M0002", "killed"),
+      scored("M0003", "survived"),
+      { type: "degraded-window", afterSeq: 3, reason: "lease-renew-unanswered: window note" },
+      { type: "session-finished", elapsedMs: 10 },
+    ]);
+    const folded = foldEvents(STATICS, events);
+    const by = (id: string) => folded.outcomes.find((o) => o.mutant.mutantId === id);
+    expect(by("M0001")?.verdict).toBe("killed");
+    for (const id of ["M0002", "M0003"]) {
+      expect(by(id)?.verdict).toBe("error");
+      expect(by(id)?.failureNote).toBe("lease-renew-unanswered: window note");
+    }
+  });
+
+  test("R1358: a lost batch's note beats the window's, whichever event comes first; no verdict or score moves", () => {
+    const inBatch = (id: string, verdict: "killed" | "survived", batchIndex: number) =>
+      ({ ...scored(id, verdict), batchIndex }) as const;
+    const window = {
+      type: "degraded-window",
+      afterSeq: 3,
+      reason: "lease-renew-unanswered: w",
+    } as const;
+    const lost = { type: "batch-invalidated", batchIndex: 0, reason: "lease lost: b0" } as const;
+    const run = (tail: readonly RunEventInput[]) =>
+      foldEvents(
+        STATICS,
+        seq([
+          ...head,
+          inBatch("M0001", "killed", 0), // seq 3: before the window
+          inBatch("M0002", "survived", 0), // in the window and in the lost batch
+          inBatch("M0003", "killed", 1), // in the window only
+          ...tail,
+          { type: "session-finished", elapsedMs: 10 },
+        ]),
+      );
+    const note = (f: ReturnType<typeof run>, id: string) =>
+      f.outcomes.find((o) => o.mutant.mutantId === id)?.failureNote;
+    const lostOnly = run([lost]);
+    const [windowFirst, lostFirst] = [run([window, lost]), run([lost, window])];
+    for (const f of [windowFirst, lostFirst]) {
+      expect(note(f, "M0001")).toBe("lease lost: b0");
+      expect(note(f, "M0002")).toBe("lease lost: b0");
+      expect(note(f, "M0003")).toBe("lease-renew-unanswered: w");
+      expect(f.outcomes.map((o) => o.verdict)).toEqual(["error", "error", "error"]);
+    }
+    // The score is built from these verdicts (report.ts): equal per mutant, so no score moves either.
+    const verdicts = (f: ReturnType<typeof run>) =>
+      f.outcomes.map((o) => [o.mutant.mutantId, o.verdict]);
+    expect(verdicts(lostFirst)).toEqual(verdicts(windowFirst));
+    // The window adds only its own rows: the lost batch reads as it does with no window at all.
+    expect(note(lostOnly, "M0002")).toBe("lease lost: b0");
+  });
+
+  test("no window event: nothing is rewritten", () => {
+    const events = seq([
+      ...head,
+      scored("M0001", "killed"),
+      scored("M0002", "survived"),
+      { type: "session-finished", elapsedMs: 10 },
+    ]);
+    const folded = foldEvents(STATICS, events);
+    expect(folded.outcomes.map((o) => o.verdict).sort()).toEqual(["killed", "survived"]);
+  });
+});

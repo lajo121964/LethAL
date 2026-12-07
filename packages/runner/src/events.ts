@@ -35,6 +35,7 @@ import type { ConfirmGiven } from "./confirm";
 import type { DependencyReportSourceRecord } from "./dependency-report-source";
 import type { HangRefusedFile, PreprocExcludedFile, RefusedExcludedFile } from "./excluded-sites";
 import type { HttpPolicySummary } from "./http-policy";
+import type { HybridDecisionRecord, HybridGiven } from "./hybrid-run";
 import type { IsolationChoiceRow } from "./isolation-auto";
 import type { ChangedSinceSource, LineRange } from "./line-filter";
 import type { PermissionCanaryResult } from "./permission-canary";
@@ -50,6 +51,75 @@ import type { CarryHidden, MutantVerdict, RunnerKind } from "./store";
 
 /** Bumped independently of `REPORT_SCHEMA_VERSION`. Consumers ignore unknown event types. */
 export const STREAM_SCHEMA_VERSION = 1;
+
+/**
+ * PR-671 §3 step 7: a mutant's prune marker. Keyed by (batch, mutant id) plus the full site key and the batch's artifact
+ * id, because mutant codes restart in every batch.
+ */
+export interface PruneMarker {
+  readonly batchIndex: number;
+  readonly mutantId: string;
+  readonly siteKey: string;
+  readonly artifactId: string;
+  readonly prunedSurvivor: boolean;
+}
+
+/** PR-671 §9: an audit of a pruned mutant (§4), as the report shows it. `inconclusive` is evidence of nothing. */
+export interface PruneAuditReport {
+  readonly kind: "walk" | "batch-end";
+  readonly result: "match" | "mismatch" | "inconclusive";
+  readonly check?: "dropped-failed" | "dropped-reached";
+  readonly test?: string;
+  /** Spec r8: a mismatch from a dropped test's failure that was not a confirmed kill. */
+  readonly unconfirmed?: true;
+  readonly cause?: string;
+}
+
+/**
+ * PR-671 §9: one mutant's prune in `on` mode, present when its file acted and its first walk had a decided drop.
+ * An R1174 re-walk is an unpruned walk with no decision of its own: its mutant carries the first walk's decision,
+ * not-stopped check and audit, and the scored walk (the re-walk) never stopped.
+ */
+export interface MutantPrune {
+  readonly decision?: "E0" | "SUFFIX-C";
+  /** The scored walk stopped at c(r): `prunedTests` were not run, and `prunedMs` is their baseline time. */
+  readonly stopped: boolean;
+  /**
+   * R1362: the first walk stopped at c(r), and an R1174 re-walk then ran every covering test (the scored walk). The
+   * prune saved nothing for this mutant, and its first walk was an extra cost. Absent otherwise.
+   */
+  readonly rewalked?: true;
+  readonly prunedTests?: readonly string[];
+  readonly prunedMs?: number;
+  /** The check that kept a decided stop from happening (`e0-unattested`, `held`, ...). */
+  readonly notStopped?: string;
+  /** The walk's own audit (a picked mutant; §4). A batch-end audit arrives later as `prune-audit`. */
+  readonly audit?: PruneAuditReport;
+}
+
+/**
+ * PR-599 (R1300): one mutant's calls by role, ms of monotonic wall time. bcdev's confirmations were 47% of a half-B
+ * mutant phase and missing from `durationMs`; v3's prefetch is most of a lane's time and was missing too.
+ */
+export interface MutantCostMs {
+  /**
+   * The covering calls: `durationMs`, the tests' own time where a row carries one (R963), so it reads lower than a
+   * wall-time share; the other roles are call wall. On a re-walk (R1173) the first walk's calls are added. 0 when the
+   * mutant was answered from a prefetch (al-runner-v3): that time is inside `prefetch`, never counted twice.
+   */
+  readonly covering: number;
+  /** bcdev: the unmutated warm replay of a kill's prefix (R206). */
+  readonly warmReplay: number;
+  /** The kill's reproduction under the mutant (R577). */
+  readonly reproduce: number;
+  /**
+   * The unmutated confirms: a position-1 kill's cold confirm (R516) and a found-none confirm (R688); on al-runner-v3
+   * the kill-pair request too, which runs the confirm and the reproduction in one.
+   */
+  readonly confirm: number;
+  /** al-runner-v3: this mutant's share of the prefetch requests that served it, by test-call count. */
+  readonly prefetch: number;
+}
 
 /**
  * R586: `BackendCapabilities` as `run-configured` carries it, with `kind` OPTIONAL here only so a
@@ -69,8 +139,18 @@ export interface StreamCapabilities {
 const _streamCapsCover = (c: BackendCapabilities): StreamCapabilities => c;
 void _streamCapsCover;
 
-/** PR-370 (R1189): `recheck` is the withheld-kill recheck's nested session, after `teardown`. */
-export type RunPhase = "generate" | "deploy" | "baseline" | "mutants" | "teardown" | "recheck";
+/**
+ * PR-370 (R1189): `recheck` is the withheld-kill recheck's nested session, after `teardown`. PR-537: `shaped-recheck` is
+ * the shaped-survivor recheck's (R1269 (b)), after `recheck`.
+ */
+export type RunPhase =
+  | "generate"
+  | "deploy"
+  | "baseline"
+  | "mutants"
+  | "teardown"
+  | "recheck"
+  | "shaped-recheck";
 
 /**
  * Why a baseline test did not pass — see `baseline-batch-finished`'s `verdicts[].classification`.
@@ -157,6 +237,8 @@ export type RunEventInput =
       /** PR-171: the `--confirm-from` narrowing this run was GIVEN. Present only when the flag was
        *  used. The site count it excluded is LEARNED and rides `mutation-set-generated.excludedByConfirm`. */
       readonly confirm?: ConfirmGiven;
+      /** PR-556 (R1279): the `--hybrid-from` run this was GIVEN. Present only when the flag was used. */
+      readonly hybrid?: HybridGiven;
       readonly testsOnly?: readonly string[];
       readonly stopHungSessions?: boolean;
     }
@@ -167,6 +249,12 @@ export type RunEventInput =
        * `mutant-carried`/`mutant-skipped-stranded` events, which is what lets Task 3 delete the
        * orchestrator's own `resumedMutantCount`/`strandedSkippedCount` counters rather than
        * keeping two accountings of the same quantity.
+       *
+       * PR-456: across a restart that lost the database `carryableCount` OVERSTATES what may carry: it
+       * counts the prior kills too (kept in the index only so their killers can seed R197's ledger; they
+       * are re-run), and a survivor carries only when its batch's fresh baseline equals the prior run's.
+       * The `resume-reusing-run` warning says so in words; the `resume-across-restart` warning, once per
+       * batch, says what carried.
        */
       readonly type: "resume-resolved";
       readonly fromRunId: number;
@@ -174,6 +262,33 @@ export type RunEventInput =
       readonly carryableCount: number;
       readonly strandedKeyCount: number;
       readonly retryStranded: boolean;
+      /** PR-559 (R1280): the prior run's recorded BC build and LethAL Control version; absent when it recorded none. */
+      readonly priorBcBuild?: string;
+      readonly priorControlVersion?: string;
+    }
+  | {
+      /**
+       * PR-595 (R1298): on a resume, one batch whose baseline grades a test differently from an earlier run whose
+       * verdicts the report carries (`resumeChain`), or whose comparison is unknown. `mutants` are the codes whose
+       * verdict may rest on the other grade: covered by a flipped test now, or by its stored green coverage then.
+       * `unknownRuns`: earlier runs with no stored baseline for this tree; `chainCut`: the chain reached a resumed
+       * run stored before PR-595, so runs before it were not compared.
+       */
+      readonly type: "resume-baseline-drift";
+      readonly batchIndex: number;
+      readonly tests: readonly {
+        readonly test: string;
+        readonly now: "green" | "not-green";
+        readonly earlier: readonly {
+          readonly runId: number;
+          readonly grade: "green" | "not-green";
+        }[];
+      }[];
+      readonly mutants: readonly string[];
+      /** Flipped green-to-red tests whose earlier coverage no run stored: their mutants cannot be listed. */
+      readonly coverageUnknown: readonly string[];
+      readonly unknownRuns: readonly number[];
+      readonly chainCut: boolean;
     }
   | {
       readonly type: "phase-entered";
@@ -236,6 +351,18 @@ export type RunEventInput =
       /** R274: `hashSourceSnapshot` over the snapshot generation parsed. Optional on the wire so
        *  an older stream still folds; the producer always writes it. */
       readonly sourceSha256?: string;
+      /** PR-556 (R1279): `hashSourceSnapshot` over the TEST project's source (no symbols). Absent when it could not
+       *  be read, and on an older stream. */
+      readonly testSourceSha256?: string;
+      /** PR-559 (R1280): see `SessionReport.bcBuild` / `controlVersion`. */
+      readonly bcBuild?: string;
+      readonly controlVersion?: string;
+      /** PR-558: `alSourceSetSha256` over the local test folder's .al files. See `SessionReport.testAlSetSha256`. */
+      readonly testAlSetSha256?: string;
+      /** PR-558: the same over the published test app's .al entries (bcdev). See `SessionReport.publishedTestAlSetSha256`. */
+      readonly publishedTestAlSetSha256?: string;
+      /** PR-556 (R1279): al-runner-v3 only, its verdict-moving settings (see `SessionReport.v3Settings`). */
+      readonly v3Settings?: Readonly<Record<string, string | boolean>>;
       /** R443: `numberingDigestOf` over this run's numbered entries. Optional on the wire so a
        *  stream from before R443 still folds; the producer always writes it, with the next two. */
       readonly numberingDigest?: string;
@@ -339,6 +466,116 @@ export type RunEventInput =
   | { readonly type: "batch-invalidated"; readonly batchIndex: number; readonly reason: string }
   | {
       /**
+       * PR-671 §5: a prune audit disagreed. The fold's second pass reads every outcome whose `mutant-scored` carried
+       * `pruneMarker.prunedSurvivor` and is still `survived` as `error` / `prune-unchecked`; a batch invalidation or a
+       * degraded window wins over it (spec r8). Not the warning (`bc-reach-prune-audit-mismatch`).
+       */
+      readonly type: "prune-audit-mismatch";
+      readonly mutantId: string;
+      readonly batchIndex: number;
+      readonly kind: "walk" | "batch-end";
+      readonly check: "dropped-failed" | "dropped-reached";
+      readonly test: string;
+      /** Spec r8: the dropped test's failure was not a confirmed kill. */
+      readonly unconfirmed?: true;
+    }
+  | {
+      /**
+       * PR-671 §9: one batch's qualification decisions (§2), once per batch before its first mutant, `on` mode only.
+       * A file that does not act runs as `plan`; `why` says why.
+       */
+      readonly type: "prune-qualification";
+      readonly batchIndex: number;
+      readonly files: readonly {
+        readonly file: string;
+        readonly act: boolean;
+        readonly netMs?: number;
+        readonly why?: string;
+      }[];
+    }
+  | {
+      /**
+       * PR-671 §9: one audit's result (§4), walk or batch-end, `match` and `inconclusive` included. The report counts
+       * audits from these only. A mismatch also has its `prune-audit-mismatch` (which drives §5).
+       */
+      readonly type: "prune-audit";
+      readonly mutantId: string;
+      readonly batchIndex: number;
+      readonly audit: PruneAuditReport;
+    }
+  | {
+      /**
+       * R1227: the BC tier stopped answering lease renews. Every `mutant-scored` event with a `seq`
+       * greater than `afterSeq` (the last one seen when the first failed renew began) is read as an
+       * `error` carrying `reason`, in the fold's second pass, as `batch-invalidated` is.
+       */
+      readonly type: "degraded-window";
+      readonly afterSeq: number;
+      readonly reason: string;
+    }
+  | {
+      /**
+       * PR-466 (R1228, r5): the tier-slowdown monitor, in its default SHADOW mode, saw the trigger: the median ratio of a
+       * passing mutant row's own duration to its baseline own duration, over the passing rows of the last 60 minutes, is
+       * at or over the threshold while the host's CPU pressure is low. NOTHING was stopped, dropped or changed. Not a
+       * `warning`, so no gate's warning set moves. At most once per session. `atMs` is the monotonic time from the
+       * session's first fed row to the check; `load1` is `null` when `/proc/loadavg` was unreadable.
+       */
+      readonly type: "tier-slowdown-would-stop";
+      readonly atMs: number;
+      readonly median: number;
+      readonly rows: number;
+      readonly spanMs: number;
+      readonly psi: number;
+      readonly load1: number | null;
+      /** The onset row's mutant row id and its `mutant-scored` seq (the window would start at them). */
+      readonly onsetMutantId: number;
+      readonly onsetSeq: number;
+      /** PR-589 (R1293): readings left out by the suspend log so far (suspended / unvouched), each when > 0. */
+      readonly droppedSuspended?: number;
+      readonly droppedSleepUnknown?: number;
+    }
+  | {
+      /**
+       * PR-466 (r5 amendment 1): a check where every trigger condition held (a full 60-minute window, at least 50 rows,
+       * a median at or over the threshold) EXCEPT the host's CPU pressure, which was at or over the guard or unreadable
+       * (`psi: null`). In BOTH modes nothing was stopped, dropped or changed, and a later check can still trigger. Not a
+       * `warning` and not a report field, so no gate moves. PR-589: at most once per session PER GUARD, so a session may
+       * emit two (one with no `reason`, the PSI guard; one with `reason: "sleep"`, the suspend log). Each is the first
+       * guarded check of its kind; the
+       * arming line counts them all. It lets a quiet shadow tell "not slow" from "guarded out".
+       */
+      readonly type: "tier-slowdown-guarded";
+      readonly atMs: number;
+      readonly median: number;
+      readonly rows: number;
+      readonly spanMs: number;
+      readonly psi: number | null;
+      readonly load1: number | null;
+      /** PR-589 (R1293): `sleep` when the suspend log could not vouch for the window's span; absent: the PSI guard. */
+      readonly reason?: "sleep";
+      readonly droppedSuspended?: number;
+      readonly droppedSleepUnknown?: number;
+    }
+  | {
+      /**
+       * PR-583 (R1292): the `--bcdev-warm-up` throwaway, one per baseline that ran live, before its first test. Not a
+       * baseline row and read by nothing that scores: the report lists it (`baselineWarmUps`). `stopped`: its answer
+       * was a lease loss or in-flight-unknown, which stopped the session as a baseline test's would.
+       */
+      readonly type: "baseline-warm-up";
+      readonly batchIndex: number;
+      /** Qualified `Codeunit.Method`. */
+      readonly test: string;
+      readonly outcome: TestOutcome;
+      readonly durationMs: number;
+      readonly failureMessage?: string;
+      readonly stopped?: true;
+      /** LethAL's own stop ended it on the server (the verdict carried a `stopState`, R658). */
+      readonly stoppedByUs?: true;
+    }
+  | {
+      /**
        * The moment of observation is the batch's baseline RETURNING, not each test inside it: the
        * silence is inside the backend call, so per-test events would buy no liveness. Carries
        * per-test rows, not aggregates — `baselineGreen` and the pass/fail counts are folded from
@@ -425,6 +662,24 @@ export type RunEventInput =
     }
   | {
       /**
+       * PR-556 (R1279): a hybrid run's gate decisions for one batch, after its coverage split: one per mutant of the
+       * batch. A `v3-gated` mutant that is not `audited` is never recorded. `cBc` indexes `tests`, the v3 report's
+       * test table (the same table every batch).
+       */
+      readonly type: "hybrid-batch-gated";
+      readonly batchIndex: number;
+      readonly tests: readonly string[];
+      readonly decisions: readonly HybridDecisionRecord[];
+    }
+  | {
+      /** PR-558: the proven configuration (R3) and the v3 test table, once, as soon as R3 passes: before the first
+       *  batch, so a run whose batches are all red (and so gate nothing) still records both. */
+      readonly type: "hybrid-configured";
+      readonly configuration: { readonly key: string; readonly bcPlatformBuild: string };
+      readonly tests: readonly string[];
+    }
+  | {
+      /**
        * Accumulated per batch at split time — see `CoverageSplit` (selection.ts). This is the
        * strongest single argument for events over the old bag: a rung with 66% no-coverage would
        * have been visible at batch 1, minutes before the report said so.
@@ -446,6 +701,12 @@ export type RunEventInput =
        * `batchIndex`: the fold qualifies them as `<batchIndex>/<mutantCode>` (R231).
        */
       readonly unplaceableMutants: readonly string[];
+      /**
+       * PR-627 (R1316): on a `--resume` only, which of this batch's covered mutants (`mutantId`s, sorted, bare codes
+       * valid inside `batchIndex`) the resumed run recorded a row for, whatever its verdict. Each is carried or
+       * re-measured; a covered mutant NOT listed is past the earlier run's frontier. For the progress line only.
+       */
+      readonly resumeRecorded?: readonly string[];
     }
   | {
       /** The once-per-session permission canary's measured verdict — one observation. */
@@ -464,6 +725,21 @@ export type RunEventInput =
       readonly verdict: MutantVerdict;
       readonly batchIndex: number;
       readonly durationMs: number;
+      /**
+       * PR-599 (R1300): every call this mutant cost, by role, in ms of wall time on the session's monotonic clock (a
+       * suspend is outside it). `covering` is `durationMs`; the others are what it leaves out: the warm replay of a
+       * kill's prefix, the kill's reproduction, the unmutated confirms (R516, found-none), and its share of the
+       * prefetch requests that served it (by test-call count). Absent on a verdict no call decided.
+       */
+      readonly costMs?: MutantCostMs;
+      /**
+       * PR-671 §3 step 7: in `on` mode, the prune marker written in the same store transaction as this mutant's row
+       * (emitted only after it). `prunedSurvivor` is true only for a first walk that stopped at c(r) and survived; the
+       * fold reads it to find the rows a prune-audit mismatch moves to `prune-unchecked` (§5).
+       */
+      readonly pruneMarker?: PruneMarker;
+      /** PR-671 §9: this mutant's prune (`on` mode; see `MutantPrune`). */
+      readonly prune?: MutantPrune;
       readonly killingTest?: string;
       readonly failureNote?: string;
       /**
@@ -603,6 +879,20 @@ export type RunEventInput =
       readonly coveringTests: readonly string[];
       readonly coverageAttribution?: CoverageAttribution;
       readonly runner?: RunnerKind;
+      /** R1317: the carried reach (see `MutantOutcome.reachMeasuredInRun`): all three or none. */
+      readonly guardReached?: boolean;
+      readonly reachedBy?: readonly string[];
+      readonly reachMeasuredInRun?: number;
+      /**
+       * PR-456: this survivor was measured on a database the server has since lost (carried across a
+       * restart), or on a run that carried one. The fold derives the caveat `resumed-across-restart`
+       * from rows with this flag, never from the `resume-across-restart` warning's code.
+       *
+       * The flag is set on EVERY carried row of a resume whose prior run carried across a restart (a later
+       * resume of it), not only on the rows that themselves crossed the restart. So per row it OVERSTATES
+       * (a survivor the prior run measured itself is flagged too); the run-level caveat is true.
+       */
+      readonly acrossRestart?: true;
     }
   | {
       /**
@@ -657,6 +947,56 @@ export type RunEventInput =
     }
   | {
       /**
+       * PR-537 (R1269 (b)): the shaped-survivor recheck KILLED one main-pass `survived` row under isolation `method`. It
+       * replaces that row (matched by `batchIndex` and `mutant.mutantId`); the row must be `survived`, or the fold
+       * throws. Emitted only for a kill: a survivor the recheck does not kill stays as it was, with no event.
+       */
+      readonly type: "mutant-shaped-rechecked";
+      readonly mutant: MutantManifestEntry;
+      readonly batchIndex: number;
+      readonly durationMs: number;
+      readonly killingTest: string;
+      readonly killingTestFailure?: string;
+      readonly killPosition?: number;
+      readonly reproducedFailure?: string;
+      /** The nested `method` run's covering tests, `Codeunit.Method`. */
+      readonly coveringTests: readonly string[];
+      /** The shaped test codeunits among the row's main-pass covering codeunits (why it was a target). */
+      readonly shapedCodeunits: readonly string[];
+    }
+  | {
+      /**
+       * PR-537: once per v3 `auto` session whose test app holds a shaped test codeunit, or whose explicit isolation skipped
+       * the recheck (`skipped`). Folded into `SessionReport.shapedRecheck`.
+       */
+      readonly type: "shaped-recheck-finished";
+      readonly shapedCodeunits: readonly string[];
+      readonly unparsed: readonly string[];
+      readonly targets: number;
+      readonly killed: number;
+      readonly baselineTests: number;
+      readonly elapsedMs: number;
+      readonly skipped?: string;
+      /** PR-540: shaped codeunits the main pass already ran under `method` (not rechecked); present when any. */
+      readonly onMethod?: readonly string[];
+      /** PR-540: survivors not rechecked because only those codeunits covered them. Present with `onMethod`. */
+      readonly onMethodSurvivors?: number;
+    }
+  | {
+      /**
+       * PR-538 (R1273): this mutant's walk re-ran `tests` alone (a single call, a fresh session) because each one's warm
+       * replay showed a batch-only failure (`unstable` at position k > 1). Emitted right after the row's `mutant-scored`
+       * and attached to it (matched by `batchIndex` and `mutant.mutantId`); the fold throws when no row matches. The
+       * row's verdict is whatever the walk then decided; this event changes none of it.
+       */
+      readonly type: "mutant-alone-rechecked";
+      readonly mutant: MutantManifestEntry;
+      readonly batchIndex: number;
+      /** `Codeunit.Method`, in walk order. */
+      readonly tests: readonly string[];
+    }
+  | {
+      /**
        * R198: one `RunMutantMany` call was made (whatever it answered). Folded into
        * `SessionReport.groupedCalls`, which the gates pin to a NUMBER derived from their frozen
        * baselines, so a feature that silently stopped grouping fails a gate instead of reading
@@ -691,6 +1031,11 @@ export type RunEventInput =
       readonly text?: string;
       /** R1009: the refused row's test name (`Codeunit<id>.<method>`), so its shape can be reduced. */
       readonly test?: string;
+      /**
+       * PR-545: the mutant a LIVE request ran, when the close came from one; absent for a warm-up, prefetch or
+       * baseline close (a prefetch request bundles many mutants). Events stream only, not the report.
+       */
+      readonly mutantId?: string;
       /**
        * PR-100: the request kind in flight on that lane when it closed (`warmup`, `prefetch`, `live`,
        * or `baseline` for a baseline, coverage-window or echo request), or `idle` when none was.
@@ -770,6 +1115,22 @@ export type RunEventInput =
       };
       /** PR-250: present when the daemon-churn guard stopped the session: the lane, and its daemon closes in a row with no mutant scored. */
       readonly stoppedByDaemonChurn?: { readonly lane: number; readonly closes: number };
+      /**
+       * PR-466 (R1228, r5): present when `--tier-slowdown-stop` stopped the session: the window's median ratio (a passing
+       * mutant row's own duration to its baseline own duration), its row count and span, the host's CPU pressure, and
+       * where the dropped window starts. The run is never finished by it: `--resume` re-runs the window.
+       */
+      readonly stoppedByTierSlowdown?: {
+        readonly median: number;
+        readonly rows: number;
+        readonly spanMs: number;
+        readonly psi: number;
+        readonly afterMutantId: number;
+        readonly afterSeq: number;
+        /** PR-589 (R1293): readings the suspend log left out before the stop, each when > 0. */
+        readonly droppedSuspended?: number;
+        readonly droppedSleepUnknown?: number;
+      };
       /** PR-277: the stop came after the main pass scored every mutant: nothing left out, the run finished, nothing to resume. */
       readonly afterMainPass?: true;
     }

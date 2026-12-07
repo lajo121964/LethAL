@@ -143,8 +143,10 @@ describe("R912: --time-budget <seconds>", () => {
     const tests = join(root, "tests");
     await mkdir(join(app, "src"), { recursive: true });
     await mkdir(tests, { recursive: true });
-    // Over the 1000-site pre-flight limit, so the large-scope note shows.
-    const body = Array.from({ length: 700 }, () => "        if X > 1 then X := 2;").join("\n");
+    // Over the 1000-site pre-flight limit, so the large-scope note shows. PR-406: 260 statements give 1,042 sites
+    // (4 each, plus the exit), just over the limit. 700 gave 2,802 and about 2 s per dry run, which put this test at
+    // the 5 s timeout under load. Too few statements fail the "will refuse this scope" assertion below, never pass.
+    const body = Array.from({ length: 260 }, () => "        if X > 1 then X := 2;").join("\n");
     await writeFile(
       join(app, "src", "Big.Codeunit.al"),
       `codeunit 79000 "Big"\n{\n    procedure F(X: Integer): Integer\n    begin\n${body}\n        exit(X);\n    end;\n}\n`,
@@ -3587,7 +3589,25 @@ const INVOCATIONS: ReadonlyArray<{ readonly sub: string; readonly argv: readonly
       "v3.json",
     ],
   },
+  // PR-556: --hybrid-from needs --hybrid-audit, and --hybrid-seed is read only beside --hybrid-from.
+  {
+    sub: "run",
+    argv: [
+      "run",
+      "--project",
+      "P",
+      "--tests",
+      "T",
+      "--backend",
+      "bcdev",
+      "--hybrid-from",
+      "v3.json",
+      "--hybrid-audit",
+      "0",
+    ],
+  },
   { sub: "confirm-merge", argv: ["confirm-merge", "v3.json", "bc.json", "--out", "c.json"] },
+  { sub: "hybrid-merge", argv: ["hybrid-merge", "v3.json", "bc.json", "--out", "h.json"] }, // PR-556
   { sub: "init", argv: ["init", "--project", "P"] },
   { sub: "clear-quarantine", argv: ["clear-quarantine", "--server", "S", "--instance", "I"] },
   { sub: "clear-quarantine", argv: ["clear-quarantine", "--config", "C"] },
@@ -3681,6 +3701,7 @@ const VALUE: Readonly<Record<string, string>> = {
   format: "mutation-elements",
   "max-new-tests": "60",
   "confirm-sample": "5",
+  "hybrid-audit": "7", // PR-556
   // R1086: two environment variable NAMES.
   "credentials-env": "BC_USER,BC_PASSWORD",
   // R654: valid on every platform, so the dry-run invocation (no --backend) reads it everywhere.
@@ -3873,7 +3894,12 @@ describe("C02-07: flags are read or refused, never ignored", () => {
     // PR-77: --fail-on-survivors joined it (a dry run prints no survivors).
     // PR-171: --confirm-from, --confirm-sample and --confirm-seed joined it.
     // PR-311: --ci-session-kind joined it (a dry run runs no test).
-    expect(DRY_RUN_REFUSED.length).toBe(21);
+    // PR-472: --no-kill-ledger joined it (a dry run orders no tests).
+    // PR-479: --experimental-client-mode joined it (a dry run builds no backend).
+    // PR-466: --tier-slowdown-stop joined it (a dry run runs no test).
+    // PR-521 (R1252): --selector-id, --control-id and --table-id left it (a dry run checks the ids against idRanges).
+    // PR-556: --hybrid-from, --hybrid-audit and --hybrid-seed joined it (a dry run gates nothing).
+    expect(DRY_RUN_REFUSED.length).toBe(24);
   });
 
   test("R377: --dry-run reads an optional --backend, validated as run validates it", () => {

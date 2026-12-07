@@ -2,7 +2,7 @@
 // api for the logic (open / read / close), one real read of this process on Windows, and a check that
 // a non-Windows platform never touches the api.
 import { describe, expect, test } from "bun:test";
-import { readProcessRssBytes } from "../src/al-runner-v3-baseline-check";
+import { readProcessRssAnonBytes, readProcessRssBytes } from "../src/al-runner-v3-baseline-check";
 import { type Win32MemoryApi, readWin32WorkingSetBytes } from "../src/win32-process-memory";
 
 /** A fake api that records what was called; `handle` null means OpenProcess failed. */
@@ -93,5 +93,23 @@ describe("bcmt Windows lanes: readProcessRssBytes by platform", () => {
     };
     expect(readProcessRssBytes(42, read, "win32", (pid) => pid * 1000)).toBe(42_000);
     expect(readProcessRssBytes(42, read, "win32", () => undefined)).toBeUndefined();
+  });
+});
+
+describe("bcmt Windows lanes: readProcessRssAnonBytes by platform", () => {
+  test("on linux the win32 reader is never used; RssAnon is read", () => {
+    const status = "Name:\tal-runner\nRssAnon:\t 512 kB\n";
+    const win32 = () => {
+      throw new Error("the win32 reader must not be touched on linux");
+    };
+    expect(readProcessRssAnonBytes(42, () => status, "linux", win32)).toBe(512 * 1024);
+  });
+
+  test("on win32 the working set answers, an unreadable process is 0, and /proc is never read", () => {
+    const read = () => {
+      throw new Error("/proc must not be read on win32");
+    };
+    expect(readProcessRssAnonBytes(42, read, "win32", (pid) => pid * 1000)).toBe(42_000);
+    expect(readProcessRssAnonBytes(42, read, "win32", () => undefined)).toBe(0);
   });
 });

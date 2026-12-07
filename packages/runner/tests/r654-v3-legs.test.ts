@@ -99,6 +99,7 @@ describe("R654 S2: the leg sets", () => {
       "C",
       "S1",
       "S1E", // R761: also in V3_GATE_LEGS (alpha.2 reads pass, not applicable)
+      "ED", // PR-679: S1E with the group echoes dropped, judged against S1E; also in V3_GATE_LEGS
       "DB", // R948: S1E with the daemon baseline and the memory guard; not in V3_GATE_LEGS
       "DBI", // R948: ISO's session with the daemon baseline (per-test requests); likewise
       "DBM", // PR-114a: the daemon baseline over sandbox-optin's four codeunits; likewise
@@ -118,12 +119,14 @@ describe("R654 S2: the leg sets", () => {
       "WRE",
       "RC", // PR-144: the withheld-kill recheck; not in V3_GATE_LEGS
       "TC", // PR-347: the refused-cut tail; not in V3_GATE_LEGS
+      "SR", // PR-537: the shaped-survivor recheck under auto; not in V3_GATE_LEGS
       "K",
     ]);
     expect(v3DefaultLegs({ cdo: true, tables: true })).toEqual([
       "C",
       "S1",
       "S1E",
+      "ED",
       "DB",
       "DBI",
       "DBM",
@@ -143,6 +146,7 @@ describe("R654 S2: the leg sets", () => {
       "WRE",
       "RC",
       "TC",
+      "SR",
       "K",
       "D1",
       "D1c",
@@ -199,6 +203,7 @@ describe("R654 S2, condition (1): on a candidate K is skipped with its summary, 
     DB: "pass", // R948: so is DB
     RC: "pass", // PR-144: and RC
     TC: "pass", // PR-347: and TC
+    SR: "pass", // PR-537: and SR
     DBI: "pass", // and DBI
     DBM: "pass", // and DBM (PR-114a)
     ...(k !== undefined ? { K: k } : {}),
@@ -346,6 +351,12 @@ describe("R654 S2 leg K: the config it builds from, and what it judges", () => {
         { ...leg, environmentChoice: undefined as never },
       );
       expect(hostile.environmentChoice.value).toBe(environment);
+      // PR-679 (review S3): every leg keeps the group echoes; only a leg that says so (ED) turns the drop on.
+      // Red: delete `echoDrop: "off"` in v3GateBackendCfg.
+      expect(built.echoDrop).toBe("off");
+      expect(v3GateBackendCfg({ ...ctx, environment }, { ...leg, echoDrop: "auto" }).echoDrop).toBe(
+        "auto",
+      );
     }
   });
 
@@ -546,7 +557,8 @@ describe("R654 S2 leg K: buildBackend from that section takes the CLI's defaults
           { alcRunnable: () => true },
           { selectorId: 79199, controlId: 79198, tableId: 79197 },
         );
-        if (!LINUX) {
+        // Fork: v3 runs on Linux and Windows (`refuseV3Platform`); only another platform refuses.
+        if (!LINUX && process.platform !== "win32") {
           await expect(build).rejects.toThrow(/al-runner-v3-(windows|platform)-unsupported/);
           return;
         }

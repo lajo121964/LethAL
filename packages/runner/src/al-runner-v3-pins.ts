@@ -143,6 +143,9 @@ export interface V3BuildPin {
 
 const ROW = (cu: number, method: string) =>
   `{"codeunit":${cu},"method":"${method}","name":"Codeunit${cu}.${method}"`;
+/** PR-635: 10dd50ecb's ranAfterRefused line on leg C's LaterFails, byte for byte. */
+const RAN_AFTER_HTTP =
+  "ran after refused test HttpGetPublic (an outbound HTTP request that a test handler does not answer: the runtime never opens a connection (ADR-027). To run the); the missing state may cause this";
 
 const noFlagUnderASecond = (measured: string): boolean => {
   const m = /; no flag: (\d+) ms$/.exec(measured);
@@ -831,7 +834,50 @@ export const V3_BUILD_PINS: readonly V3BuildPin[] = [
     ...READINGS_8078BCF49,
     o1: { ...O1_8078BCF49, cdoApps: 18 },
   },
+  {
+    // PR-635 amendment 4 (docs/superpowers/specs/2026-12-03-pr635-ran-after-refused.md §7): upstream MAIN 10dd50ecb
+    // (ADR-083, #10150). main-ef9f6a222's readings with ONE change: refusal-cascade's LaterFails now runs after the
+    // refused HttpGetPublic and fails "later", carrying ranAfterRefused (receipt /coord/handoff/PR-635/root-10dd-s3/),
+    // plus LethAL's own ranAfterHead (amendment 4.2; read /coord/handoff/PR-635/rc-measure-s3/rc.log).
+    id: "main-10dd50ecb",
+    version: "al-runner 3.0.0-alpha.16+main.20261203 (10dd50ecb)",
+    binarySha256: "65b990312dc2c0567c00183d62811d0141b2e0f92d4cb0296a345a79a04a8fc6",
+    ...READINGS_8078BCF49,
+    legC: {
+      ...READINGS_8078BCF49.legC,
+      "refusal-cascade": {
+        verdict: "gone",
+        measured: pinPattern(
+          `[${ROW(50654, "LaterFails")},"status":"error","durationMs":{n},"message":"NotRun: out-of-scope: ${RAN_AFTER_HTTP}; this failure is not trusted: later","notRun":true,"ranAfterRefused":"${RAN_AFTER_HTTP}","ranAfterHead":"HttpGetPublic"}] exit 1`,
+        ),
+        bc: "matches",
+        issue: `${REPO}/10150`,
+        evidence:
+          "ADR-083 (#10150): the later test runs and fails with its own text, as on BC; LethAL withholds it (PR-635)",
+      },
+    },
+    o1: { ...O1_8078BCF49, cdoApps: 18 },
+  },
 ];
+
+/**
+ * PR-635 amendment 5: a hand pin's pre-committed leg C readings that differ from its root pin. A private gate may pass
+ * on that pin only if `preCommitment` is an ancestor of the run's commit, the run's own receipt reads each fact as
+ * pinned, and the pin less these facts IS the root (`privatePinRefusal`). Outside the pins, so no digest moves.
+ */
+export interface PrivatePinDelta {
+  readonly root: string;
+  readonly legC: readonly string[];
+  readonly preCommitment: string;
+}
+export const PRIVATE_PIN_DELTAS: Readonly<Record<string, PrivatePinDelta>> = {
+  // amendment 4 (fe3be1c46) pre-committed refusal-cascade's reading on 10dd50ecb (4.2 added LethAL's own field)
+  "main-10dd50ecb": {
+    root: "main-ef9f6a222",
+    legC: ["refusal-cascade"],
+    preCommitment: "fe3be1c4626d40a03f1f56e4da27b0f354494b27",
+  },
+};
 
 /** The readings before PR-209 moved leg T's counts: master's own, byte for byte (digest e8ce7f40...). */
 const READINGS_PRE_PR209: Omit<V3BuildPin, "id" | "version" | "binarySha256"> = {
@@ -895,6 +941,29 @@ export interface GatedBuildEntry {
   readonly warnFacts?: Readonly<Record<string, string>>;
   /** PR-117: leg C's capability readings, only from a gate whose DBM batched and passed. */
   readonly batchFacts?: Readonly<Record<string, string>>;
+  /** PR-676: leg SC's readings, run on the build WITH its .NET sidecar (`GatedBuild.sidecarFacts`). */
+  readonly sidecarFacts?: Readonly<Record<string, string>>;
+  /** PR-676: the policy file's blob sha that reading was taken under (`GatedBuild.sidecarPolicySha`). */
+  readonly sidecarPolicySha?: string;
+  /** PR-679: leg ED's reading, only from a gate whose ED passed (`GatedBuild.echoDropFacts`). */
+  readonly echoDropFacts?: Readonly<Record<string, string>>;
+  /** PR-680: the sidecar's sha256 the `echo-drop:*` keys were measured under (`GatedBuild.echoDropSidecarSha`). */
+  readonly echoDropSidecarSha?: string;
+  /**
+   * PR-680 (S1): sha256 of the ordered realpath list of the assembly folders leg EM measured under (one per line, joined
+   * with "\n"; `GatedBuild.echoDropAssemblyDirsSha`). The list itself is a machine path and lives in `.gated` only.
+   */
+  readonly echoDropAssemblyDirsSha?: string;
+  /** PR-680 (r5b): the folders' listing hash (`GatedBuild.echoDropAssemblyHash`). */
+  readonly echoDropAssemblyHash?: string;
+  /** PR-680 (r5b): the file count under them (`GatedBuild.echoDropAssemblyFiles`). */
+  readonly echoDropAssemblyFiles?: number;
+  /** PR-680 (r5b): the requests per daemon leg EM measured, the consumer's depth cap (`GatedBuild.echoDropRequests`). */
+  readonly echoDropRequests?: number;
+  /** PR-680: how many measured daemons ran at once (`GatedBuild.echoDropPool`), a positive integer. */
+  readonly echoDropPool?: number;
+  /** PR-680: its contents' sha256, or "missing" (`GatedBuild.echoDropConfigSha`). */
+  readonly echoDropConfigSha?: string;
   /**
    * R886: the sha256 of the .NET sidecar dll built from this build's commit, or why it was not
    * built. A record only: nothing here moves a verdict, and the path is local, so it is not kept
@@ -918,7 +987,20 @@ const GATED_BUILD_KEYS = new Set([
   "gatedAt",
   "warnFacts",
   "batchFacts",
+  "sidecarFacts",
+  "sidecarPolicySha",
+  "echoDropFacts",
+  "echoDropSidecarSha",
+  "echoDropAssemblyDirsSha",
+  "echoDropAssemblyHash",
+  "echoDropAssemblyFiles",
+  "echoDropRequests",
+  "echoDropPool",
+  "echoDropConfigSha",
 ]);
+
+/** PR-680 (S1): machine paths `.gated` keeps and the committed ledger must never carry. */
+const LEDGER_PATH_KEYS = ["echoDropAssemblyDirs", "echoDropConfigPath"] as const;
 
 /** A digest of what a pin judges and changes, so an edit of a root pin cannot pass unseen. */
 export function v3ReadingsDigest(pin: V3BuildPin): string {
@@ -931,6 +1013,9 @@ export function v3ReadingsDigest(pin: V3BuildPin): string {
 
 /** The fault in one raw entry, or undefined. */
 function gatedBuildFault(e: Record<string, unknown>): string | undefined {
+  for (const k of LEDGER_PATH_KEYS)
+    if (k in e)
+      return `"${k}" is a machine path: the committed ledger keeps its sha (echoDropAssemblyDirsSha, echoDropConfigSha), never the path`;
   for (const k of Object.keys(e)) if (!GATED_BUILD_KEYS.has(k)) return `unknown key "${k}"`;
   for (const k of ["id", "version", "readingsFrom", "gatedAt"])
     if (typeof e[k] !== "string" || e[k] === "") return `no ${k}`;
@@ -955,6 +1040,55 @@ function gatedBuildFault(e: Record<string, unknown>): string | undefined {
     (typeof bf !== "object" || bf === null || Object.values(bf).some((v) => typeof v !== "string"))
   )
     return "batchFacts must map names to strings";
+  const sf = e.sidecarFacts;
+  if (
+    sf !== undefined &&
+    (typeof sf !== "object" || sf === null || Object.values(sf).some((v) => typeof v !== "string"))
+  )
+    return "sidecarFacts must map names to strings";
+  const ef = e.echoDropFacts;
+  if (
+    ef !== undefined &&
+    (typeof ef !== "object" || ef === null || Object.values(ef).some((v) => typeof v !== "string"))
+  )
+    return "echoDropFacts must map names to strings";
+  if (
+    e.echoDropSidecarSha !== undefined &&
+    (typeof e.echoDropSidecarSha !== "string" || !/^[0-9a-f]{64}$/.test(e.echoDropSidecarSha))
+  )
+    return "bad echoDropSidecarSha";
+  if (
+    e.echoDropAssemblyDirsSha !== undefined &&
+    (typeof e.echoDropAssemblyDirsSha !== "string" ||
+      !/^[0-9a-f]{64}$/.test(e.echoDropAssemblyDirsSha))
+  )
+    return "bad echoDropAssemblyDirsSha";
+  if (
+    e.echoDropAssemblyHash !== undefined &&
+    (typeof e.echoDropAssemblyHash !== "string" || !/^[0-9a-f]{64}$/.test(e.echoDropAssemblyHash))
+  )
+    return "bad echoDropAssemblyHash";
+  for (const k of ["echoDropAssemblyFiles", "echoDropRequests"] as const) {
+    const n = e[k];
+    if (n !== undefined && (typeof n !== "number" || !Number.isInteger(n) || n < 0))
+      return `bad ${k}`;
+  }
+  if (
+    e.echoDropPool !== undefined &&
+    (typeof e.echoDropPool !== "number" || !Number.isInteger(e.echoDropPool) || e.echoDropPool < 1)
+  )
+    return "bad echoDropPool";
+  if (
+    e.echoDropConfigSha !== undefined &&
+    (typeof e.echoDropConfigSha !== "string" ||
+      !/^(?:[0-9a-f]{64}|missing)$/.test(e.echoDropConfigSha))
+  )
+    return "bad echoDropConfigSha";
+  if (
+    e.sidecarPolicySha !== undefined &&
+    (typeof e.sidecarPolicySha !== "string" || !/^[0-9a-f]{40}$/.test(e.sidecarPolicySha))
+  )
+    return "bad sidecarPolicySha";
   if (
     e.dotnetSidecarSha256 !== undefined &&
     (typeof e.dotnetSidecarSha256 !== "string" || !/^[0-9a-f]{64}$/.test(e.dotnetSidecarSha256))
@@ -1151,6 +1285,14 @@ export const baselineBatchingFor = (
 /** PR-256 (rule 7): the leg-C capability fact `alRunnerV3.stopGroups` needs (upstream #8564). */
 export const STOP_GROUPS_FACT = "stop-groups";
 
+/** PR-402 (R1182): the capability fact `alRunnerV3.loginReplay` needs. Measured by the update gate (step 2); no record carries it yet. */
+export const LOGIN_REPLAY_FACT = "login-replay";
+
+/** PR-402: does this build's gate record read the `login-replay` fact `matches`? */
+export function loginReplayFor(gated: Pick<GatedBuild, "batchFacts"> | undefined): boolean {
+  return gated?.batchFacts?.[LOGIN_REPLAY_FACT] === "matches";
+}
+
 /**
  * PR-256 (rule 7): does this build's own gate record (`.gated` or the manifest row, as PR-117's capability
  * facts) read the `stop-groups` fact `matches`? No record carries it yet: the probe and the gate of the first
@@ -1158,6 +1300,53 @@ export const STOP_GROUPS_FACT = "stop-groups";
  */
 export function stopGroupsFor(gated: Pick<GatedBuild, "batchFacts"> | undefined): boolean {
   return gated?.batchFacts?.[STOP_GROUPS_FACT] === "matches";
+}
+
+/** PR-679: the fact leg ED writes into a gate record whose ED passed. */
+export const ECHO_DROP_FACT = "echo-drop-leg";
+
+/**
+ * PR-680 (r5b): leg EM's two facts, one per set of paths a mutant request can be on with a PASSED sidecar: the sidecar
+ * (`echo-drop:sidecar`), the sidecar and stop groups (`echo-drop:sidecar+stop`). A request drops its echoes only when the
+ * key of its EXACT set reads `matches`. The sets `{}` and `{stop}` have no key: they never lift (the embedded helper,
+ * PR-688), except `{}` under PR-679's own rule in a leg-ED or test session that rules the helper out.
+ */
+export const ECHO_MODE_FACTS = ["echo-drop:sidecar", "echo-drop:sidecar+stop"] as const;
+export type EchoModeFact = (typeof ECHO_MODE_FACTS)[number];
+
+/** PR-680: the key of a request's set; `undefined` for a set that has none (`{}` and `{stop}`: never lifted by a key). */
+export function echoModeKeyFor(set: {
+  readonly sidecar: boolean;
+  readonly stop: boolean;
+}): EchoModeFact | undefined {
+  if (set.sidecar && set.stop) return "echo-drop:sidecar+stop";
+  if (set.sidecar) return "echo-drop:sidecar";
+  return undefined;
+}
+
+/**
+ * PR-679 (R1327 step 2), condition 1: why this build's own record does NOT let a session drop the group echoes,
+ * or `undefined` when it does. All four must hold: leg C's `entry-no-cross-selector-cache`, leg SC's
+ * `entry-no-cross-sidecar-static`, the policy sha leg SC read it under, and leg ED's own pass. A candidate's
+ * bare record has none of them.
+ */
+export function echoDropOffReason(
+  gated:
+    | Pick<GatedBuild, "batchFacts" | "sidecarFacts" | "sidecarPolicySha" | "echoDropFacts">
+    | undefined,
+): string | undefined {
+  const sel = gated?.batchFacts?.["entry-no-cross-selector-cache"];
+  if (sel !== "matches")
+    return `the build's record reads entry-no-cross-selector-cache ${sel ?? "absent"}, not matches`;
+  const sc = gated?.sidecarFacts?.["entry-no-cross-sidecar-static"];
+  if (sc !== "matches")
+    return `the build's record reads entry-no-cross-sidecar-static ${sc ?? "absent"}, not matches`;
+  if (gated?.sidecarPolicySha === undefined || !/^[0-9a-f]{40}$/.test(gated.sidecarPolicySha))
+    return "the build's record has no sidecarPolicySha";
+  const ed = gated.echoDropFacts?.[ECHO_DROP_FACT];
+  if (ed !== "matches")
+    return `the build's record reads ${ECHO_DROP_FACT} ${ed ?? "absent"}, not matches`;
+  return undefined;
 }
 
 /** R782: does this exact build's pin record #5798 as fixed (version line AND sha256)? */

@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { closeSync, existsSync, openSync, writeSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, statSync, writeSync } from "node:fs";
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -62,11 +62,13 @@ import {
   resolveAssemblyProbingPaths,
 } from "./assembly-probing-paths";
 import type { BackendKind, BackendStatus, ExecutionBackend } from "./backend";
-import { isBcdev, isLocalRunner } from "./backend";
+import { isBcServer, isBcdev, isBcdevClient, isLocalRunner } from "./backend";
 import { readTargetSource } from "./baseline-snapshot";
 import { bcFetch } from "./bc-fetch";
 import { refuseRetiredBcHost } from "./bc-host";
-import { BcDevMcpBackend } from "./bcdev-backend";
+import { BC_OPERATION_LIMIT_MS, bcBudgetCapMs } from "./bc-operation-limit";
+import { assertBcReachPruneConfig, bcReachPruneFromEnv } from "./bc-reach-prune";
+import { BcDevMcpBackend, DEFAULT_COVERAGE_MODE } from "./bcdev-backend";
 import type { BcDevConfig } from "./bcdev-backend";
 import { renderVersion } from "./build-info";
 import {
@@ -83,6 +85,7 @@ import {
   cliOk,
   wantsEnvelope,
 } from "./cli-envelope";
+import { BcdevClientExperimentalError, ClientModeRefusedError } from "./client-mode";
 import { monoNow } from "./clock";
 import {
   ConfirmBackendNotBcdevError,
@@ -115,6 +118,8 @@ import {
 } from "./env-tool-session";
 import type { EnvToolSession } from "./env-tool-session";
 import { loadEquivalenceMarks } from "./equivalence-marks";
+import { HybridBackendNotBcdevError } from "./hybrid-gate";
+import { mergeHybrid, renderHybrid } from "./hybrid-merge";
 import { symbolPackageIdentity } from "./published-test-app";
 import { watchProjectInputs } from "./source-drift";
 import { type CachedPackage, type TextSearchApp, readCachedPackage } from "./text-search-fields";
@@ -133,9 +138,10 @@ import { formatFailure } from "./format-failure";
 import { ApiBaseUnsetError, HarnessVerifier, UnfilteredExtensionsQueryError } from "./harness";
 import type { HarnessDetails, LeaseSnapshot } from "./harness";
 import { httpPolicyLines, httpPolicyOf } from "./http-policy";
-import { largeFoldWarning } from "./large-fold";
+import { shapedTestCodeunits } from "./isolation-shape";
+import { largeFoldWarning, methodGuardsRefusal, methodsOverGuardLimit } from "./large-fold";
 import { type ForceResetOutcome, LeaseClient, LeaseUnavailableError } from "./lease";
-import { changedLinesSince, parseLineArg } from "./line-filter";
+import { changedLinesSince, isEnumeratedAl, parseLineArg } from "./line-filter";
 import type { ChangedSinceSource, LineRange } from "./line-filter";
 import { toMutationElements, toMutationElementsHtml } from "./mutation-elements";
 import {
@@ -147,6 +153,7 @@ import {
   REQUEST_CEILING_MS,
   SIGNAL_STOP_EXIT_CODE,
   SLIM_LEFT_OUT,
+  STOP_GRACE_MS,
   defaultQuarantineDir,
   generateMutationSet,
   operatorTiers,
@@ -201,8 +208,8 @@ import {
   runVerify,
   testProjectNestedProblem,
 } from "./verify";
-import { setPackageCacheDirs, walkFiles } from "./walk";
-import { type RecheckRunner, recheckSiteKey } from "./withheld-recheck";
+import { setPackageCacheDirs, walkFiles, walkFilesSync } from "./walk";
+import { type RecheckRunner, recheckSiteKey, scaledRecheckBudget } from "./withheld-recheck";
 
 /**
  * `cli.ts` is argument marshaling only — everything that decides pass/fail
@@ -440,11 +447,17 @@ async function readDependencyCodeunits(
  *  al-runner is refused by name, never as "unknown". */
 function parseBackendKind(raw: string | undefined): BackendKind {
   if (raw === undefined || raw === "") {
-    throw new Error('missing required --backend <"bcdev" | "al-runner-v3">');
+    throw new Error(
+      'missing required --backend <"bcdev" | "al-runner-v3" | "bcdev-client" (experimental)>',
+    );
   }
   if (raw === RETIRED_V2_BACKEND) throw new AlRunnerV2RetiredError(V2_RETIRED_BACKEND_FLAG);
-  if (raw !== "bcdev" && raw !== "al-runner-v3") {
-    throw new Error(`unknown --backend "${raw}" (expected "bcdev" or "al-runner-v3")`);
+  // PR-479: "bcdev-client" is parsed here and refused without `--experimental-client-mode` where the backend is built
+  // (`buildBackend`), so no parse path can quietly turn it on.
+  if (raw !== "bcdev" && raw !== "al-runner-v3" && raw !== "bcdev-client") {
+    throw new Error(
+      `unknown --backend "${raw}" (expected "bcdev", "al-runner-v3" or "bcdev-client" (experimental))`,
+    );
   }
   return raw;
 }
@@ -456,9 +469,8 @@ export const DRY_RUN_REFUSED = [
   "workers",
   "keep-env",
   "allow-expiring-env",
-  "selector-id",
-  "control-id",
-  "table-id",
+  // R1252: --selector-id, --control-id and --table-id left the list: a dry run checks the ids it would inject against
+  // the target's idRanges, so a project whose ranges exclude the defaults must be able to name its own.
   "skip-known-survivors",
   "max-guards-per-batch",
   "max-methods-per-call",
@@ -466,12 +478,19 @@ export const DRY_RUN_REFUSED = [
   "no-group-runs",
   "retry-stranded",
   "stop-hung-sessions",
+  "no-kill-ledger",
+  // PR-479: a dry run builds no backend, so the experimental gate has nothing to open.
+  "experimental-client-mode",
+  "tier-slowdown-stop",
   "fresh-probe",
   "isolate-tests",
   "fail-on-survivors",
   "confirm-from",
   "confirm-sample",
   "confirm-seed",
+  "hybrid-from",
+  "hybrid-audit",
+  "hybrid-seed",
   // PR-311: a dry run runs no test, so the session kind would do nothing.
   "ci-session-kind",
 ] as const;
@@ -479,6 +498,12 @@ export const DRY_RUN_REFUSED = [
 export interface DryRunCliConfig {
   readonly mode: "dry-run";
   readonly projectDir: string;
+  /**
+   * R1252: `--selector-id`/`--control-id`/`--table-id`, as the real run reads them (`RunCliConfig.selectorIdOverrides`).
+   * The dry run checks the resolved ids against the target's idRanges, so a project outside the default range can be
+   * previewed with its own ids.
+   */
+  readonly selectorIdOverrides?: Partial<SelectorConfig>;
   /** R266: `--out <file>` writes the dry-run listing as JSON (see `DryRunListing`). */
   readonly outPath?: string;
   /** R41: `--only` globs, absent when the run was not narrowed — see `RunCliConfig.only`.
@@ -608,6 +633,11 @@ export interface RunCliConfig {
    * and raises `tests-narrowed`; the report names each test in `excludedTests`.
    */
   readonly excludeTests?: readonly string[];
+  /**
+   * PR-583 (R1292): `--bcdev-warm-up <Codeunit.Method>`, bcdev only: before each live baseline, one throwaway run of
+   * this test, never counted (see `SessionConfig.bcdevWarmUp`). Changes no verdict and is not in the fingerprint.
+   */
+  readonly bcdevWarmUp?: string;
   /** PR-212 (R1113): `--keep-company-tests` runs the test methods that write the Company table; by default a BC run leaves them out. */
   readonly keepCompanyTests?: boolean;
   /** PR-307b: `--ci-session-kind`. It OVERRIDES the config's `ciSessionKind` (precedence: flag, then config, then unset). */
@@ -660,6 +690,15 @@ export interface RunCliConfig {
    * session on the user's server — see `SessionConfig.stopHungSessions`.
    */
   readonly stopHungSessions?: boolean;
+  /** PR-472: `--no-kill-ledger`, bcdev only; see `SessionConfig.killLedger`. */
+  readonly killLedger?: false;
+  /**
+   * PR-479: `--experimental-client-mode`. `--backend bcdev-client` is refused without it
+   * (`BcdevClientExperimentalError`, in `buildBackend`).
+   */
+  readonly experimentalClientMode?: true;
+  /** PR-466: `--tier-slowdown-stop`, bcdev only; see `SessionConfig.tierSlowdownStop`. */
+  readonly tierSlowdownStop?: true;
   /** R762: `--fresh-probe`, al-runner-v3 only: run the contract probe instead of replaying a cached pass. */
   readonly freshProbe?: boolean;
   /**
@@ -675,6 +714,12 @@ export interface RunCliConfig {
    * PR-171 (R1122): `--confirm-from <v3 report.json> [--confirm-sample <n>] [--confirm-seed <s>]`.
    * Deploy only the mutants that report selects. Absent means an ordinary run. See `SessionConfig.confirm`.
    */
+  readonly hybrid?: {
+    /** PR-556 (R1279): `--hybrid-from <v3 report.json> --hybrid-audit <n> [--hybrid-seed <s>]`. See `SessionConfig.hybrid`. */
+    readonly path: string;
+    readonly audit: number;
+    readonly seed?: string;
+  };
   readonly confirm?: {
     readonly path: string;
     readonly sample?: number;
@@ -916,6 +961,18 @@ export interface ConfirmMergeCliConfig {
   readonly outPath: string;
 }
 
+/**
+ * PR-556 (R1279): `lethal hybrid-merge <v3.json> <bc.json> --out <file>`. Joins a v3 report to the report of the
+ * `--hybrid-from` run made from it, recomputing every gate decision, and writes the NON-AUTHORITATIVE `lethal-hybrid`
+ * artifact. Reads those two files only.
+ */
+export interface HybridMergeCliConfig {
+  readonly mode: "hybrid-merge";
+  readonly v3Path: string;
+  readonly bcPath: string;
+  readonly outPath: string;
+}
+
 export interface ExplainCliConfig {
   readonly mode: "explain";
   readonly reportPath: string;
@@ -997,6 +1054,7 @@ export type CliConfig =
   | VerifyCliConfig
   | ExportCliConfig
   | ConfirmMergeCliConfig
+  | HybridMergeCliConfig
   | CampaignCliConfig
   | InitCliConfig
   | HelpCliConfig
@@ -1012,6 +1070,7 @@ export const VALID_SUBCOMMANDS = [
   "explain",
   "export",
   "confirm-merge",
+  "hybrid-merge",
   "campaign",
   "verify",
   "native-check",
@@ -1035,6 +1094,7 @@ const CAMPAIGN_ACTIONS = ["freeze", "anchors", "compare"] as const;
 const SUBCOMMANDS_TAKING_POSITIONALS: ReadonlySet<string> = new Set([
   "campaign",
   "confirm-merge",
+  "hybrid-merge",
   "explain",
   "export",
 ]);
@@ -1119,6 +1179,7 @@ USAGE
   lethal export            <report.json> --format mutation-elements --project <dir> --out <path>
                                          [--thresholds <high,low>]
   lethal confirm-merge     <v3.json> <bc.json> --out <path>
+  lethal hybrid-merge      <v3.json> <bc.json> --out <path>   (EXPERIMENTAL, non-authoritative: R1279)
   lethal campaign freeze   --manifest <path> --stage <name> --report <path> --expect-mutants <n>
   lethal campaign anchors  --manifest <path> --stage <name> --report <path> [--project <dir>]
   lethal campaign compare  --manifest <path> --stage <name> --report <path> [--json]
@@ -1198,6 +1259,10 @@ RUN — scope. These bound cost. --tests-only can change a verdict; the others c
                              a name that matches no test is refused). CAN CHANGE A VERDICT like
                              --tests-only; the report flags 'tests-narrowed' and lists it in
                              excludedTests
+  --bcdev-warm-up <name>     before each baseline that runs live, run this test (Codeunit.Method;
+                             bcdev only; an --exclude-test test may serve) once as a throwaway, so a
+                             cold server's first-touch load cannot time out a counted test. Never
+                             counted and changes no verdict; the report lists it (baselineWarmUps)
   --keep-company-tests       run the test methods that write the Company table (Insert, Delete or
                              Rename on a Record Company, in the method or in one test-app procedure
                              it calls). A BC run (bcdev, envtool) LEAVES THEM OUT by default and
@@ -1217,6 +1282,13 @@ RUN — scope. These bound cost. --tests-only can change a verdict; the others c
   --confirm-sample <n>       how many unnoted survivors to add (default 30; 0 turns it off). Needs
                              --confirm-from
   --confirm-seed <text>      the sample's seed (default: the sha256 of the report). Needs --confirm-from
+  --hybrid-from <v3.json>    EXPERIMENTAL, non-authoritative (R1279): keep an al-runner-v3 report's verdict
+                             where the hybrid gate trusts it and run only the rest on BC. Needs
+                             --hybrid-audit. Refuses any al-runner configuration not on the proven list
+                             (empty until the DO evidence run). Join with 'lethal hybrid-merge'
+  --hybrid-audit <n>         how many trusted rows also run on BC (about n; 0 audits none). Required
+                             with --hybrid-from
+  --hybrid-seed <text>       the audit's seed (default: the sha256 of the report). Needs --hybrid-from
   --allow-large-run        run more than ${LARGE_RUN_MUTANT_THRESHOLD} mutation sites (refused by default — a whole
                              real app costs days and usually cannot publish at all)
   --dry-run                  list what would be mutated; execute no tests. Reports both the raw
@@ -1246,16 +1318,21 @@ RUN — cost and recovery
                              count because BC recompiles server-side
   --mutant-timeout-ms <n>    floor for a mutant's time budget (default ${MIN_MUTANT_BUDGET_MS} ms; on al-runner-v3
                              max(60 s, 20 x the largest green baseline test + 5 s), R954). The budget is
-                             max(2 x that test's baseline, this). Exceeding it quarantines the run
+                             max(2 x that test's baseline, this). Exceeding it quarantines the run.
+                             On a BC server it is at most ${bcBudgetCapMs(STOP_GRACE_MS)} ms (R1296): a larger value is
+                             refused, and a larger derived budget is capped, with a warning
   --time-budget <seconds>    stop scheduling once the session has run this long: work in flight ends,
                              the report leaves out the mutants not reached (not survivors), and
                              --resume continues the run (R912)
   --baseline-timeout-ms <n>  how long one baseline test may run before LethAL stops it (default
-                             ${BASELINE_TIMEOUT_DEFAULT} ms). Raise it for a test that is slow, not hung
+                             ${BASELINE_TIMEOUT_DEFAULT} ms). Raise it for a test that is slow, not hung.
+                             On a BC server at most ${bcBudgetCapMs(STOP_GRACE_MS)} ms (R1296)
   --max-methods-per-call <n> cap the covering tests one RunMutantMany call runs (default: all that
                              fit --request-ceiling-ms). One call per mutant instead of one per test
   --request-ceiling-ms <n>   bound one RunMutantMany call (default ${REQUEST_CEILING_MS} ms; keep it under the
-                             gateway's idle timeout). A method that cannot fit runs alone
+                             gateway's idle timeout; on a BC server at most ${bcBudgetCapMs(STOP_GRACE_MS)} ms, BC's
+                             ${BC_OPERATION_LIMIT_MS} ms OData operation limit less the stop grace and a margin,
+                             R1296). A method that cannot fit runs alone
   --no-group-runs            run covering tests one RunMutant call each, as before R198
   --fresh-probe              al-runner-v3 only: run its contract probe now instead of replaying a
                              cached pass for the same build, packages and alc (R762). Same as
@@ -1280,6 +1357,29 @@ RUN — cost and recovery
                              the lease fence, but that id cannot be independently verified.
                              A baseline test, kill confirm or warm replay with NO mutant active
                              is stopped at its budget regardless of this flag (R658)
+  --no-kill-ledger           bcdev only. Try each mutant's tests in the fixed order (narrowest
+                             first, then by name), not the order that puts earlier killers first.
+                             No second walk of survivors is needed (R1174), but a kill can take
+                             more tests to reach. Verdicts may differ from the default in either
+                             direction: the flag uses one fixed order, the same for every mutant
+                             and free of earlier kills; the default reorders by earlier kills.
+                             killingTest and cost also move. Adds the kill-ledger-off
+                             caveat. A resume must use the same setting
+  --experimental-client-mode  opens --backend bcdev-client, an experimental backend that runs each
+                             test codeunit in a /cs client session with coverage OFF (a survivor
+                             may be a mutant no test reached; the client-no-coverage caveat is on
+                             every report). Needs LethAL Control 1.0.0.32 and "webClientBaseUrl"
+                             in the config's bcdev section. Refuses --stop-hung-sessions, --workers
+                             above 1 and a run whose tests write the Company table (unless
+                             --keep-company-tests). Round 1 has no driver yet
+  --tier-slowdown-stop       bcdev only. STOP the session when the BC tier slows down: the median
+                             passing test of the last 60 minutes (50 rows or more, the window full)
+                             runs at 2.5x its baseline own duration or more while the host's CPU
+                             pressure is under 20%. A spent budget, not a quarantine: the rows from
+                             the window's start are dropped as error, and --resume re-runs them after
+                             you restart the tier yourself (exit code 7). Without the flag the monitor
+                             only SHADOWS: a tier-slowdown-would-stop event and a report field, nothing
+                             stopped. A first cut (R1228). A resume must use the same setting
   --workers <n>              parallel workers. al-runner-v3 only, 2 to 8: N serve lanes of one
                              backend, with serve-entries and a build whose pin retires the §6
                              Sleep rule (else refused by name). The first latch or stop ends the
@@ -1493,6 +1593,7 @@ EXIT CODES
   ${TIME_BUDGET_EXIT_CODE} time budget reached (--time-budget; the report is partial, run --resume to continue)
   ${NO_MUTABLE_LINES_EXIT_CODE} no mutable lines (--lines or --changed-since kept no mutation site; nothing ran, no report is written)
   ${SURVIVORS_ON_CHANGED_LINES_EXIT_CODE} survivors on the changed lines (--fail-on-survivors; a survivor that al-runner-v3 caveats is listed apart and does not count; 3, 4 and 7 win)
+  ${PRUNE_AUDIT_MISMATCH_EXIT_CODE} prune audit mismatch (bcdev reach prune "on": pruned survivors are unchecked errors; 3 wins)
 
 A score is only as good as its caveats: read \`validity\` in the JSON report before quoting
 \`mutationScore\`. A survivor is a lead, not a proven test-suite gap.`;
@@ -1560,6 +1661,8 @@ export const RUN_FLAGS = {
   "tests-only": { type: "string", multiple: true },
   // R745: repeatable — see `RunCliConfig.excludeTests`.
   "exclude-test": { type: "string", multiple: true },
+  // PR-583 (R1292): see `RunCliConfig.bcdevWarmUp`.
+  "bcdev-warm-up": { type: "string" },
   // PR-212: see `RunCliConfig.keepCompanyTests`.
   "keep-company-tests": { type: "boolean", default: false },
   // PR-307b: see `RunCliConfig.ciSessionKind`.
@@ -1582,6 +1685,12 @@ export const RUN_FLAGS = {
   "retry-stranded": { type: "boolean", default: false },
   // R53: see `RunCliConfig.stopHungSessions`.
   "stop-hung-sessions": { type: "boolean", default: false },
+  // PR-472: see `RunCliConfig.killLedger`.
+  "no-kill-ledger": { type: "boolean", default: false },
+  // PR-479: see `RunCliConfig.experimentalClientMode`.
+  "experimental-client-mode": { type: "boolean", default: false },
+  // PR-466: see `RunCliConfig.tierSlowdownStop`.
+  "tier-slowdown-stop": { type: "boolean", default: false },
   // R48: see `RunCliConfig.allowLargeRun`.
   "allow-large-run": { type: "boolean", default: false },
   // R762: see `RunCliConfig.freshProbe`.
@@ -1629,10 +1738,15 @@ export const RUN_FLAGS = {
   "confirm-from": { type: "string" },
   "confirm-sample": { type: "string" },
   "confirm-seed": { type: "string" },
+  // PR-556 (R1279): see `RunCliConfig.hybrid`. Owned by `run` alone in FLAG_OWNERS.
+  "hybrid-from": { type: "string" },
+  "hybrid-audit": { type: "string" },
+  "hybrid-seed": { type: "string" },
 } as const;
 
 /** Flags only `lethal run` reads. One sentence serves them all: none has a second home. */
 const RUN_ONLY_FLAGS = [
+  "bcdev-warm-up",
   "skip-known-survivors",
   "dry-run",
   "workers",
@@ -1659,6 +1773,9 @@ const RUN_ONLY_FLAGS = [
   "resume-run",
   "retry-stranded",
   "stop-hung-sessions",
+  "no-kill-ledger",
+  "experimental-client-mode",
+  "tier-slowdown-stop",
   "keep-company-tests",
   "ci-session-kind",
   "allow-large-run",
@@ -1669,6 +1786,9 @@ const RUN_ONLY_FLAGS = [
   "confirm-from",
   "confirm-sample",
   "confirm-seed",
+  "hybrid-from",
+  "hybrid-audit",
+  "hybrid-seed",
 ] as const;
 
 /**
@@ -1723,7 +1843,7 @@ export const FLAG_OWNERS: ReadonlyArray<{
   { flag: "db", owners: ["run", "clear-ceiling", "verify"] },
   {
     flag: "out",
-    owners: ["run", "init", "export", "confirm-merge"],
+    owners: ["run", "init", "export", "confirm-merge", "hybrid-merge"],
     instead:
       "`lethal explain`, `lethal doctor --json` and `lethal verify` print JSON on stdout; redirect it to a file.",
   },
@@ -2159,6 +2279,25 @@ export function parseCliConfig(argv: readonly string[]): CliConfig {
     };
   }
 
+  if (subcommand === "hybrid-merge") {
+    const [, v3Path, bcPath, ...stray] = positionals;
+    if (v3Path === undefined || v3Path === "" || bcPath === undefined || bcPath === "") {
+      throw new Error(
+        "missing required <v3.json> <bc.json>: the al-runner-v3 report, then the report of the `lethal run --hybrid-from <v3.json>` run made from it.",
+      );
+    }
+    if (stray.length > 0) {
+      throw new Error(
+        `\`lethal hybrid-merge\` takes exactly two reports, <v3.json> <bc.json>; got stray argument(s): ${stray.join(" ")}`,
+      );
+    }
+    const outPath = values.out;
+    if (outPath === undefined || outPath === "") {
+      throw new Error("missing required --out <file> (where the lethal-hybrid JSON is written).");
+    }
+    return { mode: "hybrid-merge", v3Path, bcPath, outPath };
+  }
+
   if (subcommand === "confirm-merge") {
     const [, v3Path, bcPath, ...stray] = positionals;
     if (v3Path === undefined || v3Path === "" || bcPath === undefined || bcPath === "") {
@@ -2378,6 +2517,13 @@ export function parseCliConfig(argv: readonly string[]): CliConfig {
     excludeTestRaw !== undefined && excludeTestRaw.length > 0
       ? { excludeTests: excludeTestRaw }
       : {};
+  // PR-583 (R1292): the name is checked against the suite in `runSession` (before the lease).
+  const warmUpRaw = values["bcdev-warm-up"];
+  if (warmUpRaw !== undefined && warmUpRaw.trim() === "") {
+    throw new Error(
+      '--bcdev-warm-up requires a test name as Codeunit.Method (e.g. --bcdev-warm-up "My Tests.CheckTotal")',
+    );
+  }
 
   const maxGuardsRaw = values["max-guards-per-batch"];
   const maxGuardsPerBatch = maxGuardsRaw === undefined ? undefined : Number(maxGuardsRaw);
@@ -2464,6 +2610,20 @@ export function parseCliConfig(argv: readonly string[]): CliConfig {
       ? { resume: resumeRunId }
       : {};
 
+  // R3: `--selector-id`/`--control-id`/`--table-id` override the three injected object ids
+  // (DEFAULT_SELECTOR_IDS) independently — see `resolveSelectorIds`'s doc comment for why three
+  // explicit ids rather than one base+offsets. Parsed here (not left to `resolveSelectorIds`) so
+  // a non-integer/non-positive value is rejected at argv-parse time. R1252: before the dry-run
+  // branch, which reads them too.
+  const selectorIdFlag = parseObjectIdFlag(values["selector-id"], "selector-id");
+  const controlIdFlag = parseObjectIdFlag(values["control-id"], "control-id");
+  const tableIdFlag = parseObjectIdFlag(values["table-id"], "table-id");
+  const selectorIdOverrides: Partial<SelectorConfig> = {
+    ...(selectorIdFlag !== undefined ? { selectorId: selectorIdFlag } : {}),
+    ...(controlIdFlag !== undefined ? { controlId: controlIdFlag } : {}),
+    ...(tableIdFlag !== undefined ? { tableId: tableIdFlag } : {}),
+  };
+
   if (values["dry-run"] === true) {
     // A dry run executes nothing, so there is no per-mutant budget to floor and no prior verdict
     // to reuse. Accepting either silently would imply it had done something — the same reasoning
@@ -2477,6 +2637,9 @@ export function parseCliConfig(argv: readonly string[]): CliConfig {
       throw new Error(
         "--baseline-timeout-ms has no effect with --dry-run (a dry run runs no baseline)",
       );
+    }
+    if (warmUpRaw !== undefined) {
+      throw new Error("--bcdev-warm-up has no effect with --dry-run (a dry run runs no baseline)");
     }
     if (resumeLast || resumeRunRaw !== undefined) {
       throw new Error("--resume has no effect with --dry-run (a dry run records no verdicts)");
@@ -2505,6 +2668,13 @@ export function parseCliConfig(argv: readonly string[]): CliConfig {
         "--tests needs a folder: an empty --tests is refused (as 'lethal run' refuses it)",
       );
     }
+    // PR-479: a dry run previews a headless build; the experimental backend is not previewed.
+    if (values.backend !== undefined && isBcdevClient(parseBackendKind(values.backend))) {
+      throw new ClientModeRefusedError(
+        "dry-run",
+        "a dry run previews no client session; drop --dry-run, or preview with --backend bcdev",
+      );
+    }
     return {
       mode: "dry-run",
       projectDir,
@@ -2522,6 +2692,7 @@ export function parseCliConfig(argv: readonly string[]): CliConfig {
       ...exclude,
       ...operators,
       ...lineFilter,
+      ...(Object.keys(selectorIdOverrides).length > 0 ? { selectorIdOverrides } : {}),
     };
   }
 
@@ -2536,22 +2707,9 @@ export function parseCliConfig(argv: readonly string[]): CliConfig {
   if (!Number.isInteger(workers) || workers < 1)
     throw new Error("--workers must be a positive integer");
 
-  // R3: `--selector-id`/`--control-id`/`--table-id` override the three injected object ids
-  // (DEFAULT_SELECTOR_IDS) independently — see `resolveSelectorIds`'s doc comment for why three
-  // explicit ids rather than one base+offsets. Parsed here (not left to `resolveSelectorIds`) so
-  // a non-integer/non-positive value is rejected at argv-parse time, matching `--workers`
-  // immediately above.
-  const selectorIdFlag = parseObjectIdFlag(values["selector-id"], "selector-id");
-  const controlIdFlag = parseObjectIdFlag(values["control-id"], "control-id");
-  const tableIdFlag = parseObjectIdFlag(values["table-id"], "table-id");
   // PR-311: `--ci-session-kind` overrides the config's `ciSessionKind`; refused by name like the config's own value.
   // Read after the dry-run branch, which refuses the flag by name (a dry run runs no test).
   const ciSessionKindFlag = validateCiSessionKind(values["ci-session-kind"], "--ci-session-kind");
-  const selectorIdOverrides: Partial<SelectorConfig> = {
-    ...(selectorIdFlag !== undefined ? { selectorId: selectorIdFlag } : {}),
-    ...(controlIdFlag !== undefined ? { controlId: controlIdFlag } : {}),
-    ...(tableIdFlag !== undefined ? { tableId: tableIdFlag } : {}),
-  };
 
   // bcdev mutant activation is a single server-side record shared by every worker — server +
   // serverInstance + company, one row (Layer 5C-A: RunMutant's SetActive+run+ClearActive touches
@@ -2564,12 +2722,9 @@ export function parseCliConfig(argv: readonly string[]): CliConfig {
   // id to the same server instance. Real parallelism against the authoritative backend needs
   // per-container isolation (deferred to the container-pool layer) — reject rather than silently
   // corrupt results.
-  if (backendArg === "bcdev" && workers > 1) {
+  if (isBcServer(backendArg) && workers > 1) {
     throw new Error(
-      "--workers > 1 is not supported with --backend bcdev: mutant activation is a single " +
-        "server-side record shared by all workers, so concurrent workers would overwrite each " +
-        "other's active mutant. Parallel execution on a real BC server needs per-container " +
-        "isolation (deferred to the container-pool layer).",
+      `--workers > 1 is not supported with --backend ${backendArg}: mutant activation is a single server-side record shared by all workers, so concurrent workers would overwrite each other's active mutant. Parallel execution on a real BC server needs per-container isolation (deferred to the container-pool layer).`,
     );
   }
 
@@ -2631,6 +2786,38 @@ export function parseCliConfig(argv: readonly string[]): CliConfig {
   // The confirm run is the BC run: v3 is what its report came from, never what confirms it.
   if (confirmFrom !== undefined && !isBcdev(backendArg))
     throw new ConfirmBackendNotBcdevError(backendArg);
+  // PR-556 (R1279): the hybrid run. The audit size is required (no guessed default, spec §2).
+  const hybridFrom = values["hybrid-from"];
+  if (hybridFrom === "") {
+    throw new Error("--hybrid-from needs the path of an al-runner-v3 report (a run's --out file)");
+  }
+  if (hybridFrom === undefined) {
+    for (const f of ["hybrid-audit", "hybrid-seed"] as const) {
+      if (values[f] !== undefined) throw new Error(`--${f} needs --hybrid-from`);
+    }
+  }
+  const hybridAuditRaw = values["hybrid-audit"];
+  if (hybridFrom !== undefined && hybridAuditRaw === undefined) {
+    throw new Error(
+      "--hybrid-from needs --hybrid-audit <n>: how many trusted rows also run on BC (0 audits none). There is no default.",
+    );
+  }
+  if (hybridAuditRaw !== undefined && !/^\d+$/.test(hybridAuditRaw)) {
+    throw new Error(
+      `--hybrid-audit must be a whole number written in digits, 0 or more; got ${JSON.stringify(hybridAuditRaw)}`,
+    );
+  }
+  if (values["hybrid-seed"] === "") throw new Error("--hybrid-seed must not be empty");
+  if (hybridFrom !== undefined) {
+    if (!isBcdev(backendArg)) throw new HybridBackendNotBcdevError(backendArg);
+    if (confirmFrom !== undefined)
+      throw new Error("--hybrid-from cannot be used with --confirm-from");
+    if (values["skip-known-survivors"] === true) {
+      throw new Error(
+        "--hybrid-from cannot be used with --skip-known-survivors: a known-survivor row is not a measurement made in this run",
+      );
+    }
+  }
   // R586 (T16): v3 runs on Linux and (fork) Windows only.
   if (backendArg === "al-runner-v3") {
     refuseV3Platform();
@@ -2662,6 +2849,7 @@ export function parseCliConfig(argv: readonly string[]): CliConfig {
     ...lineFilter,
     ...testsOnly,
     ...excludeTests,
+    ...(warmUpRaw !== undefined ? { bcdevWarmUp: warmUpRaw } : {}),
     ...(maxGuardsPerBatch !== undefined ? { maxGuardsPerBatch } : {}),
     ...(mutantTimeoutMs !== undefined ? { mutantTimeoutMs } : {}),
     ...(timeBudgetSeconds !== undefined ? { timeBudgetSeconds } : {}),
@@ -2671,11 +2859,25 @@ export function parseCliConfig(argv: readonly string[]): CliConfig {
     ...(values["allow-large-run"] === true ? { allowLargeRun: true } : {}),
     ...(values["retry-stranded"] === true ? { retryStranded: true } : {}),
     ...(values["stop-hung-sessions"] === true ? { stopHungSessions: true } : {}),
+    ...(values["no-kill-ledger"] === true ? { killLedger: false as const } : {}),
+    ...(values["experimental-client-mode"] === true
+      ? { experimentalClientMode: true as const }
+      : {}),
+    ...(values["tier-slowdown-stop"] === true ? { tierSlowdownStop: true as const } : {}),
     ...(values["keep-company-tests"] === true ? { keepCompanyTests: true } : {}),
     ...(ciSessionKindFlag !== undefined ? { ciSessionKind: ciSessionKindFlag } : {}),
     ...(values["fresh-probe"] === true ? { freshProbe: true } : {}),
     ...(values["isolate-tests"] === true ? { isolateTests: true } : {}),
     ...(values["fail-on-survivors"] === true ? { failOnSurvivors: true as const } : {}),
+    ...(hybridFrom !== undefined && hybridAuditRaw !== undefined
+      ? {
+          hybrid: {
+            path: hybridFrom,
+            audit: Number(hybridAuditRaw),
+            ...(values["hybrid-seed"] !== undefined ? { seed: values["hybrid-seed"] } : {}),
+          },
+        }
+      : {}),
     ...(confirmFrom !== undefined
       ? {
           confirm: {
@@ -2774,8 +2976,12 @@ export interface BcDevConfigSection {
    * run on, so the green set and the verdicts stop coming from two different session types.
    * **The default since the R58 rollout (spec step 5)** — see `BcDevConfig.coverageMode` for the
    * measurement behind it. `"procedure"` (legacy hub) remains selectable for one release.
+   *
+   * PR-511 adds `"client-fenced"`: coverage from a bcdev-client session's page 130455. Valid only with
+   * `--backend bcdev-client` and refused by name on any other backend (the backend's constructor); on
+   * bcdev-client it is the only mode besides `"none"`. Opt-in: absent keeps coverage off.
    */
-  readonly coverageMode?: "procedure" | "none" | "fenced";
+  readonly coverageMode?: "procedure" | "none" | "fenced" | "client-fenced";
   /**
    * PR-42: the server owner's standing yes for `--stop-hung-sessions` on this server, so every
    * `lethal run --backend bcdev` with this config ends a hung mutant's session as if the flag were
@@ -2783,6 +2989,18 @@ export interface BcDevConfigSection {
    * `runFromCli`; `bc-linux-setup.ts` writes it for our own servers bc1-bc4.
    */
   readonly stopHungSessions?: boolean;
+  /**
+   * PR-479: the web client's base URL (for example `https://host:port/BC`). Only `--backend bcdev-client` reads it:
+   * `<it>/cs` is probed before anything is published. Absent, a bcdev-client run refuses (`client-session-unavailable`).
+   */
+  readonly webClientBaseUrl?: string;
+  /** PR-479: the built bcdev-client sidecar (a `.dll` run with dotnet, or an executable). Absent: the build output of `scripts/build-client-driver.ts`. */
+  readonly clientDriverPath?: string;
+  /**
+   * PR-653 (R1289): the SQLite file that holds the reach prune's replay evidence between runs, one per project and
+   * server, apart from a run's `--db`. Read only with `LETHAL_BC_REACH_PRUNE_REUSE=1`, which is refused without it.
+   */
+  readonly replayEvidenceStore?: string;
 }
 
 export interface LethalConfigFile {
@@ -3039,7 +3257,7 @@ export function validateBcDevConfig(
   }
   // R681: only the type said which modes exist. A typo ran silently as `none`, and "line" (a hub
   // mode the docs never offer) reached the hub, so an unknown value is refused by name.
-  const modes = ["procedure", "none", "fenced"];
+  const modes = ["procedure", "none", "fenced", "client-fenced"];
   if (raw.coverageMode !== undefined && !modes.includes(raw.coverageMode)) {
     throw new Error(
       `lethal.config.json "bcdev" section: "coverageMode" ${JSON.stringify(raw.coverageMode)} is not one of ${modes.map((m) => `"${m}"`).join(", ")}`,
@@ -3048,6 +3266,30 @@ export function validateBcDevConfig(
   if (raw.stopHungSessions !== undefined && typeof raw.stopHungSessions !== "boolean") {
     throw new Error(
       `lethal.config.json "bcdev" section: "stopHungSessions" ${JSON.stringify(raw.stopHungSessions)} is not true or false`,
+    );
+  }
+  if (
+    raw.webClientBaseUrl !== undefined &&
+    (typeof raw.webClientBaseUrl !== "string" || raw.webClientBaseUrl === "")
+  ) {
+    throw new Error(
+      `lethal.config.json "bcdev" section: "webClientBaseUrl" ${JSON.stringify(raw.webClientBaseUrl)} is not a non-empty string`,
+    );
+  }
+  if (
+    raw.clientDriverPath !== undefined &&
+    (typeof raw.clientDriverPath !== "string" || raw.clientDriverPath === "")
+  ) {
+    throw new Error(
+      `lethal.config.json, bcdev section: "clientDriverPath" ${JSON.stringify(raw.clientDriverPath)} is not a non-empty string`,
+    );
+  }
+  if (
+    raw.replayEvidenceStore !== undefined &&
+    (typeof raw.replayEvidenceStore !== "string" || raw.replayEvidenceStore === "")
+  ) {
+    throw new Error(
+      `lethal.config.json, bcdev section: "replayEvidenceStore" ${JSON.stringify(raw.replayEvidenceStore)} is not a non-empty string`,
     );
   }
   return raw as BcDevConfigSection;
@@ -3394,6 +3636,10 @@ export function bcDevBackendConfig(
   /** R53: the opt-in `--stop-hung-sessions`. Threaded here rather than read off the config file —
    *  it is a run-time choice about acting on the user's server, not a property of the target. */
   stopHungSessions?: boolean,
+  /** PR-479: build the experimental bcdev-client backend (the caller has checked `--experimental-client-mode`). */
+  clientMode?: boolean,
+  /** PR-479 round 3b: the config FILE's path, which the client driver reads its login from (a client run only). */
+  configPath?: string,
 ): BcDevConfig {
   return {
     mcpCommand: c.mcpCommand,
@@ -3408,6 +3654,12 @@ export function bcDevBackendConfig(
     ...(c.port !== undefined ? { port: c.port } : {}),
     ...(c.coverageMode !== undefined ? { coverageMode: c.coverageMode } : {}),
     ...(stopHungSessions === true ? { stopHungSessions: true } : {}),
+    ...(clientMode === true ? { clientMode: true as const } : {}),
+    ...(c.webClientBaseUrl !== undefined ? { webClientBaseUrl: c.webClientBaseUrl } : {}),
+    ...(c.clientDriverPath !== undefined ? { clientDriverPath: c.clientDriverPath } : {}),
+    ...(clientMode === true && configPath !== undefined
+      ? { clientConfigPath: resolve(configPath) }
+      : {}),
   };
 }
 
@@ -3436,7 +3688,7 @@ export function pinV3Binary(parsed: RunCliConfig, config: LethalConfigFile): Let
  * exact sites and covering tests, under the recheck's own budget. It carries no `recheck`, no `resume` and
  * no event subscriber of the main run: its events never reach the main stream.
  */
-export function v3RecheckOf(a: {
+export interface NestedMethodRunnerDeps {
   readonly parsed: RunCliConfig;
   readonly effectiveConfig: LethalConfigFile;
   readonly mainConfig: SessionConfig;
@@ -3444,7 +3696,9 @@ export function v3RecheckOf(a: {
   readonly runSession: (cfg: SessionConfig) => Promise<SessionReport>;
   readonly newStore: () => ResultsStore;
   readonly scratchRoot: string;
-}): SessionConfig["recheck"] | undefined {
+}
+
+export function v3RecheckOf(a: NestedMethodRunnerDeps): SessionConfig["recheck"] | undefined {
   if (a.parsed.backendKind !== "al-runner-v3") return undefined;
   // PR-182: an absent key means the config parser's default (on). No section: `buildBackend` refuses it by name.
   const raw = a.effectiveConfig.alRunnerV3;
@@ -3453,7 +3707,24 @@ export function v3RecheckOf(a: {
   if ((raw as { recheckWithheldKills?: unknown }).recheckWithheldKills === false) return undefined;
   const section = validateAlRunnerV3Config(raw);
   if (!section.recheckWithheldKills) return undefined;
-  const runner: RecheckRunner = async (req) => {
+  return {
+    budgetSeconds: section.recheckBudgetSeconds,
+    runner: v3NestedMethodRunner({ ...a, dir: "recheck", label: "recheck" }),
+  };
+}
+
+/**
+ * PR-537: PR-144's nested session, shared by the withheld-kill recheck (`dir` "recheck") and the shaped-survivor
+ * recheck (`dir` "shaped-recheck"): the main pass's config with isolation `method`, a fresh backend under
+ * `<scratchRoot>/<dir>` and an in-memory store, narrowed to the request's sites and tests. It carries neither recheck.
+ * PR-621 (R1299), PR-622 (R1313): both rechecks scale the nested budget with its own baseline time
+ * (`scaledRecheckBudget`).
+ */
+export function v3NestedMethodRunner(
+  a: NestedMethodRunnerDeps & { readonly dir: string; readonly label: string },
+): RecheckRunner {
+  return async (req) => {
+    let scale = scaledRecheckBudget(req.budgetSeconds, req.targets.length, undefined);
     const methodConfig: LethalConfigFile = {
       ...a.effectiveConfig,
       // PR-256 (rule 2): the recheck is a confirm path; it never carries the stop.
@@ -3463,15 +3734,22 @@ export function v3RecheckOf(a: {
         ...((a.effectiveConfig.alRunnerV3 as { stopGroups?: unknown }).stopGroups !== undefined
           ? { stopGroups: false }
           : {}),
+        // PR-402 review F1: nor the login replay, which no fact measures under method isolation.
+        ...((a.effectiveConfig.alRunnerV3 as { loginReplay?: unknown }).loginReplay !== undefined
+          ? { loginReplay: false }
+          : {}),
       },
     };
     const {
       recheck: _recheck,
+      // PR-537: nor the shaped-survivor recheck (the nested run is `method`, and must never recheck itself).
+      shapedRecheck: _shapedRecheck,
       resume: _resume,
       retryStranded: _retryStranded,
       skipKnownSurvivors: _skip,
       // PR-171: the nested run is narrowed to the targets' exact sites, which `--confirm-from` refuses.
       confirm: _confirm,
+      hybrid: _hybrid, // PR-556: the nested run measures its own targets on BC alone.
       lines: _lines,
       changedSince: _changedSince,
       emit: _emit,
@@ -3488,7 +3766,7 @@ export function v3RecheckOf(a: {
       end: t.mutant.startLine,
     }));
     const exactSites = new Set(req.targets.map((t) => recheckSiteKey(t.mutant)));
-    const backend = await a.build(methodConfig, join(a.scratchRoot, "recheck"));
+    const backend = await a.build(methodConfig, join(a.scratchRoot, a.dir));
     // PR-277 (R1158): a second signal during the recheck closes the nested daemons at once; the main session abandons
     // the run.
     const closeOnSignal = () => {
@@ -3498,6 +3776,9 @@ export function v3RecheckOf(a: {
     else req.signal?.addEventListener("abort", closeOnSignal, { once: true });
     const store = a.newStore();
     const events: RunEvent[] = [];
+    // PR-434: the nested session's own TIMING, folded live as the main run's is (its events never reach the main fold).
+    const timing = createTimingFold({ now: () => performance.now() });
+    let timingError: unknown;
     try {
       const report = await a.runSession({
         ...base,
@@ -3520,15 +3801,47 @@ export function v3RecheckOf(a: {
         reachTrace: null,
         // PR-303: nor does it prune: the recheck must run every covering test.
         reachPrune: false,
-        instrumentedDir: join(a.scratchRoot, "recheck-instrumented"),
-        emit: [(e) => events.push(e)],
+        instrumentedDir: join(a.scratchRoot, `${a.dir}-instrumented`),
+        emit: [
+          (e) => {
+            events.push(e);
+            try {
+              timing.add(e);
+            } catch (err) {
+              timingError ??= err;
+            }
+          },
+        ],
         lines,
         exactSites,
         keepOnlyTests: req.tests,
-        timeBudgetSeconds: req.budgetSeconds,
+        // PR-621 (R1299), PR-622: the recheck starts at the upper bound and is rescaled at each baseline's end.
+        timeBudgetSeconds: scale.seconds,
+        rescaleTimeBudget: (baselineSeconds: number) => {
+          scale = scaledRecheckBudget(req.budgetSeconds, req.targets.length, baselineSeconds);
+          return scale.seconds;
+        },
       });
       const ctx = report.validity.executionContexts.find((c) => c.binarySha256 !== undefined);
+      // PR-596 (R1299): the nested session stopped because its BUDGET ran out. The same `timeBudget` block also carries
+      // a signal's, the memory guard's, the daemon-churn guard's and the tier-slowdown monitor's stops (review M1):
+      // none of those is the budget, and none is helped by raising it, so none sets this.
+      const tb = report.timeBudget;
+      const budgetSpent =
+        tb !== undefined &&
+        tb.stoppedBySignal !== true &&
+        tb.stoppedByMemory === undefined &&
+        tb.stoppedByDaemonChurn === undefined &&
+        tb.stoppedByTierSlowdown === undefined
+          ? {
+              budgetSeconds: tb.budgetSeconds,
+              inBaseline: tb.baselineStopped !== undefined,
+              scale: scale.text,
+            }
+          : undefined;
       return {
+        ...(budgetSpent !== undefined ? { budgetSpent } : {}),
+        budgetScale: scale.text,
         rows: report.mutants,
         baseline: events.flatMap((e) =>
           e.type === "baseline-batch-finished"
@@ -3561,9 +3874,58 @@ export function v3RecheckOf(a: {
           `[lethal] recheck cleanup failed (best-effort): ${err instanceof Error ? err.message : String(err)}`,
         );
       }
+      // PR-434: on every exit, a failed or stopped nested run's partial TIMING included.
+      // Guarded as the main run's render is: a render error never replaces the nested result or its error.
+      let rendered: string | undefined;
+      try {
+        rendered = timingError === undefined ? timing.render() : undefined;
+      } catch (err) {
+        timingError ??= err;
+      }
+      if (rendered !== undefined) console.warn(`${a.label} (nested session) ${rendered}`);
+      else if (timingError !== undefined)
+        console.warn(
+          `[lethal] ${a.label} TIMING not printed: ${timingError instanceof Error ? timingError.message : String(timingError)}`,
+        );
     }
   };
-  return { budgetSeconds: section.recheckBudgetSeconds, runner };
+}
+
+/**
+ * PR-537 (R1269 (b)): `SessionConfig.shapedRecheck` for an al-runner v3 run (`undefined` on any other backend). The
+ * test app's AL files (`isEnumeratedAl`, links refused) are parsed for shaped test codeunits (`isolation-shape.ts`).
+ * Under isolation `auto`, absent or explicit, it is on, with PR-144's nested runner (`<scratch>/shaped-recheck`) and
+ * PR-144's budget. An explicit `"test"` or `"method"` gives `skipped`, which the report states.
+ */
+export async function v3ShapedRecheckOf(
+  a: NestedMethodRunnerDeps,
+): Promise<SessionConfig["shapedRecheck"] | undefined> {
+  if (a.parsed.backendKind !== "al-runner-v3") return undefined;
+  const raw = a.effectiveConfig.alRunnerV3;
+  if (typeof raw !== "object" || raw === null) return undefined;
+  // An invalid section is not judged here: `buildBackend` validates the same section before any session runs and
+  // refuses it by name (as `v3RecheckOf` leaves it), so no scored run ever goes without this recheck.
+  let section: ReturnType<typeof validateAlRunnerV3Config>;
+  try {
+    section = validateAlRunnerV3Config(raw);
+  } catch {
+    return undefined;
+  }
+  await initNativeParser();
+  const walked = walkFilesSync(a.parsed.testDir, { links: "refuse" });
+  const files = walked.files
+    .filter((f) => isEnumeratedAl(f))
+    .map((f) => ({ path: f, text: readFileSync(join(a.parsed.testDir, f), "utf8") }));
+  const { shaped, unparsed } = shapedTestCodeunits(files);
+  return {
+    shaped,
+    unparsed,
+    budgetSeconds: section.recheckBudgetSeconds,
+    runner: v3NestedMethodRunner({ ...a, dir: "shaped-recheck", label: "shaped-survivor recheck" }),
+    ...(section.isolation !== "auto"
+      ? { skipped: `isolation "${section.isolation}" is set explicitly` }
+      : {}),
+  };
 }
 
 /**
@@ -3622,6 +3984,12 @@ export async function resolveEnvToolSession(
     readonly envId: string;
   };
 }> {
+  if (isBcdevClient(parsed.backendKind) && configFile.envTool !== undefined) {
+    throw new ClientModeRefusedError(
+      "env-tool",
+      "an environment tool provisions a server this backend's /cs probe and client sessions do not know",
+    );
+  }
   if (parsed.backendKind !== "bcdev" || configFile.envTool === undefined) {
     return { effectiveConfig: configFile };
   }
@@ -3674,9 +4042,15 @@ export type BackendInputs = Pick<
   RunCliConfig,
   "backendKind" | "projectDir" | "testDir" | "stopHungSessions"
 > &
-  Partial<Pick<RunCliConfig, "freshProbe" | "isolateTests" | "baselineProcesses">> &
+  Partial<
+    Pick<
+      RunCliConfig,
+      "freshProbe" | "isolateTests" | "baselineProcesses" | "experimentalClientMode"
+    >
+  > &
   // R505: the run's own output files, which the source-drift watch must not count.
-  Partial<Pick<RunCliConfig, "dbPath" | "outPath" | "progressOutPath">>;
+  // PR-479 round 3b: `configPath`, the file a bcdev-client driver reads its login from.
+  Partial<Pick<RunCliConfig, "dbPath" | "outPath" | "progressOutPath" | "configPath">>;
 
 /**
  * The coverage mode a v3 run gets: the configured one, or "none" (with a warning naming the files)
@@ -3871,6 +4245,7 @@ export function v3SectionPassThrough(c: AlRunnerV3ConfigSection) {
     ...(c.companies !== undefined ? { companies: c.companies } : {}), // PR-282
     ...(c.refusedCutTail !== undefined ? { refusedCutTail: c.refusedCutTail } : {}), // PR-297; PR-347: an explicit false must reach the backend (default on)
     ...(c.stopGroups === true ? { stopGroups: true } : {}), // PR-256
+    ...(c.loginReplay === true ? { loginReplay: true } : {}), // PR-402
   };
 }
 
@@ -3943,6 +4318,7 @@ async function buildAlRunnerV3Backend(
       transport: c.transport,
       transportSource: c.transportSource,
       ...(c.transport === "serve-entries" ? { secondEcho: c.secondEcho } : {}),
+      ...(c.echoDrop !== undefined ? { echoDrop: c.echoDrop } : {}), // PR-679
     },
     deps.spawn,
     undefined,
@@ -3985,6 +4361,10 @@ export async function buildBackend(
   /** R900: the list `runFromCli` resolved before provisioning; absent, resolved here. */
   resolvedProbing?: ResolvedAssemblyProbingPaths,
 ): Promise<ExecutionBackend> {
+  // PR-479: the experimental gate, where the backend is built (never in `parseBackendKind`, so no parse path opens it).
+  if (isBcdevClient(parsed.backendKind) && parsed.experimentalClientMode !== true) {
+    throw new BcdevClientExperimentalError();
+  }
   // PR-194: every config refusal, in the one function `--dry-run` calls too.
   const pre = await preflightRunConfig({
     parsed,
@@ -4054,7 +4434,13 @@ export async function buildBackend(
   const verifier = new DeploymentVerifier(odataCfg);
   const harnessVerifier = new HarnessVerifier(odataCfg);
   return new BcDevMcpBackend(
-    bcDevBackendConfig(c, parsed.projectDir, parsed.stopHungSessions),
+    bcDevBackendConfig(
+      c,
+      parsed.projectDir,
+      parsed.stopHungSessions,
+      isBcdevClient(parsed.backendKind),
+      parsed.configPath,
+    ),
     undefined,
     { compiler, deployer, verifier, harnessVerifier },
     (targetAppId, artifactId, controlState) =>
@@ -4122,7 +4508,7 @@ export function leaseSessionFor(
   parsed: BackendInputs,
   configFile: LethalConfigFile,
 ): Pick<SessionConfig, "lease"> {
-  if (parsed.backendKind !== "bcdev") return {};
+  if (!isBcServer(parsed.backendKind)) return {};
   const c = validateBcDevConfig(configFile.bcdev);
   const odataCfg = odataCfgFor(c);
   const harnessVerifier = new HarnessVerifier(odataCfg);
@@ -4160,7 +4546,7 @@ export function permissionCanaryFor(
   parsed: RunCliConfig,
   configFile: LethalConfigFile,
 ): Pick<SessionConfig, "permissionCanary"> {
-  if (parsed.backendKind !== "bcdev") return {};
+  if (!isBcServer(parsed.backendKind)) return {};
   const client = new PermissionCanaryClient(odataCfgFor(validateBcDevConfig(configFile.bcdev)));
   return { permissionCanary: () => runPermissionCanary(client) };
 }
@@ -4203,7 +4589,7 @@ export function resourceIdentityFor(
   parsed: BackendInputs,
   configFile: LethalConfigFile,
 ): Pick<SessionConfig, "resourceServer" | "resourceServerInstance"> {
-  if (parsed.backendKind !== "bcdev") return {};
+  if (!isBcServer(parsed.backendKind)) return {};
   const c = validateBcDevConfig(configFile.bcdev);
   return { resourceServer: c.server, resourceServerInstance: c.serverInstance };
 }
@@ -4455,6 +4841,9 @@ export async function printDryRun(
   if (paths.backendKind === undefined || isBcdev(paths.backendKind)) {
     const foldWarning = largeFoldWarning(files, dryRunTierOf);
     if (foldWarning !== undefined) console.log(`NOTE: ${foldWarning.replace("[lethal] ", "")}`);
+    // PR-461: the run refuses these on bcdev; the dry run says so first.
+    const refusal = methodGuardsRefusal(methodsOverGuardLimit(files, dryRunTierOf));
+    if (refusal !== undefined) console.log(`NOTE: ${refusal.replace("[lethal] ", "")}`);
   }
   // R48: a dry run exists to answer "how big is this going to be", so it is the right place to say
   // that the answer is "too big to run". Saying it here — rather than only when `lethal run`
@@ -4733,6 +5122,41 @@ export function runOutputPaths(
   ];
 }
 
+/**
+ * R1253: `--resume` / `--resume-run` with a `--progress-out` file that already holds events. The file is opened for
+ * writing (`"w"`), so it would be truncated, and the earlier segment's event history (each group call's `ranCount` and
+ * `endedBy`, the timing, the warnings: none of it is in the store) would be lost without a word. Refused before anything
+ * else runs. An append was the other shape; it was not taken because every events reader (the timing fold, the itest
+ * timeline, v3-timing and others) reads one session per file: a second header line and a restarted `seq` mid-file would
+ * need each of them to learn segments. A class of its own, extending `Error` directly.
+ */
+export class ProgressOutResumeError extends Error {
+  constructor(path: string, bytes: number) {
+    super(
+      `progress-out-would-truncate: --resume with --progress-out ${path}, which already holds ${bytes} bytes of events: writing it would truncate the earlier segment's event history, which the store does not keep (R1253). Pass a new --progress-out path for this segment, or move ${path} aside first.`,
+    );
+    this.name = "ProgressOutResumeError";
+  }
+}
+
+/** R1253: the refusal for a resume whose `--progress-out` file exists and is not empty, else undefined. */
+export function progressOutResumeProblem(
+  parsed: Pick<RunCliConfig, "progressOutPath" | "resume">,
+  sizeOf: (path: string) => number | undefined = (p) => {
+    try {
+      return statSync(p).size;
+    } catch {
+      return undefined; // absent: nothing to lose
+    }
+  },
+): ProgressOutResumeError | undefined {
+  if (parsed.resume === undefined || parsed.progressOutPath === undefined) return undefined;
+  const bytes = sizeOf(parsed.progressOutPath);
+  return bytes !== undefined && bytes > 0
+    ? new ProgressOutResumeError(parsed.progressOutPath, bytes)
+    : undefined;
+}
+
 /** `runFromCliWithAccept` for a caller that needs the report alone. */
 export async function runFromCli(
   ...args: Parameters<typeof runFromCliWithAccept>
@@ -4779,6 +5203,9 @@ export async function runFromCliWithAccept(
   // mutated and published as target code. Campaign stages run through here too.
   const nested = await testProjectNestedProblem(given.projectDir, given.testDir, "lethal run");
   if (nested !== null) throw new TestProjectNestedError(nested);
+  // R1253: before any server call or file write.
+  const truncates = progressOutResumeProblem(given);
+  if (truncates !== undefined) throw truncates;
   const configFile = await loadLethalConfigFile(given.configPath);
   // PR-42: the bcdev section's standing yes turns the stop on for the whole run (backend, report,
   // resume), exactly as `--stop-hung-sessions` does; a non-boolean is refused by validateBcDevConfig.
@@ -4787,6 +5214,28 @@ export async function runFromCliWithAccept(
     configFile.bcdev?.stopHungSessions === true && configFile.envTool === undefined;
   const parsed: RunCliConfig =
     given.backendKind === "bcdev" && configStop ? { ...given, stopHungSessions: true } : given;
+  // PR-606: the reach prune's knob, refused by name before anything runs (the server-side check is the control's).
+  const bcReachPrune = bcReachPruneFromEnv(process.env, configFile.bcdev?.replayEvidenceStore);
+  if (bcReachPrune !== undefined) {
+    const g = parsed.groupRuns;
+    assertBcReachPruneConfig({
+      backendKind: parsed.backendKind,
+      // shortcut: hosted = an envTool section; a launch.json Sandbox target is not seen here (none is gated today).
+      hosted: configFile.envTool !== undefined,
+      coverageMode: configFile.bcdev?.coverageMode ?? DEFAULT_COVERAGE_MODE,
+      group:
+        g?.enabled === false
+          ? undefined
+          : {
+              maxMethodsPerCall: g?.maxMethodsPerCall ?? Number.POSITIVE_INFINITY,
+              requestCeilingMs: g?.requestCeilingMs ?? REQUEST_CEILING_MS,
+              stopGraceMs: STOP_GRACE_MS,
+            },
+      resume: parsed.resume !== undefined,
+      hybrid: parsed.hybrid !== undefined,
+      lend: parsed.skipKnownSurvivors,
+    });
+  }
   // R674 (R18's warning, which R654 S3 deleted with the .NET al-runner's branch): a configured
   // `envTool` section is silently unused on a local runner, since `resolveEnvToolSession` returns
   // early for every backend but bcdev. Warned, not refused: a config file is often shared across
@@ -5038,6 +5487,9 @@ export async function runFromCliWithAccept(
             // PR-171: the v3 report `--confirm-from` selects from, read once here.
             const confirmInput =
               parsed.confirm === undefined ? undefined : await readConfirmFile(parsed.confirm.path);
+            // PR-556: the v3 report `--hybrid-from` gates against, read and hashed the same way.
+            const hybridInput =
+              parsed.hybrid === undefined ? undefined : await readConfirmFile(parsed.hybrid.path);
             const mainConfig: SessionConfig = {
               backend,
               store,
@@ -5073,7 +5525,10 @@ export async function runFromCliWithAccept(
                 : {}),
               ...(parsed.testsOnly !== undefined ? { testsOnly: parsed.testsOnly } : {}),
               ...(parsed.excludeTests !== undefined ? { excludeTests: parsed.excludeTests } : {}),
+              ...(parsed.bcdevWarmUp !== undefined ? { bcdevWarmUp: parsed.bcdevWarmUp } : {}),
               ...(parsed.keepCompanyTests === true ? { keepCompanyTests: true } : {}),
+              // PR-479: the second gate, in `runSession` (the first is where the backend is built).
+              ...(parsed.experimentalClientMode === true ? { experimentalClientMode: true } : {}),
               ...(parsed.maxGuardsPerBatch !== undefined
                 ? { maxGuardsPerBatch: parsed.maxGuardsPerBatch }
                 : {}),
@@ -5087,7 +5542,19 @@ export async function runFromCliWithAccept(
                 ? { baselineTimeoutMs: parsed.baselineTimeoutMs }
                 : {}),
               ...(parsed.groupRuns !== undefined ? { groupRuns: parsed.groupRuns } : {}),
+              ...(bcReachPrune !== undefined ? { bcReachPrune } : {}),
               ...(parsed.resume !== undefined ? { resume: parsed.resume } : {}),
+              ...(parsed.hybrid !== undefined && hybridInput !== undefined
+                ? {
+                    hybrid: {
+                      inputPath: parsed.hybrid.path,
+                      input: hybridInput.value,
+                      inputSha256: hybridInput.sha256,
+                      audit: parsed.hybrid.audit,
+                      seed: parsed.hybrid.seed ?? hybridInput.sha256,
+                    },
+                  }
+                : {}),
               ...(parsed.confirm !== undefined && confirmInput !== undefined
                 ? {
                     confirm: {
@@ -5101,12 +5568,14 @@ export async function runFromCliWithAccept(
                     },
                   }
                 : {}),
+              ...(parsed.killLedger === false ? { killLedger: false as const } : {}),
+              ...(parsed.tierSlowdownStop === true ? { tierSlowdownStop: true as const } : {}),
               ...(parsed.retryStranded === true ? { retryStranded: true } : {}),
               ...(parsed.stopHungSessions === true ? { stopHungSessions: true } : {}),
               ...(equivalenceMarks !== undefined ? { equivalenceMarks } : {}),
               // R565: bcdev and envtool read dependency reports from the package cache alc compiles
               // against; al-runner's folders come from the backend and its provisioning.
-              ...(parsed.backendKind === "bcdev"
+              ...(isBcServer(parsed.backendKind)
                 ? {
                     dependencyPackageDirs: [
                       resolve(packageCachePathDefault(effectiveConfig.bcdev, parsed.projectDir)),
@@ -5140,9 +5609,22 @@ export async function runFromCliWithAccept(
               newStore: () => new ResultsStore(":memory:"),
               scratchRoot,
             });
-            report = await runTheSession(
-              recheck !== undefined ? { ...mainConfig, recheck } : mainConfig,
-            );
+            // PR-537: the shaped-survivor recheck (on for v3 `auto`), from the same pinned config.
+            const shapedRecheck = await v3ShapedRecheckOf({
+              parsed,
+              effectiveConfig,
+              mainConfig,
+              build: (cfg, dir) =>
+                build(parsed, cfg, dir, deploy, {}, selectorIds, source, probing),
+              runSession: runTheSession,
+              newStore: () => new ResultsStore(":memory:"),
+              scratchRoot,
+            });
+            report = await runTheSession({
+              ...mainConfig,
+              ...(recheck !== undefined ? { recheck } : {}),
+              ...(shapedRecheck !== undefined ? { shapedRecheck } : {}),
+            });
           } finally {
             // Best-effort cleanup — mirrors orchestrator.ts's own posture (~line 2056: "deliberately
             // swallow errors here... a failure here must not mask/replace whatever real error is already
@@ -5186,7 +5668,7 @@ export async function runFromCliWithAccept(
             }
             // Issue #22: in the `finally`, because a run that fails AFTER publishing leaves the
             // instrumented build on the server just the same, and that is when the user needs this most.
-            if (highestPublished !== undefined && parsed.backendKind === "bcdev") {
+            if (highestPublished !== undefined && isBcServer(parsed.backendKind)) {
               process.stderr.write(`${restoreNotice(highestPublished)}\n`);
             }
           }
@@ -5309,6 +5791,13 @@ export const NO_MUTABLE_LINES_EXIT_CODE = 8;
  * writes no report, so 9 never applies there. Not 5 or 6 (verify's).
  */
 export const SURVIVORS_ON_CHANGED_LINES_EXIT_CODE = 9;
+
+/**
+ * PR-671 §5. A bcdev reach-prune audit disagreed (`validity.caveats` carries `prune-audit-mismatch`): every pruned
+ * survivor is `error` / `prune-unchecked`, so the survivor list is not complete. Quarantine (3) wins; it wins over
+ * nothing scored (4), the time budget (7) and survivors (9). Only with `bcReachPrune` mode `on`.
+ */
+export const PRUNE_AUDIT_MISMATCH_EXIT_CODE = 10;
 
 /** The exit code a top-level error earns: 8 for the line-filter refusal, else 1. */
 export function exitCodeForError(err: unknown): number {
@@ -6338,6 +6827,13 @@ export function renderDoctorReport(report: DoctorReport, createModeCaveat?: stri
  * REFUSES to overwrite without `--force`, because a config holds credentials someone typed once.
  */
 export async function initFromCli(parsed: InitCliConfig): Promise<number> {
+  // PR-479: a client run has no config template of its own; the experimental backend is opened by hand.
+  if (parsed.backendKind !== undefined && isBcdevClient(parsed.backendKind)) {
+    throw new ClientModeRefusedError(
+      "init",
+      'init writes no config for the experimental backend; init with --backend bcdev, then add "webClientBaseUrl" to the bcdev section',
+    );
+  }
   const outPath = parsed.outPath ?? join(parsed.projectDir, "lethal.config.json");
   if (existsSync(outPath) && parsed.force !== true) {
     throw new Error(
@@ -6666,6 +7162,25 @@ export async function confirmMergeFromCli(parsed: ConfirmMergeCliConfig): Promis
   await writeFile(parsed.outPath, `${JSON.stringify(confirmation, null, 2)}\n`, "utf8");
   console.log(`wrote ${parsed.outPath}`);
   for (const line of renderConfirmation(confirmation)) console.log(line);
+  return 0;
+}
+
+/**
+ * PR-556 (R1279): `lethal hybrid-merge <v3.json> <bc.json> --out <file>`. Every refusal is made before the output is
+ * written, so a refused merge leaves no artifact behind.
+ */
+export async function hybridMergeFromCli(parsed: HybridMergeCliConfig): Promise<number> {
+  const v3 = await readConfirmFile(parsed.v3Path);
+  const bc = await readConfirmFile(parsed.bcPath);
+  const artifact = mergeHybrid({
+    v3: v3.value,
+    v3Sha256: v3.sha256,
+    bc: bc.value,
+    bcSha256: bc.sha256,
+  });
+  await writeFile(parsed.outPath, `${JSON.stringify(artifact, null, 2)}\n`, "utf8");
+  console.log(`wrote ${parsed.outPath}`);
+  for (const line of renderHybrid(artifact)) console.log(line);
   return 0;
 }
 
@@ -7173,6 +7688,8 @@ export function exitCodeForReport(
   accept?: AcceptResult,
 ): number {
   if (report.quarantined !== undefined) return QUARANTINED_EXIT_CODE;
+  if (report.validity.caveats.includes("prune-audit-mismatch"))
+    return PRUNE_AUDIT_MISMATCH_EXIT_CODE;
   if (report.validity.caveats.includes("all-errors")) return NOTHING_SCORED_EXIT_CODE;
   if (report.validity.caveats.includes("time-budget-reached")) return TIME_BUDGET_EXIT_CODE;
   if (failOnSurvivors && (changedLineSurvivors(report, accept)?.counted.length ?? 0) > 0) {
@@ -7265,14 +7782,31 @@ export async function dryRunFromCli(parsed: DryRunCliConfig): Promise<number> {
   // Only with a config AND a named backend: a dry run must still work before any config exists
   // (issue #21), and without `--backend` there is no backend to judge. With an `envTool` section the
   // bcdev fields come from provisioning, so the bcdev section is left to the real run.
+  // R1252: the ids the real run would inject: the flags, then the config's `selectorIds` section, then the defaults.
+  const dryRunIds = resolveSelectorIds(
+    parsed.selectorIdOverrides ?? {},
+    validateSelectorIdsConfig(dryRunConfig?.selectorIds),
+  );
   if (dryRunConfig !== undefined && parsed.backendKind !== undefined) {
     await preflightRunConfig({
       parsed: { backendKind: parsed.backendKind, projectDir: parsed.projectDir },
       configFile: dryRunConfig,
-      selectorIds: resolveSelectorIds({}, validateSelectorIdsConfig(dryRunConfig.selectorIds)),
+      selectorIds: dryRunIds,
       source: dryRunSource,
       deferBcdevSection: dryRunConfig.envTool !== undefined,
     });
+  } else if (parsed.selectorIdOverrides !== undefined) {
+    // R1252: ids given on the command line are always checked, even with no config or backend to judge: a flag that
+    // was read must never be silently unchecked.
+    await validateSelectorIdsForProject(parsed.projectDir, dryRunIds, dryRunSource, {
+      ...(dryRunConfig !== undefined ? { packageDirs: configuredPackageCaches(dryRunConfig) } : {}),
+      warn: () => {},
+    });
+  }
+  if (parsed.selectorIdOverrides !== undefined) {
+    console.log(
+      `object ids: selector ${dryRunIds.selectorId}, control ${dryRunIds.controlId}, table ${dryRunIds.tableId} (checked against the target's idRanges)`,
+    );
   }
   const dryRunLines = await resolveLineRanges(parsed, defaultSpawn, dryRunSource);
   await printDryRun(parsed.projectDir, parsed.only, {
@@ -7371,6 +7905,9 @@ async function main(): Promise<number> {
   }
   if (parsed.mode === "export") {
     return await exportFromCli(parsed);
+  }
+  if (parsed.mode === "hybrid-merge") {
+    return await hybridMergeFromCli(parsed);
   }
   if (parsed.mode === "confirm-merge") {
     return await confirmMergeFromCli(parsed);

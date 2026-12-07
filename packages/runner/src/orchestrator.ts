@@ -55,6 +55,7 @@ import {
   isMutableSite,
   numberIdentityOrdinals,
   objectHeadersOf,
+  parseIdRanges,
   planOneFile,
   reachLatchRefusedOwner,
   runIdentityEntries,
@@ -67,6 +68,7 @@ import {
   CARRY_WALK_ENV,
   REACH_PRUNE_ENV,
   V3_SINGLEINSTANCE_NOTE,
+  readCarrySkip,
 } from "./al-runner-v3-backend";
 import {
   type AppJsonPathChange,
@@ -97,7 +99,9 @@ import {
 import type { CompiledArtifact } from "./artifact";
 import type {
   BackendCapabilities,
+  BackendKind,
   CarryWalkResult,
+  CoverageMap,
   CoverageMode,
   ExecutionBackend,
   PackageUnread,
@@ -111,13 +115,17 @@ import type {
 } from "./backend";
 import {
   STOP_HUNG_SESSIONS_OFF_TEXT,
+  isBcServer,
   isBcdev,
+  isBcdevClient,
+  isClientFencedMode,
   isLocalRunner,
   isUnread,
   stopIsRetrySafe,
   weakerStopEvidence,
 } from "./backend";
 import {
+  appContentIdentity,
   decodeSource,
   hashAlTree,
   hashPackage,
@@ -126,8 +134,79 @@ import {
   snapshotApplies,
   targetAlFiles,
   testAppHashFor,
+  testAppReadFor,
 } from "./baseline-snapshot";
-import type { BaselineObservation, BaselineSnapshot } from "./baseline-snapshot";
+import type { BaselineObservation, BaselineSnapshot, TestAppRead } from "./baseline-snapshot";
+import { assertUnderBcOperationLimit, bcBudgetCapMs } from "./bc-operation-limit";
+import {
+  type QualificationDecision,
+  type SeedingRun,
+  decideQualification,
+  qualificationsOf,
+  seedBatch,
+  sourceSha256Of,
+} from "./bc-prune-qualification";
+import {
+  BcReachPruneRefusedError,
+  type BcReachPruneSettings,
+  PRUNE_AUDIT_DEFAULT_N,
+  PRUNE_AUDIT_MARKER,
+  PRUNE_AUDIT_MODE,
+  PRUNE_PLAN,
+  PRUNE_RUN_MARKER,
+  type PruneAuditResult,
+  type PruneReplay,
+  type ShadowMutant,
+  type WalkStep,
+  assertBcReachPruneConfig,
+  assertBcReachPruneOn,
+  attemptedSetGap,
+  batchEndAuditCandidates,
+  capEdge,
+  classifyBatchEndAudit,
+  classifyPruneAudit,
+  decideShadow,
+  ineligibleBecause,
+  layoutDeviation,
+  pruneAuditPicked,
+  pruneAuditReport,
+  pruneRowOf,
+  pruneStopFailure,
+  pruneTestKey,
+  pruneUncheckedNote,
+  replaysDisagree,
+  suffixByCall,
+  warmEvidence,
+} from "./bc-reach-prune";
+import {
+  type BatchKeyParts,
+  QualificationStore,
+  REUSE_MAX_AGE_MS,
+  ReplayEvidenceStore,
+  type ReuseBatch,
+  type ReuseLend,
+  type ReuseSequence,
+  planRunLend,
+  reuseBatchParts,
+  reuseBatchStart,
+  reuseFlush,
+  reuseKeyOf,
+  reuseKeyState,
+  reuseLend,
+  reuseNote,
+  reuseRowOf,
+} from "./bc-replay-reuse";
+import {
+  type LineEvidence,
+  type ReplayBackend,
+  type ReplayRound,
+  assertReplayControlVersion,
+  planCalls,
+  replayAnswerOf,
+  replayIsolating,
+  replaySequence,
+  serializeRound,
+} from "./bc-warm-evidence";
 import { PublishFailedError } from "./bcdev-backend";
 import {
   MAX_ISOLATION_COMPILES,
@@ -135,6 +214,35 @@ import {
   isolateBreakingMutants,
   parseAlcErrors,
 } from "./bisect";
+import {
+  type IdRange,
+  assertNoInterference,
+  assertNoOnRunCode,
+  assertNoUnmeasuredRoutes,
+  checkRunCoverageNotEmpty,
+  checkWitness,
+  inRanges,
+  targetRowsOnly,
+  testMethodBodies,
+} from "./client-coverage";
+import {
+  BcdevClientExperimentalError,
+  ClientConfirmationFailedError,
+  ClientModeRefusedError,
+  ClientNeverMixedError,
+  ClientSessionUnavailableError,
+} from "./client-mode";
+import { type ClientCodeunitResult, ClientRunFailure } from "./client-run";
+import {
+  type ClientCodeunit,
+  type ClientCodeunitBaseline,
+  clientCodeunitsOf,
+  clientReach,
+  confirmationFailures,
+  firstScoredFailure,
+  killReach,
+  redBefore,
+} from "./client-verdict";
 import { createSuspendWatch, monoNow, suspendMessage } from "./clock";
 import {
   type ClosedWorldResult,
@@ -167,6 +275,7 @@ import {
 } from "./dependency-report-source";
 import { dependentsWarning, readDependents } from "./dependents-warning";
 import type { PublishOutcome } from "./deployment-verifier";
+import { describeThrown } from "./describe-error";
 import {
   DependencyUnreadableError,
   type MicrosoftMode,
@@ -191,6 +300,10 @@ import {
 import {
   type BaselineClassification,
   type EventSubscriber,
+  type MutantCostMs,
+  type MutantPrune,
+  type PruneAuditReport,
+  type PruneMarker,
   type RunEmitter,
   type RunEvent,
   STREAM_SCHEMA_VERSION,
@@ -198,9 +311,25 @@ import {
 } from "./events";
 import type { HangRefusedFile, PreprocExcludedFile } from "./excluded-sites";
 import { ActivationFailure } from "./failure-classes";
+import {
+  type FreezeReading,
+  type FreezeWatch,
+  defaultFreezeWatch,
+  freezeWarnings,
+} from "./freeze-watch";
 import { UnfilteredExtensionsQueryError } from "./harness";
 import { homeDir } from "./home";
 import { type HttpPolicySummary, httpPolicyOf } from "./http-policy";
+import {
+  BASE_APPLICATION_ID,
+  HybridBackendNotBcdevError,
+  type HybridRunFacts,
+  checkBatchTests,
+  checkHybridRun,
+  provenConfiguration,
+} from "./hybrid-gate";
+import HYBRID_PROVEN_CONFIGS from "./hybrid-proven-configs.json";
+import { gateBatch, planHybrid, v3FactsOf } from "./hybrid-run";
 import {
   IsolationChoiceChangedError,
   type IsolationChoiceRow,
@@ -210,12 +339,19 @@ import {
   methodCodeunits,
   zeroGreenIsolationRow,
 } from "./isolation-auto";
-import { largeMethodSuspect, largeMethodWarning, largeMethodsOf } from "./large-fold";
+import type { TestCodeunitShape } from "./isolation-shape";
+import {
+  assertMethodGuards,
+  largeMethodSuspect,
+  largeMethodWarning,
+  largeMethodsOf,
+} from "./large-fold";
 import {
   type BeginPublishRefusal,
   LeaseUnavailableError,
   MAX_ATTEMPT_ID_LENGTH,
   MAX_TTL_SECONDS,
+  isRunOpKind,
 } from "./lease";
 import type { AcquireOutcome, Lease, LeaseApi } from "./lease";
 import { discoveredRelPaths, isEnumeratedAl, normalizeRelPath, spanTouches } from "./line-filter";
@@ -232,6 +368,7 @@ import {
   fileHoldsWrappedObject,
   wrappedRuleFor,
 } from "./line-map";
+import { linuxReportSaveTagger } from "./linux-report-save";
 import {
   type CostModel,
   DaemonChurnGuard,
@@ -239,12 +376,15 @@ import {
   ESTIMATE_NOT_A_BOUND,
   ESTIMATE_WARN_MS,
   TimeBudget,
+  V3_MUTANT_CHURN_CAP_CAUSE,
   codeunitTotals,
   cutWindows,
   estimateCovered,
   formatEstimate,
   mutantCost,
   splitWindowCaps,
+  windowCaps,
+  windowMethodsTotal,
 } from "./mutant-windows";
 import { nestedProjectWarning } from "./nested-project";
 import { checkObjectClashes, dependenciesOf } from "./object-clash";
@@ -282,9 +422,11 @@ import {
 } from "./publish-ceiling";
 import {
   type PublishedApp,
+  alSourceSetSha256,
   comparePublishedTestApp,
   isAlSourceEntry,
   parsePublishedApp,
+  publishedAlSourceSetSha256,
   publishedAlSources,
   publishedTestAppWarning,
   readAppIdentity,
@@ -292,7 +434,7 @@ import {
 import { QuarantineStore } from "./quarantine-store";
 import { ReachTrace, ReachTraceError, reachSiteKey } from "./reach-trace";
 import type { ReachNullCause } from "./reach-trace";
-import { buildReport, withheldKillOf } from "./report";
+import { RENEW_UNANSWERED_REASON_PREFIX, buildReport, withheldKillOf } from "./report";
 import type {
   Caveat,
   DeclarativeSiteFile,
@@ -312,20 +454,32 @@ import {
   STRANDED_SKIP_NOTE,
   buildResumeIndex,
   carriedVerdictFor,
+  recordedVerdictOf,
   sessionFingerprint,
   testDiscoveryMarker,
+  wasRecorded,
   wasStranded,
   withoutRefusedTests,
 } from "./resume";
 import type { CarriedVerdict, ResumeIndex, SessionFingerprintInput } from "./resume";
-import { CONTROL_DRAIN_MS } from "./run-mutant-transport";
+import { type PriorBaseline, baselineGradeFlips, driftAffected } from "./resume-baseline-drift";
+import {
+  type RestartBatchDecision,
+  type RestartResume,
+  assertRestartRowBatch,
+  decideRestartBatch,
+  restartResumeOf,
+} from "./resume-restart";
+import { CONTROL_DRAIN_MS, type FencedCoverageRow } from "./run-mutant-transport";
 import { describeRunnerDisagreement, isHubCoverageMode } from "./runner-disagreement";
 import {
   buildCoverageIndex,
   coverageFilter,
   filterHistory,
   identityKeyOf,
+  isCarryDisabled,
   numberingDigestOf,
+  numberingUnchanged,
   objectKeyOf,
   testKeyOf,
   twinSitesOf,
@@ -343,6 +497,13 @@ import {
 } from "./session-kind";
 import type { SessionKind } from "./session-kind";
 import { SessionSafety, SessionUnsafeError } from "./session-safety";
+import { runShapedRecheck } from "./shaped-recheck";
+import {
+  type SleepVerdict,
+  cachedSleepJudge,
+  readSleepVerdict,
+  suspendLogWarning,
+} from "./sleep-log";
 import {
   StaleDependencyMemberError,
   StaleTargetMemberError,
@@ -357,16 +518,19 @@ import {
 import {
   ISOLATION_AUTO_BUILD_TAG,
   type LendingSession,
+  NO_KILL_LEDGER_BUILD_TAG,
   PRUNED_NOTE,
   sameHiddenFiles,
 } from "./store";
 import type { ResultsStore } from "./store";
 import type {
   CarryHidden,
+  MutantRow,
   MutantVerdict,
   ResumeInputs,
   RunRow,
   RunnerKind,
+  StoredReach,
   TestAppIdentity,
 } from "./store";
 import { TestAppError } from "./test-app-publish";
@@ -390,6 +554,7 @@ import {
   orderCoveringTests,
   procedureScopeOf,
   recordKill,
+  seedKill,
 } from "./test-order";
 import {
   type ClosedWorld,
@@ -407,9 +572,21 @@ import {
   isTestPageNotRunMessage,
   testPageNotRunMessage,
 } from "./testpage-unsupported";
+import {
+  TIER_SLOWDOWN_SLEEP_DROPPED_CODE,
+  TierSlowdownMonitor,
+  type TierSlowdownStop,
+  readLoad1,
+  readPsiCpuAvg60,
+  storeReference,
+  tierSlowdownNote,
+  tierSlowdownWarning,
+  tierSlowdownWouldStopLine,
+} from "./tier-slowdown";
 import { reachPruneMessage } from "./timing-summary";
 import { AlRunnerV2RetiredError, RETIRED_V2_BACKEND, v2RetiredRun } from "./v2-retired";
 import { onSkippedLinks, refuseProjectLinks, walkFiles } from "./walk";
+import { WarmReplayCache, warmReplayKey } from "./warm-replay-cache";
 import { describeWebServiceHttpText } from "./webservice-http-text";
 import {
   type RecheckRunner,
@@ -1331,6 +1508,8 @@ export async function generateMutationSet(
     let caseLabelCollisionsHere = 0;
     const hangRefusedHere = new Map<string, number>();
     const carrierFile = canCarryMutationSelectorVar(root);
+    // R1359: per file, since it caches members by start offset.
+    const tagReportSave = linuxReportSaveTagger(ctx);
     visit(root, (node) => {
       for (const op of walkedOperators) {
         const targeted = op.targets(node, ctx);
@@ -1382,7 +1561,7 @@ export async function generateMutationSet(
               // whole batch. Counted and named below, never a silent shrink.
               caseLabelCollisionsHere++;
             } else if (validation.ok) {
-              specs.push(spec);
+              specs.push(tagReportSave(spec));
             } else {
               warn(
                 "mutation-spec-rejected",
@@ -1798,6 +1977,11 @@ export interface SessionConfig {
    * session reads its own before its first reader.
    */
   readonly source?: ReadonlyMap<string, Buffer>;
+  /**
+   * PR-658 (R1336): starts the run's freeze watch. Absent, `defaultFreezeWatch` (a real worker, or none under
+   * `LETHAL_FREEZE_WATCH=off`). A test seam: tests inject a fixed reading.
+   */
+  readonly freezeWatch?: () => FreezeWatch | undefined;
   readonly testDir: string;
   readonly instrumentedDir: string; // scratch output dir for schemata writes
   /**
@@ -1854,6 +2038,13 @@ export interface SessionConfig {
    */
   readonly excludeTests?: readonly string[];
   /**
+   * PR-583 (R1292): `--bcdev-warm-up <Codeunit.Method>`, bcdev only. Before each baseline that runs live, this one test
+   * runs once, unmutated, as a throwaway: no baseline row, no verdict reads it, not in the resume fingerprint. Resolved
+   * against the suite before `--exclude-test`, so an excluded test may serve. Logged (`baseline-warm-up`) and listed in
+   * the report (`baselineWarmUps`). Spec docs/superpowers/specs/2026-12-01-pr583-bcdev-warm-up.md.
+   */
+  readonly bcdevWarmUp?: string;
+  /**
    * PR-307 (R1168): the session kind the user's CI runs (`lethal.config.json`'s `ciSessionKind`, validated at load). NO
    * DEFAULT: unset, a run whose FINAL test list holds a session-kind-sensitive test is refused (`SessionKindUnsetError`).
    * Set, such tests are labelled in the report (`sessionKindSensitiveTests`) and `session-kind-mismatch` marks a backend of
@@ -1866,6 +2057,11 @@ export interface SessionConfig {
    * object they name is `error` / `left-out-test-reach`. al-runner-v3 never leaves them out.
    */
   readonly keepCompanyTests?: boolean;
+  /**
+   * PR-479: the experimental opt-in. `runSession` refuses a bcdev-client backend unless this is `true`, so a caller
+   * that builds the backend by hand cannot skip the `--experimental-client-mode` gate (`BcdevClientExperimentalError`).
+   */
+  readonly experimentalClientMode?: boolean;
   /**
    * PR-144, the withheld-kill recheck's nested session only: `Codeunit.Method` names; the suite is cut to
    * exactly these, after `--tests-only`. Sound only where each test runs alone, so it is refused unless the
@@ -1889,11 +2085,40 @@ export interface SessionConfig {
     readonly seed?: string;
   };
   /**
+   * PR-556 (R1279, `--hybrid-from`): EXPERIMENTAL, non-authoritative. Deploy the full set as usual; after each batch's
+   * baseline and coverage split, gate every mutant against this al-runner-v3 report (`hybrid-gate.ts`) and run on BC
+   * only the rows the gate does not trust, plus the seeded audit draw. Trusted rows are never recorded (no verdict, no
+   * store row); the `hybrid-batch-gated` event records each decision for `lethal hybrid-merge`. Refused beside
+   * `confirm`, `skipKnownSurvivors` and `exactSites`, and on any backend but bcdev.
+   */
+  readonly hybrid?: {
+    readonly inputPath: string;
+    readonly input: unknown;
+    readonly inputSha256: string;
+    readonly audit: number;
+    readonly seed: string;
+    /** TESTS ONLY: replaces the committed proven list (`hybrid-proven-configs.json`). The CLI never sets it. */
+    readonly proven?: readonly string[];
+  };
+  /**
    * PR-144 (`alRunnerV3.recheckWithheldKills`): after the main pass, re-run this session's withheld-kill
    * rows through `runner` (a nested session on a method-isolation backend) as its own step, with its own
    * budget, and replace each by a `mutant-rechecked` event. Absent: no recheck.
    */
   readonly recheck?: { readonly budgetSeconds: number; readonly runner: RecheckRunner };
+  /**
+   * PR-537 (R1269 (b)), al-runner v3 only: after the main pass (and `recheck`), re-run each `survived` row whose covering
+   * codeunits include a shaped test codeunit (`shaped`, from `isolation-shape.ts`) in a nested `method` session
+   * (`runner`, the same kind as `recheck`'s), and turn a nested kill into `killed`, marked. `skipped`: why it does not run
+   * (an explicit `"isolation": "test"` or `"method"`), reported. Absent: no recheck and no report field.
+   */
+  readonly shapedRecheck?: {
+    readonly shaped: ReadonlyMap<string, TestCodeunitShape>;
+    readonly unparsed: readonly string[];
+    readonly budgetSeconds: number;
+    readonly runner: RecheckRunner;
+    readonly skipped?: string;
+  };
   /**
    * R44: maximum injected guards per published artifact — see `PlanOptions.maxGuardsPerBatch`.
    * Absent means one artifact for everything, which is not publishable for a real app.
@@ -1917,6 +2142,12 @@ export interface SessionConfig {
    * is. A positive integer.
    */
   readonly timeBudgetSeconds?: number;
+  /**
+   * PR-621 (R1299): called at each `phase-left` `baseline` with the session's baseline seconds so far; its result
+   * becomes the time budget in seconds from then on. Only the nested sessions of the withheld-kill and (PR-622) the
+   * shaped-survivor rechecks set it (`scaledRecheckBudget`); absent, the budget stays `timeBudgetSeconds`.
+   */
+  readonly rescaleTimeBudget?: (baselineSeconds: number) => number;
   /**
    * R955, test seam: registers the handler that spends the time budget on SIGTERM or SIGINT and
    * returns its remover (called when the session ends). Defaults to `registerProcessStopSignal`.
@@ -1950,6 +2181,23 @@ export interface SessionConfig {
    */
   readonly stopHungSessions?: boolean;
   /**
+   * PR-472 (R197, R1174), `--no-kill-ledger`, OPT-IN, bcdev only. `false` turns the kill ledger's
+   * test order off for the run: every mutant's covering tests go in the no-ledger order, so R1174's
+   * re-walk is never asked for. Verdicts may differ from the default in either direction: the flag
+   * uses one fixed order (narrowest first, then name), the same for every mutant and free of earlier
+   * kills; the default reorders by earlier kills. `killingTest` and the cost also move. Such a run neither lends to nor
+   * borrows from a default run (history, resume). Absent: today's ledger order. Any other backend
+   * refuses it by name.
+   */
+  readonly killLedger?: false;
+  /**
+   * PR-466 (R1228, r5), `--tier-slowdown-stop`, OPT-IN, bcdev only. `true`: a tier-slowdown trigger STOPS the session
+   * (a spent budget, the window dropped, resumable). Absent: the monitor only SHADOWS (an event and a report field,
+   * nothing else). In the run's identity only when on, and a `--resume` across the flag is refused by name. Any other
+   * backend refuses it by name.
+   */
+  readonly tierSlowdownStop?: true;
+  /**
    * R198: how a mutant's covering tests are dispatched on a backend that has `runMany`.
    * `maxMethodsPerCall` caps one call (default unbounded; the gates force chunking with 2);
    * `requestCeilingMs` bounds one call (default `REQUEST_CEILING_MS`). `enabled: false` keeps
@@ -1960,6 +2208,8 @@ export interface SessionConfig {
     readonly maxMethodsPerCall?: number;
     readonly requestCeilingMs?: number;
   };
+  /** PR-606: `LETHAL_BC_REACH_PRUNE` plan or shadow (bc-reach-prune.ts), already refused where it cannot run. */
+  readonly bcReachPrune?: BcReachPruneSettings;
   /**
    * R172 proposal 3: the reader's equivalence rulings, already parsed and validated by the caller.
    *
@@ -2051,6 +2301,17 @@ export interface SessionConfig {
   readonly appVersion?: string;
   /** Default 1. R671: more than 1 is refused by name for every backend (no fan-out exists). */
   readonly workers?: number;
+  /** PR-466: where the tier-slowdown monitor's session-end arming line goes (a console line, not an event). Default `console.warn`. */
+  readonly tierSlowdownLine?: (line: string) => void;
+  /** PR-466: test seam for the host readers (`/proc/pressure/cpu` some avg60, `/proc/loadavg` load1). `null` is "unreadable". */
+  readonly tierSlowdownHost?: {
+    readonly psi?: () => number | null;
+    readonly load1?: () => number | null;
+    /** PR-589 (R1293): the suspend log's verdict on a wall-clock window (default: `cachedSleepJudge()`). */
+    readonly sleep?: (startWallMs: number, endWallMs: number) => SleepVerdict | undefined;
+    /** PR-589: the wall clock for the suspend log (default `Date.now`). */
+    readonly wallNow?: () => number;
+  };
   /** Machine-local durable-quarantine base directory (spec §9). Defaults to
    *  `~/.lethal/quarantine` via `defaultQuarantineDir()` when omitted; tests inject a scratch dir
    *  so quarantine state never leaks across test runs or into the real user's home directory. */
@@ -3531,6 +3792,17 @@ interface CoveringStep {
   /** R688: a group call BC refused whole with `suite-unresolved ... found 0`. Recorded only: the
    *  generator then runs that chunk's methods one at a time. */
   readonly discoveryRefused?: true;
+  /** PR-606: the planned call (0-based) this step was sent in, when it was sent exactly as planned. */
+  readonly planCall?: number;
+  /** PR-606: the control's `elapsedMs` for the whole call that ran this step (control 1.0.0.34). */
+  readonly callElapsedMs?: number;
+}
+
+/** PR-606: one mutant's planned calls (indexes into its `ordered`), the next to send, and why the walk left them. */
+interface PlanState {
+  readonly calls: readonly (readonly number[])[];
+  next: number;
+  offPlan: string | undefined;
 }
 
 /**
@@ -3646,6 +3918,13 @@ async function* coveringRuns(args: {
   readonly skip: ReadonlySet<number>;
   /** PR-81 (L1): runs just before each test is sent (a held confirm's re-activation). */
   readonly beforeRun?: () => Promise<void>;
+  /** PR-606: the prune's planned calls; followed until the first departure, then today's chunking. */
+  readonly plan?: PlanState;
+  /**
+   * PR-671 §3 step 4 (`on`): asked at the top of each round, AFTER the plan cursor check. True drops every call not yet
+   * sent. The consumer sets each part of its answer while it handles a step, before the next pull.
+   */
+  readonly stopWhen?: () => boolean;
 }): AsyncGenerator<CoveringStep, void, undefined> {
   const single = async (ref: TestMethodRef): Promise<CoveringStep> => {
     await args.beforeRun?.();
@@ -3666,21 +3945,56 @@ async function* coveringRuns(args: {
     work = [...work.slice(0, cursor), ...work.slice(cursor).filter((ref) => !skipped(ref))];
     const head = work[cursor];
     if (head === undefined) return;
+    // PR-606: the next planned call, when the walk is still on its plan and the tests at the cursor are that call's.
+    const plan = args.plan;
+    let planned = plan?.offPlan === undefined ? plan?.calls[plan.next] : undefined;
+    if (plan !== undefined && plan.offPlan === undefined) {
+      const got = work.slice(cursor, cursor + (planned?.length ?? 0));
+      if (
+        planned === undefined ||
+        got.length !== planned.length ||
+        planned.some((i, k) => {
+          const want = args.ordered[i];
+          const g = got[k];
+          return want === undefined || g === undefined || testKeyOf(want) !== testKeyOf(g);
+        })
+      ) {
+        plan.offPlan = `the tests at the cursor are not planned call ${plan.next + 1}`;
+        planned = undefined;
+      }
+    }
+    if (args.stopWhen?.() === true) return;
+    const planCall = plan !== undefined && planned !== undefined ? plan.next : undefined;
+    const leave = (why: string) => {
+      if (plan !== undefined && plan.offPlan === undefined) plan.offPlan = why;
+    };
     if (!fits(head)) {
-      yield await single(head);
+      const step = await single(head);
+      if (planCall !== undefined && planned?.length === 1 && plan !== undefined) {
+        plan.next += 1;
+        yield { ...step, planCall };
+      } else {
+        leave(`${head.method} does not fit a call but was planned with others`);
+        yield step;
+      }
       cursor += 1;
       continue;
     }
     const methods: { ref: TestMethodRef; budgetMs: number }[] = [];
     // R516 (M2): each method's budget SOURCE beside the `budgetMs` it is sent, index for index.
     const sources: BudgetSource[] = [];
-    for (let i = cursor; i < work.length && methods.length < group.maxMethodsPerCall; i++) {
+    const limit = planned !== undefined ? planned.length : group.maxMethodsPerCall;
+    for (let i = cursor; i < work.length && methods.length < limit; i++) {
       const ref = work[i];
       if (ref === undefined || !fits(ref)) break;
       const b = args.budgetOf(ref);
       methods.push({ ref, budgetMs: b.ms });
       sources.push(b.source);
     }
+    const onPlan = planCall !== undefined && methods.length === planned?.length;
+    if (planCall !== undefined && !onPlan)
+      leave(`planned call ${planCall + 1} holds a method that does not fit a call`);
+    const tag = onPlan && planCall !== undefined ? { planCall } : {};
     // R516 (M2): the budget method `position` (1-based) was SENT, read from the call itself.
     const sentAt = (position: number) => {
       const m = methods[position - 1];
@@ -3742,6 +4056,7 @@ async function* coveringRuns(args: {
       ) {
         // R688: BC refused the whole chunk because discovery listed no methods for one pair. Run
         // the chunk one method at a time instead; the consumer confirms any single found-0.
+        leave("a call was refused whole for a found-0 (R688)");
         yield {
           ...provenance,
           ref: verdict.ref,
@@ -3758,6 +4073,7 @@ async function* coveringRuns(args: {
         cursor += methods.length;
         continue;
       }
+      // PR-606: the plan is left only if the walk goes on (R577); the cursor check above sees that.
       yield {
         ...provenance,
         ref: verdict.ref,
@@ -3770,6 +4086,7 @@ async function* coveringRuns(args: {
         groupPosition: position,
         chunkPrefix: methods.slice(0, position),
         callSettings,
+        ...tag,
       };
       // R577 (I4): the consumer pulls again after a timeout only when its kill did not reproduce;
       // the walk then goes on after it. Every other call-level ending ends the walk, as before.
@@ -3777,6 +4094,18 @@ async function* coveringRuns(args: {
       cursor += position;
       continue;
     }
+    // PR-606: a planned call that ran whole moves the plan on; a cap leaves it. A failure ends the walk, or (R577) the
+    // walk goes on mid-call, which the cursor check above sees.
+    if (onPlan && plan !== undefined) {
+      if (out.result.endedBy === "complete" && out.result.ranCount === methods.length)
+        plan.next += 1;
+      else if (out.result.endedBy !== "failure")
+        leave(
+          `planned call ${plan.next + 1} ended by ${out.result.endedBy} after ${out.result.ranCount} of ${methods.length}`,
+        );
+    }
+    const elapsed =
+      out.result.elapsedMs !== undefined ? { callElapsedMs: out.result.elapsedMs } : {};
     for (const [i, verdict] of out.result.verdicts.entries()) {
       yield {
         ...provenance,
@@ -3788,6 +4117,8 @@ async function* coveringRuns(args: {
         groupPosition: i + 1,
         chunkPrefix: methods.slice(0, i + 1),
         callSettings,
+        ...tag,
+        ...elapsed,
       };
     }
     // `complete` means every method of THIS call ran (the transport refuses a `complete` with
@@ -3797,6 +4128,362 @@ async function* coveringRuns(args: {
     // the same way: the consumer breaks at a failure, so the walk ends there, except (R577, I4)
     // after a kill that did not reproduce, when the walk goes on after the failed method.
     cursor += out.result.ranCount;
+  }
+}
+
+/** PR-606 (review M1): a warm replay ended in a way that aborts the session, as the same ending would in the walk. */
+export class ReplayAbortError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ReplayAbortError";
+  }
+}
+
+/** PR-606: one batch's reach-prune inputs (`pruneBatchOf`). */
+interface PruneBatch {
+  readonly settings: BcReachPruneSettings;
+  /** Test (`pruneTestKey`) -> its cold baseline lines; absent when the batch has no usable cold row for it. */
+  readonly cold: ReadonlyMap<string, LineEvidence>;
+  /** The deployed artifact's id (random per publish), so no other publish's replay can ever match a key. */
+  readonly buildHash: string;
+  readonly server: string;
+  readonly controlVersion: string;
+  /** Every eligible mutant's `<objectKey>:<bcReachLine>` in the batch: where two replays must agree (review S1). */
+  readonly reachLines: readonly string[];
+  /** This batch's replays, by key: the first replay (also recorded) and, with the double replay, the second. */
+  readonly first: Map<string, ReplayRound>;
+  readonly second: Map<string, ReplayRound>;
+  /**
+   * PR-646 (spec §1): the tests that did not pass in an unmutated replay of this batch. Starts empty; its only writer
+   * is `replayIsolating`; no flag, config or file reaches it.
+   */
+  readonly od: Set<string>;
+  /**
+   * R1289 item 3: the `od` a `plan` run of this batch would have. No replay grows it; every mutant merges the entry a
+   * `plan` run would lend it (`planRunLend`). Under `on`, a file that does not act plans and lends with it.
+   */
+  readonly planOd: Set<string>;
+  /** PR-646 (spec §5, review r2 finding 2): each test in `od` -> the mutant whose replay added it (a re-walk keeps it). */
+  readonly odFoundBy: Map<string, string>;
+  /** PR-653: with the reuse knob and every key part known: the store and the batch-level key parts. Absent: no reuse. */
+  readonly reuseSetup?: {
+    readonly store: ReplayEvidenceStore;
+    readonly parts: BatchKeyParts;
+    /** The run-level flag (`BatchScope.reuseRun`), shared by every batch. */
+    /** `pruneMismatch`: PR-671 §5's run-wide stop flag, holding the FIRST mismatch's bucket note. */
+    readonly run: { off: boolean; pruneMismatch?: string };
+  };
+  /** PR-653: the audited, lendable entries; set once by `runMutantsOnBackend` before its first mutant. */
+  reuse?: ReuseBatch;
+  /** PR-671 (`on`): the target files' source text (keys with `/`), for the qualification's sha256. */
+  readonly sources?: ReadonlyMap<string, Uint8Array>;
+  /** PR-671 (`on`): each file's qualification decision, filled once before the batch's first mutant. */
+  readonly qualification: Map<string, QualificationDecision>;
+}
+
+/** The site key's file spelling (`/` separators), as the qualification record and the source map use it. */
+const fileKeyOf = (m: MutantManifestEntry): string => m.file.replaceAll("\\", "/");
+
+/**
+ * PR-671 §2 rule 3: what one record key costs this run. A hit this run does not audit is free; a miss, or a hit it
+ * audits (state "audit-ok"), costs one live replay, half the key's double-replay time.
+ */
+export function prunePlanKeyCost(state: string, doubleReplayMs: number): number {
+  return state === "hit" ? 0 : doubleReplayMs / 2;
+}
+
+function shadowMutantOf(m: MutantManifestEntry, attribution: string | undefined): ShadowMutant {
+  return {
+    objectType: m.objectType,
+    objectId: m.codeunitId,
+    reachGrain: m.reachGrain,
+    reachLine: m.reachLine,
+    bcReachLine: m.bcReachLine,
+    attribution,
+    stranded: false, // a prune run refuses --resume, so no mutant arrives stranded from an earlier run
+  };
+}
+
+/**
+ * PR-606: the batch's prune inputs, read once, before any mutant call: the control version (1.0.0.34 for `elapsedMs`
+ * and the coverage call, refused by name below it), the cold lines, the eligible reach lines. Says the arming line.
+ */
+async function pruneBatchOf(a: {
+  readonly settings: BcReachPruneSettings;
+  readonly backend: ExecutionBackend;
+  readonly baseline: readonly { readonly ref: TestMethodRef; readonly verdict: TestVerdict }[];
+  readonly lineEvidence: ReadonlySet<TestMethodRef>;
+  readonly mutants: readonly MutantManifestEntry[];
+  readonly coverageAttribution: ReadonlyMap<string, string>;
+  readonly artifactId: string | undefined;
+  readonly server: string;
+  readonly batchIndex: number;
+  readonly reuseSetup?: PruneBatch["reuseSetup"];
+  readonly sources?: ReadonlyMap<string, Uint8Array>;
+}): Promise<PruneBatch> {
+  if (a.backend.controlVersion === undefined)
+    throw new BcReachPruneRefusedError(
+      "bc-reach-prune-control-too-old",
+      "this backend cannot read the LethAL Control version",
+    );
+  const controlVersion = await a.backend.controlVersion();
+  assertReplayControlVersion(controlVersion);
+  if (a.artifactId === undefined)
+    throw new Error("pruneBatchOf: the batch has no artifact id — caller-contract violation");
+  const cold = new Map<string, LineEvidence>();
+  for (const b of a.baseline) {
+    const cov = b.verdict.coverage;
+    if (!a.lineEvidence.has(b.ref) || b.verdict.outcome !== "pass" || cov === undefined) continue;
+    // PR-578: an absent field is a fenced row that hit no declared line, i.e. none of the artifact.
+    cold.set(pruneTestKey(b.ref), cov.lineEvidence ?? {});
+  }
+  const reachLines = new Set<string>();
+  for (const m of a.mutants) {
+    const line = m.bcReachLine;
+    if (line === null || line === undefined) continue;
+    if (ineligibleBecause(shadowMutantOf(m, a.coverageAttribution.get(m.mutantId))).length > 0)
+      continue;
+    reachLines.add(`${objectKeyOf(m.objectType, m.codeunitId, "bc reach prune")}:${line}`);
+  }
+  const s = a.settings;
+  console.warn(
+    `[lethal] bc-reach-prune ${s.mode}${s.doubleReplay ? " (double replay)" : ""}: batch ${a.batchIndex + 1} runs every mutant in planned calls (ceiling ${PRUNE_PLAN.requestCeilingMs} ms, grace ${PRUNE_PLAN.stopGraceMs} ms, P ${PRUNE_PLAN.plannedCapMs} ms)${s.mode === "shadow" ? "; each eligible mutant's sequence is replayed unmutated first and its E0/SUFFIX decision recorded; NOTHING is dropped" : s.mode === "on" ? "; a qualified file's mutants stop after the last test that reaches them (the rest of their planned calls are NOT run); every other file runs as plan" : "; no replay, no decision"} (PR-606, control ${controlVersion})`,
+  );
+  return {
+    qualification: new Map(),
+    ...(a.sources !== undefined
+      ? { sources: new Map([...a.sources].map(([k, v]) => [k.replaceAll("\\", "/"), v])) }
+      : {}),
+    settings: s,
+    cold,
+    buildHash: a.artifactId,
+    server: a.server,
+    controlVersion,
+    reachLines: [...reachLines].sort(),
+    first: new Map(),
+    second: new Map(),
+    od: new Set(),
+    planOd: new Set(),
+    odFoundBy: new Map(),
+    ...(a.reuseSetup !== undefined ? { reuseSetup: a.reuseSetup } : {}),
+  };
+}
+
+/**
+ * PR-653: the reuse knob's batch-level key parts, or a warning that names what is missing and leaves reuse off for this
+ * batch (the store is then neither read nor written). Called only with the knob on.
+ */
+async function reuseSetupOf(
+  scope: BatchScope,
+  input: ScoreBatchInput,
+  settings: BcReachPruneSettings,
+  backend: ExecutionBackend,
+): Promise<PruneBatch["reuseSetup"]> {
+  const reuse = settings.reuse;
+  const snap = input.snapshot;
+  const memo = scope.reuseMemo;
+  const off = (why: string): undefined => {
+    scope.emit({
+      type: "warning",
+      code: "replay-reuse-off",
+      message: `[lethal] replay-reuse-off: LETHAL_BC_REACH_PRUNE_REUSE=1 is set, but ${why}; the evidence store is neither read nor written for batch ${input.batchIndex + 1} (PR-653).`,
+    });
+    return undefined;
+  };
+  const run = scope.reuseRun;
+  if (reuse === undefined || memo === undefined || run === undefined) return undefined;
+  if (snap === undefined) return off("this batch has no snapshot context");
+  const r = await reuseBatchParts({
+    batchDir: snap.batchDir,
+    testDir: snap.testDir,
+    proven: snap.provenTestApp,
+    serverGeneration: snap.serverGeneration,
+    databaseId: snap.databaseId,
+    bcBuild: snap.sessionBuild?.bcBuild,
+    controlVersion: snap.sessionBuild?.controlVersion,
+    server: scope.resourceKey,
+    backendKind: scope.caps.kind,
+    coverageMode: scope.caps.coverage,
+    workDate: backend.batchWorkDate?.(),
+    installedVersions: backend.installedVersions?.bind(backend),
+    readPackage:
+      backend.fetchPublishedAppPackage !== undefined
+        ? publishedPackageReader(backend.fetchPublishedAppPackage.bind(backend))
+        : undefined,
+    memo,
+  });
+  if ("off" in r) return off(r.off);
+  return { store: new ReplayEvidenceStore(reuse.storePath), parts: r.parts, run };
+}
+
+/**
+ * PR-606 (review B1): the warm replay as a `ReplayBackend` whose calls go through the walk's own fenced path
+ * (`runFencedMany`: assertSafe, lost-ack reconcile, op-seq resync, one retry) and whose non-verdict endings go through
+ * `classifyNonVerdictStep`, which quarantines and latches a stranded or unresolved one exactly as for a covering call:
+ * the session then stops (`assertSafe` throws), never "no evidence" with a replay still running. A retried call gives
+ * no evidence (spec S7).
+ */
+function fencedReplayBackend(a: {
+  readonly backend: ExecutionBackend;
+  readonly safety: SessionSafety;
+  readonly leaseSession: LeaseSession | undefined;
+  readonly emit: RunEmitter;
+  readonly resyncOpSeq: (() => Promise<void>) | undefined;
+  readonly m: MutantManifestEntry;
+  readonly controlVersion: string;
+  readonly quarantineStore: QuarantineStore | undefined;
+  readonly resourceKey: string | undefined;
+  readonly nowIso: () => string;
+  readonly stopHungSessions: boolean | undefined;
+  readonly stop: () => boolean;
+}): ReplayBackend {
+  return {
+    activate: (id) => activateOnce(a.backend, a.safety, id),
+    controlVersion: async () => a.controlVersion,
+    batchWorkDate: () => a.backend.batchWorkDate?.(),
+    replayCall: async (opts) => {
+      if (a.stop()) return { kind: "call", why: "the clock or a signal stopped the run" };
+      const chunk: RunManyOpts = { ...opts, confirmation: true, replayCoverage: true };
+      const out = await runFencedMany(
+        a.backend,
+        a.safety,
+        chunk,
+        a.leaseSession,
+        a.emit,
+        a.resyncOpSeq,
+        a.m.mutantId,
+      );
+      if (out.result.kind === "call") {
+        const { verdict, cause, abortSession, methodIndex } = out.result;
+        const j = Math.min(Math.max(methodIndex, 1), opts.methods.length);
+        const decided = await classifyNonVerdictStep(
+          {
+            lostAck: out.lostAck,
+            retried: out.retried,
+            ...(out.retryAfter !== undefined ? { retryAfter: out.retryAfter } : {}),
+            ...(out.original !== undefined ? { original: out.original } : {}),
+            ref: verdict.ref,
+            verdict,
+            testBudgetMs: opts.methods[j - 1]?.budgetMs ?? 0,
+            testBudgetSource: { kind: "baseline", durationMs: 0 }, // not read by classifyNonVerdictStep
+            groupBudgetMs: opts.requestCeilingMs + opts.stopGraceMs,
+            opKind: "many",
+            ...(cause !== undefined ? { cause } : {}),
+            ...(abortSession !== undefined ? { abortSession } : {}),
+            groupPosition: j,
+            chunkPrefix: opts.methods.slice(0, j),
+            callSettings: {
+              requestCeilingMs: opts.requestCeilingMs,
+              stopGraceMs: opts.stopGraceMs,
+            },
+          },
+          {
+            m: a.m,
+            leaseSession: a.leaseSession,
+            safety: a.safety,
+            quarantineStore: a.quarantineStore,
+            resourceKey: a.resourceKey,
+            nowIso: a.nowIso,
+            what: `the reach prune's warm replay for ${a.m.mutantId}`,
+            ...(a.stopHungSessions !== undefined ? { stopHungSessions: a.stopHungSessions } : {}),
+          },
+        );
+        a.safety.assertSafe(`the warm replay for ${a.m.mutantId}`);
+        // Review M1: an ending that aborts the session in the walk (an identity disagreement, a missing route) aborts
+        // it here too, never "no evidence".
+        if (abortSession !== undefined || decided?.transportError === true)
+          throw new ReplayAbortError(
+            `the reach prune's warm replay for ${a.m.mutantId} ended the session: ${abortSession ?? decided?.failureNote ?? verdict.failureMessage ?? "transport error"}`,
+          );
+        return replayAnswerOf(out.result);
+      }
+      if (out.retried)
+        return { kind: "call", why: `answer lost and retried (${out.retryAfter ?? "?"}): S7` };
+      return replayAnswerOf(out.result);
+    },
+  };
+}
+
+/**
+ * PR-606: the warm replay of one mutant's planned sequence: once, or twice with the double replay. Each replay is
+ * fresh: the store is never read (review S2), only written (the first replay), and each key replays once per batch.
+ * Any throw that does not leave the session unsafe becomes "no evidence" (review S5), so a replay never moves a
+ * verdict; an unsafe session rethrows, as the walk's own calls would.
+ */
+async function pruneReplay(a: {
+  readonly prune: PruneBatch;
+  readonly fenced: ReplayBackend;
+  readonly safety: SessionSafety;
+  readonly store: ResultsStore;
+  readonly runId: number;
+  readonly refs: readonly TestMethodRef[];
+  readonly methods: readonly {
+    readonly key: string;
+    readonly baselineMs: number;
+    readonly budgetMs: number;
+  }[];
+}): Promise<PruneReplay & { readonly od: ReadonlySet<string> }> {
+  const started = monoNow();
+  const base = (cache: Map<string, ReplayRound>, record: boolean) => ({
+    backend: a.fenced,
+    store: {
+      recordWarmReplay: (r: Parameters<ResultsStore["recordWarmReplay"]>[0]) => {
+        if (record) a.store.recordWarmReplay(r);
+      },
+      findWarmReplay: () => undefined,
+    },
+    cache,
+    runId: a.runId,
+    refs: a.refs,
+    methods: a.methods,
+    settings: PRUNE_PLAN,
+    buildHash: a.prune.buildHash,
+    server: a.prune.server,
+  });
+  // PR-646 (spec §2): the first replay re-plans while the batch's `od` grows; the second runs the first's final layout
+  // with no loop, and never grows `od`.
+  const start = new Set(a.prune.od);
+  let od: ReadonlySet<string> | undefined;
+  let isolation: { keys: readonly string[]; replans: number; odAdded: readonly string[] } = {
+    keys: [],
+    replans: 0,
+    odAdded: [],
+  };
+  try {
+    const first = await replayIsolating({ ...base(a.prune.first, true), od: a.prune.od });
+    od = first.od;
+    isolation = { keys: first.keys, replans: first.replans, odAdded: first.odAdded };
+    if (!a.prune.settings.doubleReplay)
+      return {
+        warm: { kind: "one", verdict: first.verdict },
+        key: first.key,
+        ...isolation,
+        od,
+        ms: monoNow() - started,
+      };
+    const second = await replaySequence({ ...base(a.prune.second, false), od });
+    return {
+      warm: { kind: "two", first: first.verdict, second: second.verdict },
+      key: first.key,
+      ...isolation,
+      od,
+      ms: monoNow() - started,
+    };
+  } catch (err) {
+    if (a.safety.isUnsafe || err instanceof ReplayAbortError) throw err;
+    // Review r2 finding 1: a first replay that threw after it grew `od` still names what it added, and the walk is
+    // planned with the batch's `od` as it stands (the no-replay rule), never the copy from before the replay.
+    if (od === undefined) {
+      od = new Set(a.prune.od);
+      isolation = { ...isolation, odAdded: [...od].filter((t) => !start.has(t)) };
+    }
+    return {
+      warm: { kind: "none", why: `the replay failed: ${messageOf(err)}` },
+      key: undefined,
+      ...isolation,
+      od,
+      ms: monoNow() - started,
+    };
   }
 }
 
@@ -3833,7 +4520,7 @@ function noteLeaseLostOrThrow(leaseSession: LeaseSession | undefined, detail: st
   leaseSession.noteLeaseLost(detail);
 }
 
-interface LeaseSessionDeps {
+export interface LeaseSessionDeps {
   readonly client: LeaseApi;
   readonly lease: Lease;
   readonly safety: SessionSafety;
@@ -3851,7 +4538,40 @@ interface LeaseSessionDeps {
    * or SIGTERM only spends the time budget, R955) does not leave that batch carryable. Must not throw.
    */
   readonly onLost: (batchIndex: number) => void;
+  /**
+   * R1227: where the run stands, read before each renew: its highest mutant row id and baseline
+   * snapshot id, and the `seq` of the last `mutant-scored` event. Must not throw.
+   */
+  readonly windowMark: () => DegradedWindowMark;
+  /**
+   * R1227: called once, at the stop, with the window. Writes it to the store at once, like `onLost`;
+   * the session's teardown writes again (`invalidateDegradedWindow`). Must not throw. PR-466 (B1): it may
+   * return the window that STANDS (the earlier one wins), which the warning names.
+   */
+  readonly onDegraded: (
+    window: DegradedWindowStart,
+    note: string,
+  ) => { readonly afterMutantId: number; readonly afterSeq: number } | undefined;
 }
+
+/** R1227: where the run stood when a renew began. */
+export interface DegradedWindowMark {
+  readonly mutantId: number;
+  readonly snapshotId: number;
+  readonly scoredSeq: number;
+}
+
+/** R1227: the window a renew stop opened: rows with an id after `afterMutantId` are suspect. */
+export interface DegradedWindowStart {
+  readonly afterMutantId: number;
+  readonly afterSnapshotId: number;
+  readonly afterSeq: number;
+}
+
+/** R1227: this many `lease-renew-unanswered` warnings in a row, AND ... */
+export const RENEW_UNANSWERED_STOP = 2;
+/** ... this long (ms) since the last ANSWERED renew, stops the session. Fast failures alone never do. */
+export const RENEW_UNANSWERED_STOP_MS = 100_000;
 
 /**
  * The lease a session holds, plus everything the session does WITH it: the renew heartbeat, the
@@ -3861,9 +4581,18 @@ interface LeaseSessionDeps {
  * invalidation to the batch that was in flight when the lease was lost: earlier batches stand,
  * since every `RunMutant` in them was individually phase-1/phase-3 fence-validated.
  */
-class LeaseSession {
+export class LeaseSession {
   #handle: unknown;
   #ticking = false;
+  /** R1227: when the last renew was ANSWERED (either outcome), in ms; the acquire counts as one. */
+  #lastAnsweredAt: number;
+  /** R1227: `lease-renew-unanswered` warnings since the last answered renew (a blip adds none). */
+  #unansweredStreak = 0;
+  /** R1227: where the run stood when the first failed tick since the last answered renew began. */
+  #windowMark: DegradedWindowMark | undefined;
+  /** R1227: set once, when the stop fires. */
+  #renewStop: { readonly streak: number; readonly seconds: number } | undefined;
+  #degraded: (DegradedWindowStart & { readonly note: string }) | undefined;
   /** R852: the last tick got no answer, so one more makes it `lease-renew-unanswered`. */
   #lastTickUnanswered = false;
   /** R852: a tick came and went while this renew was still open, so it counts as a tick. */
@@ -3912,6 +4641,17 @@ class LeaseSession {
       recoverOp: (...a) => inner.recoverOp(...a).catch(note),
     };
     this.d = { ...d, client };
+    this.#lastAnsweredAt = monoNow();
+  }
+
+  /** R1227: the window the renew stop opened, for the teardown's second write. */
+  get degradedWindow(): (DegradedWindowStart & { readonly note: string }) | undefined {
+    return this.#degraded;
+  }
+
+  /** R1227: set once the session stopped for unanswered renews. */
+  get renewStopped(): boolean {
+    return this.#renewStop !== undefined;
   }
 
   /**
@@ -3949,6 +4689,7 @@ class LeaseSession {
 
   /** design §6 step 3: a single-flight renew at ttl/3. */
   start(): void {
+    this.#lastAnsweredAt = monoNow(); // R1227: the acquire was answered; the stop clock starts here
     const periodMs = Math.max(1, Math.floor((this.d.ttlSeconds * 1000) / 3));
     this.#handle = this.d.timers.setInterval(() => this.pulse(), periodMs);
   }
@@ -3986,6 +4727,9 @@ class LeaseSession {
     this.#ticking = true;
     this.#tickDropped = false;
     try {
+      // R1227 (B1): read BEFORE the first renew, so rows recorded while a stalled renew waits fall
+      // inside the window it may open. Inside the try: a throw cannot leave `#ticking` set.
+      const mark = this.d.windowMark();
       let outcome: Awaited<ReturnType<LeaseApi["renew"]>>;
       try {
         outcome = await this.d.client.renew(this.d.lease, this.d.ttlSeconds);
@@ -3995,25 +4739,75 @@ class LeaseSession {
         try {
           outcome = await this.d.client.renew(this.d.lease, this.d.ttlSeconds);
         } catch (second) {
+          const unanswered = this.#lastTickUnanswered || this.#tickDropped;
           this.d.emit({
             type: "warning",
-            code:
-              this.#lastTickUnanswered || this.#tickDropped
-                ? "lease-renew-unanswered"
-                : "lease-renew-blip",
+            code: unanswered ? "lease-renew-unanswered" : "lease-renew-blip",
             message: `[lethal] lease renew could not be answered twice in a row (${messageOf(first)}; ${messageOf(second)}) — not treated as lease loss (design §6: only renewed:false is loss); the next tick retries`,
           });
           this.#lastTickUnanswered = true;
+          this.#noteFailedTick(mark, unanswered);
           return;
         }
       }
       this.#lastTickUnanswered = false;
+      // R1227: any ANSWER (renewed or not) ends the streak and the window.
+      this.#lastAnsweredAt = monoNow();
+      this.#unansweredStreak = 0;
+      this.#windowMark = undefined;
       if (!outcome.renewed && !this.#stopped) {
         this.noteLeaseLost("RenewLease answered renewed:false — the lease is no longer ours");
       }
     } finally {
       this.#ticking = false;
     }
+  }
+
+  /**
+   * R1227: a tick got no answer. The first since the last answered renew opens the window (at the
+   * mark read before THIS tick's renew). The stop rule: `RENEW_UNANSWERED_STOP` warnings in a row AND
+   * `RENEW_UNANSWERED_STOP_MS` since the last answered renew. Like `noteRefusal` it latches and does
+   * NOT stop the heartbeat (the lease must not lapse under the operation in flight, and a lost lease
+   * still reaches `noteLeaseLost`); it is not a lease loss and writes no `lost_batches` row.
+   */
+  #noteFailedTick(mark: DegradedWindowMark, unanswered: boolean): void {
+    if (this.#stopped) return;
+    this.#windowMark ??= mark;
+    const window = this.#windowMark;
+    if (!unanswered) return;
+    this.#unansweredStreak += 1;
+    if (this.#renewStop !== undefined) return;
+    // The monotonic clock (PR-252), never a difference of two wall times; the ISO below is display.
+    const elapsedMs = monoNow() - this.#lastAnsweredAt;
+    if (this.#unansweredStreak < RENEW_UNANSWERED_STOP || elapsedMs < RENEW_UNANSWERED_STOP_MS) {
+      return;
+    }
+    const seconds = Math.round(elapsedMs / 1000);
+    const streak = this.#unansweredStreak;
+    this.#renewStop = { streak, seconds };
+    const since = new Date(Date.now() - elapsedMs).toISOString();
+    this.d.safety.latchUnsafe(
+      `${RENEW_UNANSWERED_REASON_PREFIX} ${streak} in a row, no answer for ${seconds} s since ${since}`,
+    );
+    const start: DegradedWindowStart = {
+      afterMutantId: window.mutantId,
+      afterSnapshotId: window.snapshotId,
+      afterSeq: window.scoredSeq,
+    };
+    const note = degradedWindowNote(streak, seconds, since);
+    this.#degraded = { ...start, note };
+    // PR-466 (B1): the STORED window may be an earlier one (the slowdown stop's): the warning names that one.
+    const stored = this.d.onDegraded(start, note) ?? start;
+    this.d.emit({ type: "degraded-window", afterSeq: start.afterSeq, reason: note });
+    const earlier =
+      stored.afterMutantId < start.afterMutantId
+        ? ` An EARLIER degraded window (the tier-slowdown stop's) already stands: the drop starts there, not at row ${start.afterMutantId}.`
+        : "";
+    this.d.emit({
+      type: "warning",
+      code: "lease-renew-unanswered-stop",
+      message: `[lethal] the control app stopped answering lease renews: ${streak} in a row, no answer for ${seconds} s since ${since}. The session stops scoring. Mutant rows recorded after row ${stored.afterMutantId} (after event ${stored.afterSeq}) were measured while the tier was degraded: they are dropped from the report and from --resume. Restart the service tier (R1227).${earlier}`,
+    });
   }
 
   /**
@@ -4306,7 +5100,7 @@ class LeaseSession {
     // refused outright rather than allowed to match an equally-empty marker.
     const ours =
       op.attemptId !== "" &&
-      status.opKind === "run" &&
+      isRunOpKind(status.opKind) &&
       status.opAttemptId === op.attemptId &&
       status.opSeq === op.opSeq;
     if (ours)
@@ -4334,7 +5128,11 @@ class LeaseSession {
       return "unresolved";
     }
     if (again.completed || op.opSeq <= again.lastCompletedOpSeq) return "completed";
-    if (again.opKind === "run" && again.opAttemptId === op.attemptId && again.opSeq === op.opSeq) {
+    if (
+      isRunOpKind(again.opKind) &&
+      again.opAttemptId === op.attemptId &&
+      again.opSeq === op.opSeq
+    ) {
       return (await this.pollUntilOpClears(op.opSeq, attempts)) ? "completed" : "unresolved";
     }
     return neverClaimed(again) ? "not-started" : "unresolved";
@@ -4374,7 +5172,7 @@ class LeaseSession {
     }
     const originalRunning =
       original.attemptId !== "" &&
-      status.opKind === "run" &&
+      isRunOpKind(status.opKind) &&
       status.opAttemptId === original.attemptId &&
       status.opSeq === original.opSeq;
     if (!originalRunning) return "genuine";
@@ -4462,6 +5260,29 @@ class LeaseSession {
    */
   async finish(): Promise<void> {
     this.stop();
+    try {
+      await this.#finishBody();
+    } finally {
+      // R1227 (S5, N6): in a `finally`, so it covers every early return and a throw. The first record on
+      // a tier stands, so a stranded-marker recycle the body wrote (which names ForceResetLease) wins.
+      // A restart is what clears a tier whose renews stopped being answered, so it is unconditional.
+      if (this.#renewStop !== undefined) {
+        try {
+          await this.recordRecycle(
+            `the control app stopped answering lease renews (${this.#renewStop.streak} in a row, ${this.#renewStop.seconds} s); restart the service tier`,
+          );
+        } catch (err) {
+          this.d.emit({
+            type: "warning",
+            code: "lease-renew-recycle-not-recorded",
+            message: `[lethal] could not record the container recycle after the renew stop (${messageOf(err)}); restart the service tier anyway`,
+          });
+        }
+      }
+    }
+  }
+
+  async #finishBody(): Promise<void> {
     if (this.#lostBatchIndex !== undefined) return;
     let status: Awaited<ReturnType<LeaseApi["getOperationStatus"]>>;
     try {
@@ -4687,7 +5508,7 @@ const CARRY_UNTRUSTED_WHY =
 
 /** R247: why no verdict crosses a test-app change, said the same way on every path. */
 const TEST_APP_WHY =
-  "A verdict measured against one test app says nothing about another: a changed test is exactly what might kill a survivor or spare a kill. Any change to the package's bytes counts, including a republish that only moved the version stamp and a recompile alc did not reproduce byte for byte";
+  "A verdict measured against one test app says nothing about another: a changed test is exactly what might kill a survivor or spare a kill. A different identity means different content (a changed source, entry, version or manifest field), or a prior recorded in the pre-R1234 form. A recompile that changes only the build timestamp no longer counts as a different test app (R1234)";
 
 /**
  * R247: refuses to carry any verdict of `row` unless it measured against THIS session's test app.
@@ -4725,7 +5546,7 @@ function assertSameTestApp(
       row.testAppProven,
     )}, and this session's test app is ${describeTestApp(testAppHash)}${
       testAppHash === undefined ? ` (${TEST_APP_UNPROVEN})` : ""
-    }.${revoked}${note} ${TEST_APP_WHY}, so none of its verdicts is carried (R247, R495${note === "" ? "" : ", R601"}). Drop the resume flag to run from scratch.`,
+    }.${revoked}${note} ${TEST_APP_WHY}, so none of its verdicts is carried (R247, R495${note === "" ? "" : ", R601"}).${oldFormSentence(row.testAppHash, testAppHash)} Drop the resume flag to run from scratch.`,
   );
 }
 
@@ -4739,6 +5560,99 @@ interface PendingResumeCheck {
   readonly serverGeneration?: string | undefined;
   /** R969: this session's `databaseId`, `undefined` when it has no lease or none was read. */
   readonly databaseId?: string | undefined;
+  /** PR-559 (R1280): this BC session's build and control version (`readSessionBuild`); absent when the session has no
+   *  lease or is not a BC session, and then nothing is compared (as R680). */
+  readonly build?: SessionBuild;
+}
+
+/** PR-559 (R1280): the BC build (installed Base Application version) and the LethAL Control version; a field the
+ *  server did not answer is absent ("unknown"). */
+export interface SessionBuild {
+  readonly bcBuild?: string;
+  readonly controlVersion?: string;
+  /** Review S3: why a field is unknown (the read's own cause), for the warning and a resume's refusal. */
+  readonly why?: string;
+}
+
+/**
+ * PR-559 (R1280): read the session's BC build (`installedVersions(BASE_APPLICATION_ID)`, by app id only, R433; exactly
+ * one version, else unknown) and the LethAL Control version (`backend.controlVersion()`, HarnessInfo's semver). A failed read is
+ * "unknown", never a guess; the run records NULL and a resume refuses it.
+ */
+export async function readSessionBuild(backend: ExecutionBackend): Promise<SessionBuild> {
+  const why: string[] = [];
+  let builds: readonly string[] | undefined;
+  if (backend.installedVersions === undefined)
+    why.push("the backend cannot read installed versions");
+  else
+    builds = await backend.installedVersions(BASE_APPLICATION_ID).catch((e: unknown) => {
+      why.push(`the Base Application read failed: ${messageOf(e)}`);
+      return undefined;
+    });
+  const [first] = builds ?? [];
+  const bcBuild = builds?.length === 1 && first !== undefined && first !== "" ? first : undefined;
+  if (builds !== undefined && bcBuild === undefined) {
+    why.push(
+      `the server lists ${builds.length} installed Base Application version(s), not exactly one`,
+    );
+  }
+  let read: string | undefined;
+  if (backend.controlVersion === undefined)
+    why.push("the backend cannot read the LethAL Control version");
+  else
+    read = await backend.controlVersion().catch((e: unknown) => {
+      why.push(`the LethAL Control version read failed: ${messageOf(e)}`);
+      return undefined;
+    });
+  const controlVersion = read !== undefined && read !== "" ? read : undefined;
+  return {
+    ...(bcBuild !== undefined ? { bcBuild } : {}),
+    ...(controlVersion !== undefined ? { controlVersion } : {}),
+    ...(why.length > 0 ? { why: why.join("; ") } : {}),
+  };
+}
+
+/** PR-559 (R1280): a resume across another BC build or LethAL Control version, or with either unknown, is refused. */
+export class ResumeBcBuildChangedError extends Error {
+  constructor(
+    flag: string,
+    runId: number,
+    readonly prior: { readonly bcBuild: string | null; readonly controlVersion: string | null },
+    readonly now: SessionBuild,
+  ) {
+    super(
+      `resume-bc-build-changed: ${flag}: run ${runId} was measured on BC build ${prior.bcBuild ?? "unknown (not recorded: a run before PR-559)"} with LethAL Control ${prior.controlVersion ?? "unknown"}, and this session runs on BC build ${now.bcBuild ?? "unknown (not readable now)"} with LethAL Control ${now.controlVersion ?? "unknown"}${now.why !== undefined ? ` (${now.why})` : ""}. A verdict measured on one build says nothing about another, and an unknown build is never the same one, so none is carried (R1280). Drop the resume flag to run fresh (a run started before PR-559 is finished on the LethAL build that started it).`,
+    );
+    this.name = "ResumeBcBuildChangedError";
+  }
+}
+
+/** PR-559 (R1280): refuses unless the prior run and this session name the same BC build and control version. */
+export function assertSameBcBuild(
+  row: {
+    readonly id: number;
+    readonly bcBuild: string | null;
+    readonly controlVersion: string | null;
+  },
+  flag: string,
+  now: SessionBuild | undefined,
+): void {
+  if (now === undefined) return; // no lease, or not a BC session: nothing to compare (as R680)
+  const same =
+    row.bcBuild !== null &&
+    row.controlVersion !== null &&
+    now.bcBuild !== undefined &&
+    now.controlVersion !== undefined &&
+    row.bcBuild === now.bcBuild &&
+    row.controlVersion === now.controlVersion;
+  if (!same) {
+    throw new ResumeBcBuildChangedError(
+      flag,
+      row.id,
+      { bcBuild: row.bcBuild, controlVersion: row.controlVersion },
+      now,
+    );
+  }
 }
 
 /**
@@ -4752,18 +5666,31 @@ interface PendingResumeCheck {
  * (runs recorded before 1.0.0.26 included). The lease is still asked at the live generation.
  * Returns the warning's text; the session emits it only once every resume check has passed (review:
  * a later check can still refuse, and the warning must not claim a carry that did not happen).
+ *
+ * PR-456: a generation change with a DIFFERENT database id, both recorded and non-empty, on the SAME
+ * server tier (`resourceKey`, never null), is a restart that lost the database. The resume then goes on
+ * in restart mode (returned as `restart`): survivors only, each batch against its own baseline compare;
+ * the app checks that follow are unchanged. A missing id on either side, or another tier, refuses as before.
  */
 function assertSameServerGeneration(
   row: RunRow,
   flag: string,
   current: PendingResumeCheck,
-): string | undefined {
+): { readonly warning?: string; readonly restart?: RestartResume } | undefined {
   const generation = current.serverGeneration;
   if (generation === undefined || row.serverGeneration === generation) return undefined;
   const id = current.databaseId;
   if (id !== undefined && id !== "" && row.databaseId === id) {
-    return `${flag}: carrying run ${row.id}'s verdicts across a lease reset: database id ${id} unchanged, server generation ${row.serverGeneration ?? "(none)"} -> ${generation} (R969). The database survived, so its apps and data are the ones those verdicts were measured against.`;
+    return {
+      warning: `${flag}: carrying run ${row.id}'s verdicts across a lease reset: database id ${id} unchanged, server generation ${row.serverGeneration ?? "(none)"} -> ${generation} (R969). The database survived, so its apps and data are the ones those verdicts were measured against.`,
+    };
   }
+  const restart = restartResumeOf(row, {
+    serverGeneration: generation,
+    databaseId: current.databaseId,
+    resourceKey: current.resourceKey,
+  });
+  if (restart !== undefined) return { restart };
   throw new ServerGenerationChangedError(flag, row.id, row.serverGeneration, generation);
 }
 
@@ -4788,6 +5715,36 @@ function pendingRefusal(row: RunRow, session: string, p: PendingResumeCheck): st
 /** R495: why an identity lends nothing, said the same way on every path. */
 const TEST_APP_UNPROVEN =
   "not proven installed: the identity was read from a package or source not proven to be the test app that ran, or recorded before R495";
+
+/**
+ * PR-476 (R1234): a prior run's `package:<64 hex>` identity (any suffix) is either the form runs made
+ * before R1234 recorded, or a package LethAL does not content-hash (signed or of unknown shape: it
+ * falls back to that form). It never equals a `package:c2:...` value, so a refusal says so, naming
+ * both causes. `undefined` for any other prior.
+ */
+function oldFormClause(prior: string | null | undefined): string | undefined {
+  return prior !== null && prior !== undefined && /^package:[0-9a-f]{64}(\||$)/.test(prior)
+    ? "the prior run's test-app identity is the pre-R1234 form (package:<hex>), or a package LethAL does not content-hash (signed or of unknown shape). A run made after R1234 of a package it can hash records package:c2:...; re-run fresh"
+    : undefined;
+}
+
+/** A refusal `reason` (a clause inside `TestAppRepublishedError`'s sentence) with the old-form clause. */
+function withOldFormClause(
+  reason: string,
+  prior: string | null | undefined,
+  /** This session's identity: when it equals the prior's, the identity is not why this refuses. */
+  current: string | undefined,
+): string {
+  // An unproven session (`current` undefined) refuses for lack of proof, not for its identity.
+  const clause = current === undefined || prior === current ? undefined : oldFormClause(prior);
+  return clause === undefined ? reason : `${reason}; ${clause}`;
+}
+
+/** `oldFormClause` as a leading-space sentence for a refusal message, or "". */
+function oldFormSentence(prior: string | null | undefined, current: string | undefined): string {
+  const clause = prior === current ? undefined : oldFormClause(prior);
+  return clause === undefined ? "" : ` Note: ${clause}.`;
+}
 
 /** R495: what a recorded run's test-app identity is worth, for a refusal or warning. */
 function recordedTestAppNote(hash: string | null, proven: boolean): string {
@@ -4866,21 +5823,36 @@ function resolveResume(
     readonly otherRunnerBuild: string;
     readonly on: boolean;
   },
+  /** PR-472: the digest with `--no-kill-ledger` the other way, and this session's state of it; set only on bcdev. */
+  ledgerFlag?: { readonly otherFingerprint: string; readonly killLedgerOff: boolean },
+  /** PR-466: the digest with `--tier-slowdown-stop` the other way, and this session's state of it; set only on bcdev. */
+  slowdownFlag?: { readonly otherFingerprint: string; readonly stopOn: boolean },
 ):
   | {
       runId: number;
       index: ResumeIndex;
       carryHidden: CarryHidden;
       recorded: RecordedCarrySide;
+      /** PR-505: the prior run's `numbering_digest` (R443); null when not recorded. */
+      priorNumberingDigest: string | null;
       /** R969: the `resume-across-lease-reset` text; the session emits it after its own checks. */
       leaseResetWarning?: string;
+      /** PR-456: set when the prior run measured on another database (restart mode: survivors only). */
+      restart?: RestartResume;
+      /** PR-456: the prior run itself carried across a restart: its carried rows keep the caveat. */
+      priorAcrossRestart: boolean;
     }
   | undefined {
   if (cfg.resume === undefined) return undefined;
   let leaseResetWarning: string | undefined;
+  let restart: RestartResume | undefined;
   const sameTestApp = (row: RunRow, flag: string): void => {
     // R680: first, and for a hook session too: the server's generation is fixed before any hook.
-    leaseResetWarning = assertSameServerGeneration(row, flag, pending);
+    const generationCheck = assertSameServerGeneration(row, flag, pending);
+    // PR-559 (R1280): then the BC build and the control version, in every mode (restart mode included).
+    assertSameBcBuild(row, flag, pending.build);
+    leaseResetWarning = generationCheck?.warning;
+    restart = generationCheck?.restart;
     if (!testAppAfterHook) assertSameTestApp(row, flag, testAppHash, pending);
   };
   // R619: the one lend decision (`runMayLend`), called once in each branch below: step 1 (R586,
@@ -4901,6 +5873,13 @@ function resolveResume(
     if (r === undefined) return;
     switch (r.step) {
       case "backend-build":
+        // PR-472: a run of the other kill-ledger mode keeps its own named refusal.
+        if (
+          ledgerFlag !== undefined &&
+          (row.runnerBuild === NO_KILL_LEDGER_BUILD_TAG) !== ledgerFlag.killLedgerOff
+        ) {
+          throw new KillLedgerResumeError(killLedgerResumeMessage(flag, ledgerFlag.killLedgerOff));
+        }
         throw new Error(
           `${flag}: ${r.why}; none of its verdicts is carried. Drop the resume flag to run from scratch.`,
         );
@@ -4915,8 +5894,11 @@ function resolveResume(
   // R391: the resumed run's generation hash and `twin_tuples`, never its `source_sha256`.
   let recorded: RecordedCarrySide;
   let priorHidden: CarryHidden | null;
+  // PR-505: the resumed run's numbering output digest (R443), for the unchanged-numbering carry rule.
+  let priorNumberingDigest: string | null;
   // R601: the resumed run's recorded test-app identity, for the `resume-reusing-run` clause.
   let priorTestAppHash: string | null;
+  let priorAcrossRestart = false;
   if (cfg.resume === "last") {
     const found = cfg.store.findResumableRun({
       projectPath: cfg.projectDir,
@@ -4960,6 +5942,38 @@ function resolveResume(
         if (other !== null)
           throw new CarryWalkError(
             carryWalkResumeMessage(`--resume found run ${other}`, carryFlag.carryWalk),
+          );
+      }
+      // PR-472: likewise for an unfinished run recorded with `--no-kill-ledger` the other way.
+      if (ledgerFlag !== undefined) {
+        const other = cfg.store.findResumableRun({
+          projectPath: cfg.projectDir,
+          backend: backendName,
+          configFingerprint: ledgerFlag.otherFingerprint,
+          carryableVerdicts: [...CARRYABLE_VERDICTS],
+          ...(lendingSession?.runnerBuild !== undefined
+            ? { runnerBuild: lendingSession.runnerBuild }
+            : {}),
+        });
+        if (other !== null)
+          throw new KillLedgerResumeError(
+            killLedgerResumeMessage(`--resume found run ${other}`, ledgerFlag.killLedgerOff),
+          );
+      }
+      // PR-466: likewise for an unfinished run recorded with `--tier-slowdown-stop` the other way.
+      if (slowdownFlag !== undefined) {
+        const other = cfg.store.findResumableRun({
+          projectPath: cfg.projectDir,
+          backend: backendName,
+          configFingerprint: slowdownFlag.otherFingerprint,
+          carryableVerdicts: [...CARRYABLE_VERDICTS],
+          ...(lendingSession?.runnerBuild !== undefined
+            ? { runnerBuild: lendingSession.runnerBuild }
+            : {}),
+        });
+        if (other !== null)
+          throw new TierSlowdownResumeError(
+            tierSlowdownResumeMessage(`--resume found run ${other}`, slowdownFlag.stopOn),
           );
       }
       // PR-347: likewise for an unfinished run recorded with `refusedCutTail` the other way (the default flipped).
@@ -5028,6 +6042,8 @@ function resolveResume(
         );
       }
       // R938: likewise for a v3 run recorded under another environment, or before it was recorded.
+      // PR-472: a bcdev `--no-kill-ledger` session also reaches this (its build is the "no-kill-ledger" tag, with no
+      // environment tag), and finds nothing: the query skips a row whose build equals the session's.
       if (lendingSession?.runnerBuild !== undefined) {
         const otherEnv = cfg.store.unfinishedRunUnderOtherEnvironment({
           projectPath: cfg.projectDir,
@@ -5087,7 +6103,9 @@ function resolveResume(
     if (priorHidden === null)
       throw new Error(`--resume: run ${found} lent with no carry_hidden (R619)`);
     recorded = recordedCarrySideOf(foundRow);
+    priorNumberingDigest = foundRow.numberingDigest;
     priorTestAppHash = foundRow.testAppHash;
+    priorAcrossRestart = foundRow.resumedAcrossRestart;
   } else {
     const row = cfg.store.getRun(cfg.resume);
     if (row === null) throw new Error(`--resume-run ${cfg.resume}: no such run in this database`);
@@ -5106,6 +6124,15 @@ function resolveResume(
     // R654: a run of the retired .NET al-runner is named so, before the generic mismatch below.
     if (row.backend === RETIRED_V2_BACKEND) {
       throw new AlRunnerV2RetiredError(v2RetiredRun(row.id));
+    }
+    if (
+      row.backend !== backendName &&
+      (isBcdevClient(row.backend as BackendKind) || isBcdevClient(backendName as BackendKind))
+    ) {
+      throw new ClientNeverMixedError(
+        `--resume-run ${cfg.resume}`,
+        `run ${cfg.resume} ran on backend ${row.backend}, but this session uses ${backendName}`,
+      );
     }
     if (row.backend !== backendName) {
       throw new Error(
@@ -5146,6 +6173,16 @@ function resolveResume(
       if (carryFlag !== undefined && row.configFingerprint === carryFlag.otherCarryFingerprint) {
         throw new CarryWalkError(carryWalkResumeMessage(`--resume-run ${id}`, carryFlag.carryWalk));
       }
+      if (ledgerFlag !== undefined && row.configFingerprint === ledgerFlag.otherFingerprint) {
+        throw new KillLedgerResumeError(
+          killLedgerResumeMessage(`--resume-run ${id}`, ledgerFlag.killLedgerOff),
+        );
+      }
+      if (slowdownFlag !== undefined && row.configFingerprint === slowdownFlag.otherFingerprint) {
+        throw new TierSlowdownResumeError(
+          tierSlowdownResumeMessage(`--resume-run ${id}`, slowdownFlag.stopOn),
+        );
+      }
       if (
         olderDefaultFingerprint !== undefined &&
         row.configFingerprint === olderDefaultFingerprint
@@ -5172,7 +6209,9 @@ function resolveResume(
     if (priorHidden === null)
       throw new Error(`--resume-run ${id} lent with no carry_hidden (R619)`);
     recorded = recordedCarrySideOf(row);
+    priorNumberingDigest = row.numberingDigest;
     priorTestAppHash = row.testAppHash;
+    priorAcrossRestart = row.resumedAcrossRestart;
     priorRunId = id;
   }
 
@@ -5188,6 +6227,7 @@ function resolveResume(
       cfg.store.mutantVerdicts(priorRunId),
       cfg.stopHungSessions === true,
       cfg.backend.killsMustReproduce === true,
+      restart !== undefined,
     ),
     refusedTests,
   );
@@ -5209,15 +6249,28 @@ function resolveResume(
   emit({
     type: "warning",
     code: "resume-reusing-run",
-    message: `[lethal] --resume: reusing run ${priorRunId} — ${index.carryable.size} mutant verdict(s) may be carried without re-executing.${
-      seeds > 0
-        ? ` ${seeds} carried kill(s) may seed R197's kill ledger, so the remaining mutants' tests are ordered as in a fresh run (R1179).`
-        : ""
+    message: `${
+      restart !== undefined
+        ? // PR-456: the restart wording. The numbers are CEILINGS: a survivor carries only when its batch's fresh baseline equals the prior run's.
+          `[lethal] --resume: reusing run ${priorRunId} across a server restart that lost the database (generation ${restart.priorGeneration} -> ${restart.generation}, database ${restart.priorDatabaseId} -> ${restart.databaseId}) — at most ${[...index.carryable.values()].filter((v) => v.verdict === "survived").length} survivor(s) may be carried, each only when its batch's fresh baseline equals the baseline run ${priorRunId} measured for the same instrumented source. ${[...index.carryable.values()].filter((v) => v.verdict === "killed" || v.verdict === "timeout-killed").length} prior kill(s) are NOT carried: they are re-run, and the prior killer is tried first (an ordering hint only; R197). Every batch is deployed and baselined fresh, and no baseline is reused (PR-456).`
+        : `[lethal] --resume: reusing run ${priorRunId} — ${index.carryable.size} mutant verdict(s) may be carried without re-executing.`
     }${
-      noSeed > 0
+      // PR-456: in restart mode no kill is carried (the head above already says they are re-run and seeded).
+      // PR-472: with the ledger off, nothing seeds it.
+      restart === undefined && cfg.killLedger === false
+        ? " The kill ledger is off for this run (--no-kill-ledger): carried kills seed nothing, and every mutant's tests run in the no-ledger order (PR-472)."
+        : restart === undefined && seeds > 0
+          ? ` ${seeds} carried kill(s) may seed R197's kill ledger, so the remaining mutants' tests are ordered as in a fresh run (R1179).`
+          : ""
+    }${
+      restart === undefined && cfg.killLedger !== false && noSeed > 0
         ? ` ${noSeed} carried kill(s) will not seed it: their killing test names no single covering test of this session (R1179).`
         : ""
-    } Every batch is deployed, and baselined unless a prior run's completed baseline for the same instrumented source and test app is on record (then that baseline's verdicts, coverage and durations are reused, R192). A stored no-coverage is never carried: it is re-derived from the coverage this session uses (R621). A survivor is carried only when it was run against every test that covers it in this session (R646).${
+    }${
+      restart !== undefined
+        ? ""
+        : " Every batch is deployed, and baselined unless a prior run's completed baseline for the same instrumented source and test app is on record (then that baseline's verdicts, coverage and durations are reused, R192)."
+    } A stored no-coverage is never carried: it is re-derived from the coverage this session uses (R621). A survivor is carried only when it was run against every test that covers it in this session (R646).${
       testAppHash !== undefined && priorTestAppHash === `${testAppHash}${PENDING_SUFFIX}`
         ? ` Run ${priorRunId} ended before its post-execution closed-world check (R389); this session's guard gave the same closed answer now, and this run's own check after execution will confirm or revoke everything it carries; if this run also ends early, it stays pending like the run it resumed (R601).`
         : ""
@@ -5243,10 +6296,22 @@ function resolveResume(
         : ""
     }`,
   });
+  // R1227: the prior run's tier stopped answering lease renews part way; rows from then on read as
+  // `error` and are re-run. Said apart, because the count overlaps the 'error' count above.
+  if (index.degradedWindowRows > 0) {
+    emit({
+      type: "warning",
+      code: "resume-degraded-window",
+      message: `[lethal] --resume: run ${priorRunId}'s BC tier was degraded part way (its window's note: "${cfg.store.degradedWindowOf(priorRunId)?.note ?? "none stored"}"; R1227, PR-466). ${index.degradedWindowRows} mutant(s) it recorded from then on are dropped and will be re-executed; they are part of the 'error' verdict count above, not extra. A mutant stranded in that window is re-run once too, not skipped.`,
+    });
+  }
   // resume-resolved: emitted before any mutant event (this function runs before the batch loop
   // starts). `carryable`/`strandedKeys` are the LEARNED half of `--resume` — see events.ts's doc
   // comment. Final `carriedMutants`/`skippedStranded` deliberately do NOT ride here; the fold
   // counts those 1:1 from `mutant-carried`/`mutant-skipped-stranded` events instead.
+  // PR-559 (R1280): the prior run's own BC build and control version, so the report labels what was carried with the
+  // build it was measured on (equal to this session's, since `assertSameBcBuild` refused otherwise).
+  const priorRow = cfg.store.getRun(priorRunId);
   emit({
     type: "resume-resolved",
     fromRunId: priorRunId,
@@ -5254,19 +6319,47 @@ function resolveResume(
     carryableCount: index.carryable.size,
     strandedKeyCount: index.strandedKeys.size,
     retryStranded: cfg.retryStranded ?? false,
+    ...(priorRow?.bcBuild != null ? { priorBcBuild: priorRow.bcBuild } : {}),
+    ...(priorRow?.controlVersion != null ? { priorControlVersion: priorRow.controlVersion } : {}),
   });
   return {
     runId: priorRunId,
     index,
     carryHidden: priorHidden,
     recorded,
+    priorNumberingDigest,
+    priorAcrossRestart,
     ...(leaseResetWarning !== undefined ? { leaseResetWarning } : {}),
+    ...(restart !== undefined ? { restart } : {}),
   };
 }
 
 /** R557 C1: up to five test names for a warning, `, ...` when there are more. */
 function namesSample(tests: readonly string[]): string {
   return `${tests.slice(0, 5).join(", ")}${tests.length > 5 ? ", ..." : ""}`;
+}
+
+/** PR-505: the most mutant ids one reason of `resume-recorded-not-carried` lists; the count is always whole. */
+export const RECORDED_RERUN_ID_CAP = 200;
+
+/**
+ * PR-505: the `resume-recorded-not-carried` text. It names EVERY mutant with a recorded verdict that this resume
+ * re-runs, grouped by reason, so a re-run is never silent. Each reason's ids are listed up to
+ * `RECORDED_RERUN_ID_CAP`, then `+N more`.
+ */
+export function resumeRecordedNotCarriedMessage(
+  batchIdx: number,
+  priorRunId: number,
+  byReason: ReadonlyMap<string, readonly string[]>,
+): string {
+  const total = [...byReason.values()].reduce((n, ids) => n + ids.length, 0);
+  const parts = [...byReason.entries()].map(([why, ids]) => {
+    const shown = ids.slice(0, RECORDED_RERUN_ID_CAP).join(", ");
+    const more =
+      ids.length > RECORDED_RERUN_ID_CAP ? `, +${ids.length - RECORDED_RERUN_ID_CAP} more` : "";
+    return `${ids.length} ${why}: ${shown}${more}`;
+  });
+  return `[lethal] --resume: batch ${batchIdx}: ${total} mutant(s) with a verdict recorded in run ${priorRunId} are executed, not carried (re-running is cost, never a verdict change): ${parts.join("; ")} (PR-505).`;
 }
 
 /** R391: a run row's side of `carryRecord`. A missing row, like a NULL column, carries nothing. */
@@ -5310,6 +6403,7 @@ function handNotify(backend: ExecutionBackend, emit: RunEmitter): () => void {
       ...(c.family !== undefined ? { family: c.family } : {}),
       ...(c.text !== undefined ? { text: c.text } : {}),
       ...(c.test !== undefined ? { test: c.test } : {}),
+      ...(c.mutantId !== undefined ? { mutantId: c.mutantId } : {}),
       ...(c.phase !== undefined ? { phase: c.phase } : {}),
     }),
   );
@@ -5359,7 +6453,7 @@ interface BatchScope {
     readonly owner: ExecutionBackend;
     readonly lanes: readonly ExecutionBackend[];
     /** PR-281: a lane finished a mutant (the daemon-churn guard counts from there). */
-    readonly onMutantFinished?: () => void;
+    readonly onMutantFinished?: (mutantId: string) => void;
   };
   readonly caps: BackendCapabilities;
   readonly safety: SessionSafety;
@@ -5378,6 +6472,16 @@ interface BatchScope {
   /** PR-301: `--stop-hung-sessions` for this session, so an overrun's quarantine note can name it when
    *  off. Absent where the caller has no such setting (named mutants): unknown, and the note is silent. */
   readonly stopHungSessions?: boolean;
+  /** PR-472: `--no-kill-ledger` for this session; see `SessionConfig.killLedger`. */
+  readonly killLedgerOff?: boolean;
+  /** PR-606: see `SessionConfig.bcReachPrune`. */
+  readonly bcReachPrune?: BcReachPruneSettings;
+  /** PR-671: with `on`, the run's target source (the qualification compares each file's sha256). */
+  readonly sourceFiles?: ReadonlyMap<string, Uint8Array>;
+  /** PR-653: with the reuse knob, the run's installed-app fingerprints by closure ids (read once per run, by id). */
+  readonly reuseMemo?: Map<string, Promise<string>>;
+  /** PR-653 (M1): set by an audit mismatch; every later batch of the run lends and audits nothing (it may still seed). */
+  readonly reuseRun?: { off: boolean; pruneMismatch?: string; readonly seeding?: SeedingRun };
   readonly sessionReuse: { warned: boolean; stopWarned?: boolean; wordingWarned?: boolean };
   readonly groupRuns: GroupRunSettings | undefined;
   readonly minMutantBudgetMs: number;
@@ -5385,11 +6489,15 @@ interface BatchScope {
   readonly baselineTimeoutMs: number;
   /** R912: the session's `--time-budget` clock; absent without the flag. */
   readonly timeBudget?: TimeBudget;
+  /** PR-466: the tier-slowdown monitor; bcdev sessions only, and never on the named-mutant or verify probes. */
+  readonly slowdown?: TierSlowdownMonitor;
   /**
    * R-236c: `testKeyOf(ref)` to the reason, for each test with a reachable call that may open a
    * TestPage. `dispatchUnmutated` never sends one. Absent or empty: nothing refused.
    */
   readonly testPageRefused?: ReadonlyMap<string, string>;
+  /** PR-583 (R1292): the `--bcdev-warm-up` test, run once before each live baseline and never recorded. */
+  readonly warmUp?: TestMethodRef;
   /** PR-298: the session's raw-reach trace, when asked for. */
   readonly reachTrace?: ReachTrace;
   /** PR-303: `LETHAL_V3_REACH_PRUNE=on`, read and checked once per session. */
@@ -5407,6 +6515,24 @@ interface BatchScope {
    * stop so far (the largest `v3MutantStopMs` of any batch's baseline); `undefined` before the first.
    */
   readonly v3MutantStop?: { ms: number | undefined };
+  /** PR-456: a resume across a restart that lost the database (survivors only, per batch); the run it resumes. */
+  readonly restart?: { readonly priorRunId: number };
+  /**
+   * PR-479 round 3b, a bcdev-client run only: `testKeyOf` of each test the TestPage scan names. They run (no method is
+   * switched off) but are never a killer and never counted until 479b (`client-ran-testpage-unscored`).
+   */
+  readonly clientUnscored?: ReadonlySet<string>;
+  /**
+   * PR-511 (479b), a bcdev-client run with coverage on only: what the coverage baseline op needs. Absent is 479a's
+   * coverage-off run, exactly.
+   */
+  readonly clientCoverage?: {
+    /** The target's and the test app's `app.json` idRanges: the coverage op's object filter. */
+    readonly idRanges: readonly IdRange[];
+    /** The target app's own ranges: a row counts for selection only inside them (amendment 2 item 5). */
+    readonly targetRanges: readonly IdRange[];
+    readonly testFiles: ReadonlyArray<{ path: string; text: string }>;
+  };
 }
 type BaselineRow = { readonly ref: TestMethodRef; readonly verdict: TestVerdict };
 
@@ -5503,6 +6629,11 @@ interface ScoreBatchInput {
     /** R680: the session's `serverGeneration`; with one, only a snapshot of a run on the same
      *  generation is reused (a baseline from before a restart describes data that may be gone). */
     readonly serverGeneration?: string;
+    /** PR-653: the session's `databaseId` (R969), a part of the reuse key; `undefined` without one. */
+    readonly databaseId?: string;
+    /** PR-559 (review S1): with a server generation, the session's BC build and control version: a snapshot is
+     *  reused only from a run that recorded the same two (a generation survives an in-place upgrade). */
+    readonly sessionBuild?: SessionBuild;
     /** R586: `runMayLend` step 1's session side; a snapshot from another backend or v3 build is
      *  not reused. Absent: no v3 snapshot is reused. */
     readonly lendingSession?: LendingSession;
@@ -5513,7 +6644,17 @@ interface ScoreBatchInput {
   readonly select: (
     baseline: readonly BaselineRow[],
     lineEvidence: ReadonlySet<TestMethodRef>,
+    /** PR-456: a restart-mode resume's decision for this batch (carry its survivors, or why not). */
+    restart?: RestartBatchDecision,
+    /** PR-595: on a resume, each earlier carried run's baseline for this batch's tree, newest first. */
+    priors?: ResumePriors,
   ) => CoveringPlan | undefined;
+}
+/** PR-595 (R1298): the earlier runs a resumed batch compares its baseline grades with. */
+interface ResumePriors {
+  readonly priors: readonly PriorBaseline[];
+  /** The chain reached a resumed run stored before PR-595: runs before it were not compared. */
+  readonly chainCut: boolean;
 }
 /** R514: the run and batch whose stored baseline (R192) a batch reused. */
 interface ReusedBaseline {
@@ -5532,7 +6673,7 @@ function assertLeaseConfigured(
   backend: ExecutionBackend,
   who: string,
 ): void {
-  if (isBcdev(caps.kind) && lease === undefined && isLeaseBindable(backend)) {
+  if (isBcServer(caps.kind) && lease === undefined && isLeaseBindable(backend)) {
     throw new Error(
       `${who}: this authoritative backend is lease-bindable (it exposes setLease) but no lease is configured — every RunMutant would run unfenced, and a lost lease could not be scoped to the batch whose verdicts it invalidates (design §6). Set SessionConfig.lease.`,
     );
@@ -5553,7 +6694,7 @@ async function consultQuarantine(a: {
   let resourceKey: string | undefined;
   let quarantineStore: QuarantineStore | undefined;
   if (
-    isBcdev(a.caps.kind) &&
+    isBcServer(a.caps.kind) &&
     a.resourceServer !== undefined &&
     a.resourceServerInstance !== undefined
   ) {
@@ -5569,7 +6710,7 @@ async function consultQuarantine(a: {
         `tier ${resourceKey} is quarantined (${existing.opKind}: ${existing.detail}, recorded ${existing.recordedAtIso}, generation ${existing.generation}). Recycle the tier and run 'lethal clear-quarantine' to clear it.`,
       );
     }
-  } else if (isBcdev(a.caps.kind)) {
+  } else if (isBcServer(a.caps.kind)) {
     // Safety net (Task 13 folded fix): an authoritative backend with NO tier identity means the
     // quarantine consult above is silently skipped — no prior strand is detected, and no NEW
     // strand can be durably recorded (see `quarantineInFlight`'s "no store" note). That is
@@ -5585,6 +6726,31 @@ async function consultQuarantine(a: {
     });
   }
   return { resourceKey, quarantineStore };
+}
+
+/**
+ * R1296: on a BC server, refuse by name, before any call, a setting that keeps one call open past BC's OData operation
+ * limit: the request ceiling (a RunMany call), the per-mutant budget floor, and the baseline's timeout, each with the
+ * stop grace on top. A derived budget over the limit is capped per test instead (`budgetOf`).
+ */
+function assertBcCallLimits(
+  kind: BackendKind,
+  cfg: { readonly groupRuns?: SessionConfig["groupRuns"] },
+  minMutantBudgetMs: number,
+  baselineTimeoutMs: number | undefined,
+): void {
+  if (!isBcServer(kind)) return;
+  const ceilingMs = cfg.groupRuns?.requestCeilingMs ?? REQUEST_CEILING_MS;
+  assertUnderBcOperationLimit(`--request-ceiling-ms ${ceilingMs}`, ceilingMs + STOP_GRACE_MS);
+  assertUnderBcOperationLimit(
+    `--mutant-timeout-ms ${minMutantBudgetMs}`,
+    minMutantBudgetMs + STOP_GRACE_MS,
+  );
+  if (baselineTimeoutMs !== undefined)
+    assertUnderBcOperationLimit(
+      `--baseline-timeout-ms ${baselineTimeoutMs}`,
+      baselineTimeoutMs + STOP_GRACE_MS,
+    );
 }
 
 /** C02-04: R198's group-run settings, or `undefined` for the sequential loop. */
@@ -5642,6 +6808,38 @@ function applyV3MutantStop(scope: BatchScope, ownDuration: ReadonlyMap<string, n
   return s;
 }
 
+/**
+ * R1227 / PR-466: the lease session's `onDegraded`: writes the renew window at once (the same shape as `onLost`:
+ * synchronous, never throws, the teardown writes again) and returns the window that STANDS, which may be an
+ * earlier one (the tier-slowdown stop's, whose event seq `slowdownWindow` gives).
+ */
+export function renewWindowWriter(a: {
+  readonly store: ResultsStore;
+  readonly runId: number;
+  readonly emit: RunEmitter;
+  readonly slowdownWindow?: (() => TierSlowdownStop | undefined) | undefined;
+}): LeaseSessionDeps["onDegraded"] {
+  return (w, note) => {
+    try {
+      const stored = a.store.markDegradedWindow(a.runId, w.afterMutantId, w.afterSnapshotId, note);
+      return {
+        afterMutantId: stored.afterMutantId,
+        afterSeq:
+          stored.afterMutantId < w.afterMutantId
+            ? (a.slowdownWindow?.()?.afterSeq ?? w.afterSeq)
+            : w.afterSeq,
+      };
+    } catch (err) {
+      a.emit({
+        type: "warning",
+        code: "degraded-window-store-not-corrected",
+        message: `[lethal] could not drop run ${a.runId}'s verdicts after mutant row ${w.afterMutantId} for the degraded window it opened (${messageOf(err)}); the session's teardown tries again. Its note: ${note}`,
+      });
+      return undefined;
+    }
+  };
+}
+
 /** C02-04: acquire, bind and start the session's lease (design section 6 step 1). */
 async function openLeaseScope(a: {
   lease: LeaseSessionConfig | undefined;
@@ -5653,6 +6851,10 @@ async function openLeaseScope(a: {
   resourceKey: string | undefined;
   nowIso: () => string;
   emit: RunEmitter;
+  /** R1227: the `seq` of the last `mutant-scored` event emitted so far (0 before any). */
+  scoredSeq: () => number;
+  /** PR-466: the tier-slowdown stop's window, when it fired (a renew window that is not the earlier one names it). */
+  slowdownWindow?: () => TierSlowdownStop | undefined;
 }): Promise<{
   leaseSession: LeaseSession | undefined;
   resyncOpSeq: (() => Promise<void>) | undefined;
@@ -5707,6 +6909,9 @@ async function openLeaseScope(a: {
           });
         }
       },
+      // R1227: the same shape as `onLost`: synchronous, never throws, the teardown writes again.
+      windowMark: () => ({ ...a.store.windowMark(a.runId), scoredSeq: a.scoredSeq() }),
+      onDegraded: renewWindowWriter(a),
     });
     leaseSession = session;
     resyncSessionOpSeq = () => session.resyncOpSeq(a.backend);
@@ -5802,6 +7007,232 @@ function surfaceLateRefusal(
   });
 }
 
+/** R1227: the note a degraded window's verdicts carry, in the report and in the store. */
+function degradedWindowNote(streak: number, seconds: number, since: string): string {
+  return `${RENEW_UNANSWERED_REASON_PREFIX} the BC tier stopped answering lease renews (${streak} in a row, no answer for ${seconds} s since ${since}); this verdict was recorded after the window began and is dropped (R1227) — re-run it with --resume (restart the service tier first if it still does not answer)`;
+}
+
+/**
+ * R1227: the run's degraded window could not be written to the store, so its rows may still be
+ * carried by `--resume`. Conservative, like `LostBatchNotStoredError`.
+ */
+export class DegradedWindowNotStoredError extends Error {
+  constructor(
+    readonly runId: number,
+    cause: unknown,
+    note?: string,
+  ) {
+    super(
+      `run ${runId}: its BC tier was degraded${note !== undefined ? ` (${note})` : ""}, and the stored verdicts from that window were NOT dropped (${messageOf(cause)}); do not --resume run ${runId}`,
+      { cause },
+    );
+    this.name = "DegradedWindowNotStoredError";
+  }
+}
+
+/**
+ * R1227: the session's teardown writes the degraded window again (the second chance after
+ * `onDegraded`), which rewrites a row recorded after the stop by the operation still in flight. A
+ * failed write throws `DegradedWindowNotStoredError`; the errors it would replace are warned first.
+ */
+export function invalidateDegradedWindow(
+  store: ResultsStore,
+  runId: number,
+  leaseSession: LeaseSession | undefined,
+  emit: RunEmitter,
+  late: Error | undefined,
+  earlier: { readonly error: unknown } | undefined,
+  slowdown?: TierSlowdownMonitor,
+): void {
+  const w = leaseSession?.degradedWindow;
+  const s = slowdown?.stop;
+  if (w === undefined && s === undefined) return;
+  // PR-466: the renew window AND the slowdown window are both written; the store keeps the earlier one.
+  let note: string | undefined;
+  try {
+    if (w !== undefined) {
+      note = w.note;
+      store.markDegradedWindow(runId, w.afterMutantId, w.afterSnapshotId, w.note);
+    }
+    if (s !== undefined) {
+      note = tierSlowdownNote(s);
+      store.markDegradedWindow(runId, s.afterMutantId, s.afterSnapshotId, note);
+    }
+  } catch (err) {
+    if (earlier !== undefined) {
+      emit({
+        type: "warning",
+        code: "degraded-window-error-replaced",
+        message: `[lethal] ${messageOf(earlier.error)}`,
+      });
+    }
+    if (late !== undefined) {
+      emit({
+        type: "warning",
+        code: "degraded-window-error-replaced",
+        message: `[lethal] ${late.message}`,
+      });
+    }
+    throw new DegradedWindowNotStoredError(runId, err, note);
+  }
+}
+
+/**
+ * PR-466 (R1228): what the tier-slowdown stop does the moment it fires, synchronously, from the `record()` row loop.
+ * It spends the budget (`stopForTierSlowdown`: no new mutant, the work in flight finishes; NOT a signal, so no
+ * quarantine), writes the window at once (never throws: a failed write warns, the teardown writes again), then says it.
+ * `renewWindow` is the lease session's own window, for the warning when that one is the earlier.
+ */
+export function onTierSlowdownStop(
+  d: {
+    readonly store: ResultsStore;
+    readonly runId: number;
+    readonly timeBudget: TimeBudget;
+    readonly emit: RunEmitter;
+    readonly renewWindow?: () => { readonly afterSeq: number } | undefined;
+  },
+  stop: TierSlowdownStop,
+): void {
+  d.timeBudget.stopForTierSlowdown(stop);
+  const note = tierSlowdownNote(stop);
+  let stored = { afterMutantId: stop.afterMutantId, afterSeq: stop.afterSeq };
+  try {
+    const w = d.store.markDegradedWindow(d.runId, stop.afterMutantId, stop.afterSnapshotId, note);
+    if (w.afterMutantId < stop.afterMutantId) {
+      stored = {
+        afterMutantId: w.afterMutantId,
+        afterSeq: d.renewWindow?.()?.afterSeq ?? stop.afterSeq,
+      };
+    }
+  } catch (err) {
+    d.emit({
+      type: "warning",
+      code: "degraded-window-store-not-corrected",
+      message: `[lethal] could not drop run ${d.runId}'s verdicts after mutant row ${stop.afterMutantId} for the tier-slowdown window (${messageOf(err)}); the session's teardown tries again. Its note: ${note}`,
+    });
+  }
+  d.emit({ type: "degraded-window", afterSeq: stop.afterSeq, reason: note });
+  d.emit({
+    type: "warning",
+    code: "tier-slowdown-stop",
+    message: tierSlowdownWarning(stop, stored),
+  });
+}
+
+/**
+ * PR-466 (r5): the SHADOW trigger, the default. It records the figures (an event that is NOT a warning, so no gate's
+ * warning set moves, and one console line) and does NOTHING else: no budget stop, no window, no store write.
+ */
+export function onTierSlowdownShadow(
+  emit: RunEmitter,
+  line: (l: string) => void,
+  stop: TierSlowdownStop,
+): void {
+  emit({
+    type: "tier-slowdown-would-stop",
+    atMs: stop.atMs,
+    median: stop.median,
+    rows: stop.rows,
+    spanMs: stop.spanMs,
+    psi: stop.psi,
+    load1: stop.load1,
+    onsetMutantId: stop.afterMutantId + 1,
+    onsetSeq: stop.afterSeq + 1,
+    ...(stop.droppedSuspended !== undefined ? { droppedSuspended: stop.droppedSuspended } : {}),
+    ...(stop.droppedSleepUnknown !== undefined
+      ? { droppedSleepUnknown: stop.droppedSleepUnknown }
+      : {}),
+  });
+  line(tierSlowdownWouldStopLine(stop));
+}
+
+/**
+ * R1014: does the spent budget cut a mutant's walk between two covering steps (the mutant is then dropped unrecorded)?
+ * Not for the memory guard's stop, nor PR-250's churn stop, nor PR-466's tier-slowdown stop unless a real signal came
+ * too: those kill nothing, so the walk in flight finishes (and a slowdown's rows land inside its window).
+ */
+export function budgetCutsWalk(b: TimeBudget | undefined): boolean {
+  return (
+    b?.exhausted === true &&
+    b.memory === undefined &&
+    (b.churn === undefined || b.signalled) &&
+    (b.slowdown === undefined || b.signalled)
+  );
+}
+
+/**
+ * PR-466 (R1228): one stored test row, offered to the monitor. Only a PASSING row that carries a mutant code and an
+ * own duration counts: failed, timed-out and unmutated confirmation rows (no mutant code) never feed the window.
+ * The caller records the row first, so a mutant's rows reach the monitor contiguously, in recording order.
+ * Review S1: in SHADOW mode (the default) an error in the monitor, its store reads or its trigger is caught and
+ * counted (`noteShadowError`), never rethrown, so the default mode cannot fail a session. The opt-in stop rethrows.
+ */
+export function feedTierSlowdown(
+  monitor: TierSlowdownMonitor | undefined,
+  t: {
+    readonly mutantCode: string | null;
+    readonly outcome: string;
+    readonly ownDurationMs?: number;
+    readonly ref: TestMethodRef;
+    /** PR-589 (R1293): when the row's call returned (wall clock); the monitor judges its own window from it. */
+    readonly endWallMs?: number;
+  },
+  batchIndex: number,
+  mutantRowId: number,
+): void {
+  if (monitor === undefined || t.mutantCode === null || t.outcome !== "pass") return;
+  if (t.ownDurationMs === undefined) return;
+  const row = {
+    codeunitId: t.ref.codeunitId,
+    method: t.ref.method,
+    batchIndex,
+    ownMs: t.ownDurationMs,
+    ...(t.endWallMs !== undefined ? { endWallMs: t.endWallMs } : {}),
+  };
+  if (monitor.stopMode) {
+    monitor.feed(row, mutantRowId);
+    return;
+  }
+  try {
+    monitor.feed(row, mutantRowId);
+  } catch (e) {
+    monitor.noteShadowError(e);
+  }
+}
+
+/** PR-466: the `time-budget-reached` field a slowdown stop adds (nothing when none fired). */
+function slowdownFields(b: TimeBudget): {
+  readonly stoppedByTierSlowdown?: {
+    readonly median: number;
+    readonly rows: number;
+    readonly spanMs: number;
+    readonly psi: number;
+    readonly afterMutantId: number;
+    readonly afterSeq: number;
+    readonly droppedSuspended?: number;
+    readonly droppedSleepUnknown?: number;
+  };
+} {
+  const s = b.slowdown;
+  return s === undefined
+    ? {}
+    : {
+        stoppedByTierSlowdown: {
+          median: s.median,
+          rows: s.rows,
+          spanMs: s.spanMs,
+          psi: s.psi,
+          afterMutantId: s.afterMutantId,
+          afterSeq: s.afterSeq,
+          // PR-589 (R1293): the readings the suspend log left out before the stop.
+          ...(s.droppedSuspended !== undefined ? { droppedSuspended: s.droppedSuspended } : {}),
+          ...(s.droppedSleepUnknown !== undefined
+            ? { droppedSleepUnknown: s.droppedSleepUnknown }
+            : {}),
+        },
+      };
+}
+
 /** The note a lease-lost batch's verdicts carry, in the report and in the store. */
 function lostBatchNote(safety: SessionSafety): string {
   return `lease-lost: this batch's artifact was deployed under a lease this session could no longer prove it held (${safety.reason ?? "unknown"}) — verdicts discarded (design §6)`;
@@ -5813,6 +7244,16 @@ function lostBatchNote(safety: SessionSafety): string {
  * request that changes no mutable line. Extends `Error` directly, like every typed error here.
  */
 export class NoMutableLinesError extends Error {}
+
+/** PR-472: `--no-kill-ledger` on a backend that is not bcdev. Extends `Error` directly. */
+export class KillLedgerFlagBackendError extends Error {
+  constructor(backendKind: string) {
+    super(
+      `kill-ledger-flag-backend: --no-kill-ledger is for the bcdev backend only (R1174's re-walk exists only there); this run's backend is ${backendKind}. Drop the flag.`,
+    );
+    this.name = "KillLedgerFlagBackendError";
+  }
+}
 
 /**
  * R508: the lease was lost, and writing the lost batch's correction to the store failed, so its
@@ -5831,6 +7272,40 @@ export class LostBatchNotStoredError extends Error {
     );
     this.name = "LostBatchNotStoredError";
   }
+}
+
+/**
+ * The teardown's store corrections: the lost batch (R508), then the degraded window (R1227). Both
+ * always run. When both fail, the lost-batch error is thrown and the window's is warned
+ * (`degraded-window-error-replaced`), never silently dropped.
+ */
+export function correctStoreAtEnd(
+  store: ResultsStore,
+  runId: number,
+  leaseSession: LeaseSession | undefined,
+  safety: SessionSafety,
+  emit: RunEmitter,
+  late: Error | undefined,
+  earlier: { readonly error: unknown } | undefined,
+  slowdown?: TierSlowdownMonitor,
+): void {
+  let lostFailure: { readonly error: unknown } | undefined;
+  try {
+    invalidateLostBatch(store, runId, leaseSession, safety, emit, late, earlier);
+  } catch (err) {
+    lostFailure = { error: err };
+  }
+  try {
+    invalidateDegradedWindow(store, runId, leaseSession, emit, late, earlier, slowdown);
+  } catch (err) {
+    if (lostFailure === undefined) throw err;
+    emit({
+      type: "warning",
+      code: "degraded-window-error-replaced",
+      message: `[lethal] ${messageOf(err)}`,
+    });
+  }
+  if (lostFailure !== undefined) throw lostFailure.error;
 }
 
 /**
@@ -5945,10 +7420,13 @@ function testPageRefusedVerdict(scope: BatchScope, ref: TestMethodRef): TestVerd
  * in-flight rules a baseline run needs. `stop: true` means the session can do nothing more: the
  * lease answer was handled or the run was quarantined in flight, and `verdict` is not a result.
  * Shared by `scoreBatch`'s baseline and C02-06's second unmutated run (decision 11).
+ * PR-583 (R1292): `record = false` is the `--bcdev-warm-up` throwaway: the same call, timeout and R-236c, lease and
+ * in-flight rules, but no baseline row is written.
  */
 async function dispatchUnmutated(
   scope: BatchScope,
   ref: TestMethodRef,
+  record = true,
 ): Promise<{ readonly verdict: TestVerdict; readonly stop: boolean }> {
   const {
     backend,
@@ -5966,7 +7444,7 @@ async function dispatchUnmutated(
   // nothing downstream mistakes it for an answer from BC.
   const refused = testPageRefusedVerdict(scope, ref);
   if (refused !== undefined) {
-    store.recordTestResult(runId, null, null, ref, "skip", 0, refused.failureMessage);
+    if (record) store.recordTestResult(runId, null, null, ref, "skip", 0, refused.failureMessage);
     return { verdict: refused, stop: false };
   }
   const v = ownStopAsTimeout(
@@ -5982,20 +7460,30 @@ async function dispatchUnmutated(
       scope.emit,
     ),
   );
+  // R955/R1367: a stop signal reaches the whole process group, so a call it arrived in may be a killed
+  // al-runner, not a test result, and the baseline callers drop it on this same flag. Its row is not
+  // written either, so `scoreBatch`'s baseline rows match its verdicts. On a call that returns
+  // normally, no await lies between this read and the caller's, so a signal handled after it finds the
+  // call kept in both. Not covered: a signal handled during the lease or strand awaits below leaves a
+  // row for a call the caller then drops, as a stop answer's row always was. Only the row is skipped
+  // here: those checks still run (a cut call can be a strand). `runNamedMutants` has no time budget,
+  // so its reruns never skip.
   // Baseline test results are not tied to any mutant: mutant_row_id stays NULL. R206: the
   // session id rides along as data (the store's liveness check counts baseline rows too).
-  store.recordTestResult(
-    runId,
-    null,
-    null,
-    ref,
-    v.outcome,
-    v.durationMs,
-    v.failureMessage,
-    undefined,
-    v.sessionId,
-    v.measuredDurationMs,
-  );
+  if (record && scope.timeBudget?.signalled !== true)
+    store.recordTestResult(
+      runId,
+      null,
+      null,
+      ref,
+      v.outcome,
+      v.durationMs,
+      v.failureMessage,
+      undefined,
+      v.sessionId,
+      v.measuredDurationMs,
+      v.coverageEvidence, // PR-645 (R1330): a fenced row's coverage counts; nothing reads them
+    );
   // Layer 5C-B1 (design §5/§6/§8): a lease answer must be classified BEFORE the generic
   // `requiresUnsafeLatch` quarantine below, which would otherwise record a durable tier
   // quarantine for a lease loss that leaves the container perfectly healthy, and would
@@ -6022,7 +7510,7 @@ async function dispatchUnmutated(
       quarantineStore,
       resourceKey,
       nowIso,
-      detail: `baseline test in-flight-unknown running ${ref.method}: ${v.failureMessage ?? "no failure message"}${tombstoneSentence(v.stopState)}`,
+      detail: `${record ? "baseline test" : "--bcdev-warm-up test (not counted)"} in-flight-unknown running ${ref.method}: ${v.failureMessage ?? "no failure message"}${tombstoneSentence(v.stopState)}`,
     });
     return { verdict: v, stop: true };
   }
@@ -6076,11 +7564,11 @@ async function batchTestAppReader(
   testDir: string,
   /** R389: the session's closed-world answer, bound into the hash as the run's identity is. */
   closedWorld: ClosedWorld,
-): Promise<() => Promise<string | PackageUnread | undefined>> {
+): Promise<() => Promise<BatchTestAppRead>> {
   const packageReader = backend.fetchPublishedAppPackage;
   const manifest = packageReader === undefined ? undefined : await readTestAppManifest(testDir);
   return async () => {
-    const h = await testAppHashFor(
+    const h = await testAppReadFor(
       packageReader === undefined
         ? undefined
         : async () =>
@@ -6091,16 +7579,31 @@ async function batchTestAppReader(
     );
     // R389: a snapshot taken under another guard answer is never reused. R630: a failed read
     // passes through as itself, so the refusal it leads to can name its cause.
-    return typeof h === "string" ? guardedTestAppHash(h, closedWorld) : h;
+    // PR-476: the tag goes on BOTH values of a read, or on neither.
+    return h === undefined || "unread" in h
+      ? h
+      : {
+          identity: guardedTestAppHash(h.identity, closedWorld),
+          bytesHash: guardedTestAppHash(h.bytesHash, closedWorld),
+        };
   };
 }
 
+/** PR-476: a batch's test-app read: both values (c2 identity, bytes hash), a failed read, or unknown. */
+type BatchTestAppRead = TestAppRead | PackageUnread | undefined;
+
 /** R630: a test-app read as the hash it gives, or `undefined` (failed or unknown). Every use as a
- *  hash goes through this ONCE per site, so a failed read is never compared or reused as one. */
+ *  hash goes through this ONCE per site, so a failed read is never compared or reused as one.
+ *  PR-476: `hashOf` is the string-only form (`testAppHashFor`); `identityOf` is a read's cross-session
+ *  identity and `bytesOf` its within-session republish signal (`hashPackage`). */
 const hashOf = (r: string | PackageUnread | undefined): string | undefined =>
   typeof r === "string" ? r : undefined;
-const unreadOf = (r: string | PackageUnread | undefined): string | undefined =>
-  typeof r === "object" ? r.unread : undefined;
+const identityOf = (r: BatchTestAppRead): string | undefined =>
+  r === undefined || "unread" in r ? undefined : r.identity;
+const bytesOf = (r: BatchTestAppRead): string | undefined =>
+  r === undefined || "unread" in r ? undefined : r.bytesHash;
+const unreadOf = (r: BatchTestAppRead): string | undefined =>
+  r !== undefined && "unread" in r ? r.unread : undefined;
 
 /**
  * R495: a session that PROVED its test app (`proven`) and reads a different one (`now`) at a batch
@@ -6114,11 +7617,13 @@ const unreadOf = (r: string | PackageUnread | undefined): string | undefined =>
 function assertNoTestAppDrift(
   store: ResultsStore,
   runId: number,
+  /** PR-476: the proven `bytesHash` (`hashPackage`), never the c2 identity: within one session only a
+   *  moved `hashPackage` shows that something was PUBLISHED meanwhile. */
   proven: string | undefined,
-  read: string | PackageUnread | undefined,
+  read: BatchTestAppRead,
   batchIdx: number,
 ): void {
-  const now = hashOf(read);
+  const now = bytesOf(read);
   if (proven === undefined || now === proven) return;
   store.setRunTestAppHash(runId, null, false, null);
   throw new TestAppDriftedError(proven, now, batchIdx, unreadOf(read));
@@ -6169,7 +7674,8 @@ async function chooseIsolationAuto(
     }
     const { verdict, stop } = await dispatchUnmutated(scope, b.ref);
     // R955: a call a stop signal ended may be a killed al-runner, not a result: dropped, so it never
-    // feeds the choice.
+    // feeds the choice. R1367: `dispatchUnmutated` read the same flag before the row, so a call cut
+    // here has no row (this caller's earlier `method` rows stay, as they always did).
     if (scope.timeBudget?.signalled === true) {
       scope.timeBudget.reach(mutantCount, batchIdx + 1, {
         testsRun: baseline.length,
@@ -6231,6 +7737,8 @@ async function chooseIsolationAuto(
 }
 
 async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<ScoreBatchResult> {
+  // PR-479 round 3b: a bcdev-client run scores through whole-codeunit client ops; nothing below runs for it.
+  if (isBcdevClient(scope.caps.kind)) return scoreClientBatch(scope, input);
   const {
     backend,
     caps,
@@ -6267,11 +7775,17 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
   // C02-04: all of it only with `input.snapshot`; without one the baseline always runs and
   // nothing is recorded.
   let snapshotKey:
-    | { readonly batchHash: string; readonly testAppHash: string | undefined }
+    | {
+        readonly batchHash: string;
+        /** The c2 identity: the snapshot key. */
+        readonly testAppHash: string | undefined;
+        /** PR-476: the first read's `hashPackage` form, for the within-session re-read compare. */
+        readonly beforeBytes: string | undefined;
+      }
     | undefined;
   let reused: BaselineSnapshot | undefined;
   // R462: read again at a stale-test-app refusal, to tell "changed mid-baseline" from "older".
-  let hashTestApp: (() => Promise<string | PackageUnread | undefined>) | undefined;
+  let hashTestApp: (() => Promise<BatchTestAppRead>) | undefined;
   // R630: why the read before the baseline failed, for the refusal below.
   let firstUnread: string | undefined;
   // R272: the tests whose baseline ran IN THIS SESSION. Only their durations reach the report: a
@@ -6292,14 +7806,16 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
         closedWorld,
         provenTestApp,
         serverGeneration,
+        sessionBuild,
         resumedRunId,
       } = input.snapshot;
       const batchHash = await hashAlTree(batchDir);
       hashTestApp = await batchTestAppReader(backend, testDir, closedWorld);
       const read = await hashTestApp();
       // R495: before `select` carries anything or a snapshot is reused.
-      assertNoTestAppDrift(store, runId, provenTestApp?.hash, read, batchIdx);
-      const testAppHash = hashOf(read);
+      assertNoTestAppDrift(store, runId, provenTestApp?.bytesHash, read, batchIdx);
+      const testAppHash = identityOf(read);
+      const testAppBytes = bytesOf(read);
       firstUnread = unreadOf(read);
       // R492 (sol run 001), R495 for every session: the test app that runs is the PROVEN one; a read
       // here that differs from it (or a session with nothing proven) reuses nothing.
@@ -6313,6 +7829,9 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
               provenTestApp.deps,
               caps.coverage,
               serverGeneration,
+              caps.kind, // PR-479: a bcdev-client baseline is never lent to another backend, nor the other way
+              // PR-559 (review S1): with a generation, only a snapshot recorded on the same build and control version.
+              serverGeneration !== undefined ? (sessionBuild ?? {}) : undefined,
             )
           : null;
       reused = snapshotApplies(reusable, batchHash, testAppHash) ? reusable : undefined;
@@ -6401,7 +7920,7 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
           });
         }
       }
-      snapshotKey = { batchHash, testAppHash };
+      snapshotKey = { batchHash, testAppHash, beforeBytes: testAppBytes };
       // PR-21 (L5): a backend that needs its own baseline state (serve-entries, R1008) reuses a
       // snapshot only after re-checking it on its daemon; any reason not to falls back to the
       // baseline as today, by name (docs/superpowers/specs/2026-11-15-pr21-l5-baseline-reuse.md).
@@ -6456,6 +7975,9 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
             undefined,
             b.verdict.sessionId,
             b.verdict.measuredDurationMs,
+            // PR-645: the snapshot's own record, since its coverage is reused with it (absent in a
+            // snapshot recorded before PR-645, and for a refused test, which keeps no coverage).
+            b.verdict.coverageEvidence,
           );
         }
         // R678: the reused verdicts stand in for this batch's baseline calls, so the backend
@@ -6463,7 +7985,28 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
         backend.noteReusedBaseline?.(baseline);
       }
     }
-    for (const ref of reused !== undefined ? [] : tests) {
+    // PR-583 (R1292): `--bcdev-warm-up`, once per baseline that runs live (no reused snapshot), before its first test,
+    // so a cold server's first-touch load cannot time out a counted test. No row; its outcome is logged and listed in
+    // the report and read by nothing that scores. A lease loss or an in-flight-unknown answer stops the session exactly
+    // as it would for the first baseline test, and the baseline then runs nothing.
+    let warmUpStopped = false;
+    const warm = scope.warmUp;
+    if (warm !== undefined && reused === undefined && scope.timeBudget?.exhausted !== true) {
+      const { verdict: wv, stop: wStop } = await dispatchUnmutated(scope, warm, false);
+      emit({
+        type: "baseline-warm-up",
+        batchIndex: batchIdx,
+        test: qualifiedTestName(warm),
+        outcome: wv.outcome,
+        durationMs: wv.durationMs,
+        ...(wv.failureMessage !== undefined ? { failureMessage: wv.failureMessage } : {}),
+        ...(wStop ? { stopped: true as const } : {}),
+        // Review SHOULD 4: OUR stop ended it on the server (R658's stopState); a reader can tell it from BC's own end.
+        ...(wv.stopState !== undefined ? { stoppedByUs: true as const } : {}),
+      });
+      warmUpStopped = wStop;
+    }
+    for (const ref of reused !== undefined || warmUpStopped ? [] : tests) {
       // R955: the budget bounds the baseline too: no new baseline call once it has run out.
       if (scope.timeBudget?.exhausted === true) {
         scope.timeBudget.reach(input.mutantCount ?? 0, batchIdx + 1, {
@@ -6475,6 +8018,8 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
       const { verdict: v, stop } = await dispatchUnmutated(scope, ref);
       // R955: a stop signal reaches the whole process group, so a call that ended while it arrived
       // may be a killed al-runner, not a test result: its row is dropped, never kept as a red test.
+      // R1367: `dispatchUnmutated` read the same flag before the store row, so a call dropped here has
+      // no row, unless it was already a stop answer (a lease or strand) when the signal came.
       if (scope.timeBudget?.signalled === true) {
         scope.timeBudget.reach(input.mutantCount ?? 0, batchIdx + 1, {
           testsRun: baseline.length,
@@ -6516,6 +8061,7 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
   // baseline 0.0s, overhead 70.1s, when essentially all of it was baseline.
   const baselineElapsedMs = monoNow() - baselineStartedMs;
   emit({ type: "phase-left", phase: "baseline", elapsedMs: baselineElapsedMs });
+  scope.slowdown?.noteBaselineEnd(); // PR-466: the host's PSI when the first baseline ended, for the arming line
   if (safety.isUnsafe) return "unsafe"; // the caller stops the session: no mutant scheduling, no next batch
   // R192 (second half): a baseline that ran EVERY test to a verdict is recorded under its two
   // hashes for the next resume. `baseline.length === tests.length` is what "completed" means
@@ -6626,7 +8172,7 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
         classification,
         // PR-387: the body never ran (an infrastructure operation row, a hub row, a line-count answer).
         // bcdev only: on v3 an `operation` row (e.g. completed-accepted) DID run.
-        ...(isBcdev(caps.kind) &&
+        ...(isBcServer(caps.kind) &&
         (b.verdict.operation !== undefined || b.verdict.bodyNeverRan === true || bodyNeverRan)
           ? { notRun: true as const }
           : {}),
@@ -6688,11 +8234,12 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
   if (missingFromServer.length > 0) {
     // R462: a failed re-read proves nothing, so it is `undefined`, never a guess.
     const reread = await hashTestApp?.().catch(() => undefined);
-    const after = hashOf(reread);
+    // PR-476: the re-read is compared as `hashPackage` (a republish of the same source is still one).
+    const after = bytesOf(reread);
     // R495 (sol, final review): a re-read that is not the proven test app (changed, or unreadable)
     // withdraws the run's proof, so neither this run's snapshots, the one just recorded included,
     // nor its verdicts lend anything later.
-    const proven = input.snapshot?.provenTestApp?.hash;
+    const proven = input.snapshot?.provenTestApp?.bytesHash;
     if (proven !== undefined && after !== proven) store.setRunTestAppHash(runId, null, false, null);
     // R686: a codeunit whose OnRun raises gives the same found-0 answer; named only when proven.
     const unread = unreadOf(reread) ?? firstUnread;
@@ -6705,7 +8252,7 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
       missing: missingFromServer,
       testsPerCodeunit,
       proven,
-      before: snapshotKey?.testAppHash,
+      before: snapshotKey?.beforeBytes,
       after,
       compiledInPublishedPackage: input.testsCompiledInPublishedPackage === true,
       ...(unread !== undefined ? { unread } : {}),
@@ -6737,7 +8284,59 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
   // already builds the covering sets from them; leaving their lines out made a resumed session
   // decide trigger mutants differently from an uninterrupted one).
   const lineEvidence = lineEvidenceOf(ranHere, baseline, reused !== undefined);
-  const plan = input.select(baseline, lineEvidence);
+  // PR-456 (r5 #5): a resume across a restart that lost the database decides here, per batch, whether
+  // this batch's survivors may carry: after the fresh baseline and every refusal above, before `select`
+  // and so before any of this batch's mutants is scheduled.
+  const restartDecision: RestartBatchDecision | undefined =
+    scope.restart !== undefined
+      ? decideRestartBatch({
+          prior:
+            snapshotKey === undefined || snapshotKey.testAppHash === undefined
+              ? null
+              : store.priorRestartSnapshot(
+                  scope.restart.priorRunId,
+                  snapshotKey.batchHash,
+                  snapshotKey.testAppHash,
+                ),
+          fresh: baseline,
+          freshComplete: baseline.length === tests.length,
+          reused: reused !== undefined,
+          isolationMode:
+            backend.isolatesTests === true ||
+            backend.baselineBatchingKnobOff === true ||
+            scope.isolationAuto !== undefined,
+          isStopped: stoppedByUs,
+        })
+      : undefined;
+  // PR-595 (R1298): on a resume, every earlier carried run's baseline for this batch's tree (found by hash, as the
+  // restart decision above finds it), so `select` can name a test whose grade changed between them and this run.
+  const resumedRunId = input.snapshot?.resumedRunId;
+  let priors: ResumePriors | undefined;
+  if (resumedRunId !== undefined) {
+    const chain = store.resumeChain(resumedRunId);
+    const key = snapshotKey;
+    const compared: PriorBaseline[] = [];
+    for (const r of chain.runs) {
+      const stored =
+        key === undefined || key.testAppHash === undefined
+          ? undefined
+          : store.priorRestartSnapshot(r, key.batchHash, key.testAppHash)?.baseline;
+      // Review 2: a run with no stored baseline that never scored this batch carries none of its verdicts, so it
+      // is not compared here (not "unknown"); one that scored the batch and stored nothing is unknown.
+      if (stored === undefined && !store.scoredInBatch(r, batchIdx)) continue;
+      compared.push({
+        runId: r,
+        // Review 4: the same R-236c rewrite this session's reused rows get, so a refused TestPage test stored as a
+        // pass is not a flip.
+        baseline: stored?.map((b) => {
+          const refused = testPageRefusedVerdict(scope, b.ref);
+          return refused !== undefined ? { ref: b.ref, verdict: refused } : b;
+        }),
+      });
+    }
+    priors = { priors: compared, chainCut: !chain.complete };
+  }
+  const plan = input.select(baseline, lineEvidence, restartDecision, priors);
   if (plan === undefined) return "nothing-to-run";
   const {
     mutants: toExecute,
@@ -6833,8 +8432,32 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
   const mutantsStartedMs = monoNow();
   const baselineReused: ReusedBaseline | undefined =
     reused !== undefined ? { runId: reused.runId, batchIndex: reused.batchIndex } : undefined;
+  // PR-552 (R1278): one warm-replay cache per batch (one deployed build), shared by every lane of it.
+  const warmReplayCache = new WarmReplayCache<WarmDecision>(emit);
+  const reuseSetup =
+    scope.bcReachPrune?.reuse === undefined
+      ? undefined
+      : await reuseSetupOf(scope, input, scope.bcReachPrune, backend);
+  const prune =
+    scope.bcReachPrune === undefined
+      ? undefined
+      : await pruneBatchOf({
+          ...(reuseSetup !== undefined ? { reuseSetup } : {}),
+          ...(scope.sourceFiles !== undefined ? { sources: scope.sourceFiles } : {}),
+          settings: scope.bcReachPrune,
+          backend,
+          baseline,
+          lineEvidence,
+          mutants: toExecute,
+          coverageAttribution,
+          artifactId: input.artifactId,
+          server: resourceKey ?? "unknown",
+          batchIndex: batchIdx,
+        });
   const mutantLoopArgs = {
+    ...(prune !== undefined ? { prune } : {}),
     safety,
+    warmReplayCache,
     ...(leaseSession !== undefined ? { leaseSession } : {}),
     mutants: toExecute,
     perMutantTests: plannedTests,
@@ -6859,16 +8482,34 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
     groupRuns,
     sessionReuse,
     ...(scope.stopHungSessions !== undefined ? { stopHungSessions: scope.stopHungSessions } : {}),
+    ...(scope.killLedgerOff === true ? { killLedgerOff: true } : {}),
     baselineReused,
     baselineReach,
     ...(scope.reachTrace !== undefined ? { reachTrace: scope.reachTrace } : {}),
     ...(scope.timeBudget !== undefined ? { timeBudget: scope.timeBudget } : {}),
+    ...(scope.slowdown !== undefined ? { slowdown: scope.slowdown } : {}),
     ...(scope.carryWalk === true ? { carryWalk: true as const } : {}), // PR-340
   };
   if (scope.parallel !== undefined) {
     await runMutantsParallel({ ...mutantLoopArgs, ...scope.parallel });
   } else {
     await runMutantsOnBackend({ ...mutantLoopArgs, backend });
+  }
+  warmReplayCache.finish();
+  // PR-653 (spec §2.3): the queued double-replay entries are written only when this batch ended clean.
+  const batchClean =
+    !safety.isUnsafe &&
+    attestation.clean &&
+    !attestation.suspect &&
+    store.degradedWindowOf(runId) === null &&
+    scope.slowdown?.triggered === undefined &&
+    scope.timeBudget?.reached === undefined;
+  if (prune?.reuse !== undefined) reuseFlush(prune.reuse, batchClean);
+  // PR-671 §2: a seeding run qualifies files only if every batch had its lineage, reuse stayed on and the batch was clean.
+  const seeding = scope.reuseRun?.seeding;
+  if (seeding !== undefined && prune !== undefined) {
+    if (prune.reuseSetup === undefined || prune.reuse === undefined) seeding.clean = false;
+    else seedBatch(seeding, prune.reuseSetup.parts, batchClean && scope.reuseRun?.off !== true);
   }
   emit({ type: "phase-left", phase: "mutants", elapsedMs: monoNow() - mutantsStartedMs });
   // Layer 5C-A Task 8, Task 10 (design §G): per-artifact fail-closed attestation gate. A
@@ -6900,6 +8541,23 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
   // not a verdict this artifact produced, so it is correctly outside this gate's scope.
   // R912: when the time budget stopped the session, a covered mutant that was never scheduled
   // contributed nothing either; a planned stop is not an unattested artifact.
+  gateUnattestedBatch(scope, input, toExecute, perMutantTests, attestation);
+  return "scored";
+}
+
+/**
+ * Design §G's per-artifact attestation gate, shared by `scoreBatch` and (PR-479) `scoreClientBatch`, whose ledger is
+ * fed from the client rows. See the comment above its call in `scoreBatch`.
+ */
+function gateUnattestedBatch(
+  scope: BatchScope,
+  input: ScoreBatchInput,
+  toExecute: readonly MutantManifestEntry[],
+  perMutantTests: ReadonlyMap<string, readonly TestMethodRef[]>,
+  attestation: AttestationLedger,
+): void {
+  const { caps, emit, store, runId, safety, outcomes } = scope;
+  const batchIdx = input.batchIndex;
   const budgetStopped = scope.timeBudget?.reached !== undefined;
   const contributed = toExecute.some(
     (m) =>
@@ -6907,7 +8565,7 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
       (!budgetStopped ||
         outcomes.some((o) => o.batchIndex === batchIdx && o.mutant.mutantId === m.mutantId)),
   );
-  if (isBcdev(caps.kind) && contributed && !attestation.clean) {
+  if (isBcServer(caps.kind) && contributed && !attestation.clean) {
     const note = `unattested artifact: no covered run observed the deployed binary's selector (artifactId ${input.artifactId ?? "unknown"}) — verdicts discarded, container quarantined (design §G)`;
     emit({ type: "batch-invalidated", batchIndex: batchIdx, reason: note });
     // R47: and durably, in the store. `--resume` reads a run's stored verdicts by
@@ -6917,7 +8575,519 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
     store.invalidateBatch(runId, batchIdx, note);
     safety.latchUnsafe(note);
   }
+}
+
+/** PR-479 round 3b: a TestPage method's baseline row on a client run: it ran, and is never scored (479b). */
+function clientUnscoredNote(outcome: string): string {
+  return `client-ran-testpage-unscored: ran in the client session (${outcome}); a TestPage test is never a killer and never counted until 479b`;
+}
+
+/** PR-479 round 3b: how one mutant of a client run ended. */
+type ClientMutantDecision =
+  | {
+      readonly verdict: "survived";
+      readonly reach: ReturnType<typeof clientReach>;
+    }
+  | {
+      readonly verdict: "killed";
+      readonly ref: TestMethodRef;
+      readonly failure: string | undefined;
+      readonly reproducedFailure: string | undefined;
+      readonly byAny: boolean;
+      readonly redBefore: readonly string[];
+      readonly reach: ReturnType<typeof clientReach>;
+    }
+  | {
+      readonly verdict: "error";
+      readonly cause: MutantErrorCause;
+      readonly note: string;
+    };
+
+/**
+ * PR-479 (479a) round 3b: one batch of a bcdev-client run (base spec section 1 items 4-7, amendments 1-3). Coverage
+ * is off, so every mutant runs every test codeunit, each as its full declared run in a fresh `/cs` session.
+ * - Baseline: each codeunit once with no mutant, in the fixed codeunit order; a red method is left out of scoring
+ *   but still runs. The first op's WorkDate is the batch baseline's. A `ClientRunFailure` stops the run.
+ * - Per mutant: codeunits in order; the first failing scored method (by `testMethodRuns`) is a candidate kill. It is
+ *   killed only with reach at or before it, then (a) the codeunit with no mutant passes every scored method
+ *   (else `ClientConfirmationFailedError` stops the run), then (b) the codeunit under the mutant fails the same
+ *   method again with reach in its own rows. A survivor ran every codeunit with no scored failure.
+ * - An op that may still be running (an overrun, a dead driver, a lost answer, a lost Activate) quarantines the lane
+ *   and stops the run. There is no `timeout-killed`.
+ * - The attestation ledger is fed from the mutant-phase rows, then design §G's gate runs as for headless.
+ */
+/**
+ * PR-511 amendment 4 item 2: puts the user's coverage settings back after the run's last client op. A backend that
+ * never opened a client op does nothing. A failure is a `client-suite-restore-failed` warning (console and the report's
+ * caveat), never a throw: the run's own outcome stands.
+ */
+export async function restoreClientSuite(
+  backend: ExecutionBackend,
+  emit: RunEmitter,
+  unsafe = false,
+): Promise<void> {
+  if (backend.restoreClientCoverageSettings === undefined) return;
+  // Round 3b: a lost lease or a quarantine means no server call is allowed: a restore would be one, without the lease.
+  // The warning only when the run had changed the settings (a run that never reached page 130455 has nothing to say).
+  if (unsafe) {
+    if ((await backend.restoreClientCoverageSettings(true)) !== "skipped") return;
+    emit({
+      type: "warning",
+      code: "client-suite-restore-failed" satisfies Caveat,
+      message:
+        "[lethal] client-suite-restore-failed: the lease was lost or the run was quarantined; the coverage settings were not restored.",
+    });
+    return;
+  }
+  try {
+    await backend.restoreClientCoverageSettings();
+  } catch (err) {
+    emit({
+      type: "warning",
+      code: "client-suite-restore-failed" satisfies Caveat,
+      message: `[lethal] client-suite-restore-failed: the test suite's coverage settings (page 130455: tracking type, map, track all sessions) could not be put back to what they were before the run: ${describeThrown(err)}. They stay as the run left them.`,
+    });
+  }
+}
+
+async function scoreClientBatch(
+  scope: BatchScope,
+  input: ScoreBatchInput,
+): Promise<ScoreBatchResult> {
+  const { backend, safety, store, runId, emit, outcomes } = scope;
+  const runOp = backend.runClientCodeunit?.bind(backend);
+  if (runOp === undefined)
+    throw new Error("runSession: a bcdev-client backend must implement runClientCodeunit");
+  const batchIdx = input.batchIndex;
+  const unscored = scope.clientUnscored ?? new Set<string>();
+  const codeunits = clientCodeunitsOf(input.tests);
+  let workDate: string | undefined;
+  // Amendment 7 item 4: counted on every client batch, reported by one warning.
+  let longCodeunits = 0;
+  let incompleteOps = 0;
+  const emitCounts = (): void =>
+    emit({
+      type: "warning",
+      code: "client-run-counts",
+      message: `[lethal] client-run-counts: ${longCodeunits} of ${codeunits.length} test codeunit(s) were longer than page 130455's first viewport; ${incompleteOps} op(s) ended client-incomplete (PR-479).`,
+    });
+  const countIncomplete = (err: unknown): void => {
+    if (err instanceof ClientRunFailure && err.reason === "client-incomplete") incompleteOps += 1;
+  };
+  const cov = scope.clientCoverage;
+  // PR-511 amendment 3 item 1: coverage is collected ONLY by the one explicit baseline op below (`collect`), never
+  // inferred from the empty mutant id: the no-mutant confirmation and the reproduction send an empty id too.
+  const op = async (
+    cu: ClientCodeunit,
+    mutantId: string,
+    collect = false,
+  ): Promise<ClientCodeunitResult> => {
+    const r = await runOp({
+      codeunitId: cu.codeunitId,
+      declaredMethods: cu.refs.map((r) => r.method),
+      mutantId,
+      ...(workDate !== undefined ? { baselineWorkDate: workDate } : {}),
+      ...(collect && cov !== undefined
+        ? { collectCoverage: true, coverageIdRanges: cov.idRanges }
+        : {}),
+    });
+    workDate ??= r.workDates.before;
+    return r;
+  };
+  // An op that may still be running is recovered only by an NST restart plus ForceResetLease: quarantine the lane.
+  const quarantineIfInFlight = async (err: unknown, what: string): Promise<void> => {
+    if (!(err instanceof ClientRunFailure)) return;
+    if (!err.inFlight && err.reason !== "client-activation-unknown") return;
+    await quarantineInFlight({
+      safety,
+      quarantineStore: scope.quarantineStore,
+      resourceKey: scope.resourceKey,
+      nowIso: scope.nowIso,
+      detail: `client op in-flight-unknown ${what}: ${err.message}. Recover with an NST restart plus ForceResetLease`,
+    });
+  };
+
+  // 4. baseline
+  emit({
+    type: "phase-entered",
+    phase: "baseline",
+    testCount: input.tests.length,
+    batchIndex: batchIdx,
+  });
+  const baselineStartedMs = monoNow();
+  const baseline: BaselineRow[] = [];
+  const cuBaselines: ClientCodeunitBaseline[] = [];
+  const redNotRun = new Set<string>();
+  const coverageOps: Array<ReadonlyMap<string, readonly FencedCoverageRow[]>> = [];
+  let pageRowCount = 0; // amendment 4 item 4: a page a test reached is not an empty run
+  for (const cu of codeunits) {
+    let r: ClientCodeunitResult;
+    try {
+      r = await op(cu, "");
+    } catch (err) {
+      countIncomplete(err);
+      emitCounts();
+      await quarantineIfInFlight(err, `in the baseline of codeunit ${cu.codeunitName}`);
+      throw err;
+    }
+    if (r.viewportComplete === false) longCodeunits += 1;
+    // PR-511 amendment 3 item 2 (option B): the coverage-off op above is THE baseline (its verdicts are the
+    // verdicts). ONE more op collects coverage; its per-method outcomes must equal the off op's, else the run stops.
+    let covMaps: ReadonlyMap<string, CoverageMap> | undefined;
+    if (cov !== undefined) {
+      let c: ClientCodeunitResult;
+      try {
+        c = await op(cu, "", true);
+      } catch (err) {
+        countIncomplete(err);
+        emitCounts();
+        await quarantineIfInFlight(err, `in the coverage baseline of codeunit ${cu.codeunitName}`);
+        throw err;
+      }
+      assertNoInterference(cu.codeunitName, r.methods, c.methods);
+      const rows = c.coverageRows;
+      if (rows === undefined || c.coverage === undefined)
+        throw new Error(
+          `runClientCodeunit returned no coverage for codeunit ${cu.codeunitName} though it was asked to collect it`,
+        );
+      checkWitness(
+        rows,
+        testMethodBodies(cov.testFiles, cu.codeunitId),
+        r.methods.filter((x) => x.outcome === "pass").map((x) => x.method),
+      );
+      coverageOps.push(targetRowsOnly(rows, (_t, id) => inRanges(id, cov.targetRanges)));
+      // Round 3b: TARGET pages only, as for the target rows above; a test-app page a test opened is no target reached.
+      for (const pr of c.coveragePageRows?.values() ?? [])
+        pageRowCount += pr.filter((r) => inRanges(r.objectId, cov.targetRanges)).length;
+      covMaps = c.coverage;
+    }
+    const scored = new Set<string>();
+    const red = new Set<string>();
+    for (const ref of cu.refs) {
+      const m = r.methods.find((x) => x.method === ref.method);
+      if (m === undefined)
+        throw new Error(`runClientCodeunit returned no result for ${qualifiedTestName(ref)}`);
+      // Amendment 3 item 6: EVERY method carries its map, baseline-red ones too (R140's index reads them).
+      const refCoverage = covMaps?.get(ref.method);
+      if (covMaps !== undefined && refCoverage === undefined)
+        throw new Error(`the coverage op returned no map for ${qualifiedTestName(ref)}`);
+      const isUnscored = unscored.has(testKeyOf(ref));
+      if (!isUnscored && m.outcome === "pass") scored.add(ref.method);
+      // N3: an unscored (TestPage) method that failed in the baseline is red too: it runs before a later killer.
+      if (m.outcome === "fail") red.add(ref.method);
+      // Amendment 7: a scored method red at the baseline is left out of scoring, so it is a test not run, as on a
+      // headless run; `notRun` is what the report's `notRunAtBaseline` and the not-run survivors note read.
+      if (!isUnscored && m.outcome === "fail") redNotRun.add(testKeyOf(ref));
+      const verdict: TestVerdict = {
+        ref,
+        outcome: isUnscored ? "skip" : m.outcome,
+        durationMs: 0,
+        sessionId: r.boundSessionId,
+        ...(refCoverage !== undefined ? { coverage: refCoverage } : {}),
+        ...(isUnscored
+          ? { failureMessage: clientUnscoredNote(m.outcome) }
+          : m.failureMessage !== undefined
+            ? { failureMessage: m.failureMessage }
+            : {}),
+      };
+      baseline.push({ ref, verdict });
+      store.recordTestResult(
+        runId,
+        null,
+        null,
+        ref,
+        verdict.outcome,
+        0,
+        verdict.failureMessage,
+        undefined,
+        r.boundSessionId,
+      );
+    }
+    cuBaselines.push({ declared: cu.refs.map((x) => x.method), scored, red });
+  }
+  emit({ type: "phase-left", phase: "baseline", elapsedMs: monoNow() - baselineStartedMs });
+  emit({
+    type: "baseline-batch-finished",
+    batchIndex: batchIdx,
+    ...(workDate !== undefined ? { workDate } : {}),
+    verdicts: baseline.map((b) => ({
+      name: qualifiedTestName(b.ref),
+      outcome: b.verdict.outcome,
+      classification: [],
+      ...(redNotRun.has(testKeyOf(b.ref)) ? { notRun: true as const } : {}),
+      ...(b.verdict.failureMessage !== undefined
+        ? { failureMessage: b.verdict.failureMessage }
+        : {}),
+    })),
+  });
+  // Amendment 3 item 8: emptiness is judged once per RUN of this batch, after every codeunit, never per op.
+  if (cov !== undefined)
+    checkRunCoverageNotEmpty(
+      coverageOps,
+      baseline.filter((b) => b.verdict.outcome === "pass").length,
+      pageRowCount,
+    );
+  const plan = input.select(baseline, new Set(baseline.map((b) => b.ref)));
+  if (plan === undefined) {
+    emitCounts();
+    return "nothing-to-run";
+  }
+  const { mutants: toExecute, perMutantTests, coverageAttribution } = plan;
+
+  // 6. per mutant
+  const attestation = unmarkedLedger();
+  const attest = (r: ClientCodeunitResult): void => {
+    for (const { row } of r.methods)
+      feedAttestation(attestation, {
+        observedAny: row.loaded && row.observedAny,
+        identityMismatch: row.observedIdentityMismatch,
+      });
+  };
+  emit({
+    type: "phase-entered",
+    phase: "mutants",
+    detail:
+      cov === undefined
+        ? `client mode: ${toExecute.length} mutant(s), each against ${codeunits.length} test codeunit(s) in full (coverage off)`
+        : `client mode: ${toExecute.length} mutant(s), each against the test codeunit(s) that cover it, in full (coverage on, of ${codeunits.length})`,
+  });
+  const mutantsStartedMs = monoNow();
+  const decide = async (
+    m: MutantManifestEntry,
+    covering: readonly TestMethodRef[],
+  ): Promise<ClientMutantDecision> => {
+    const failed = async (err: unknown, what: string): Promise<ClientMutantDecision> => {
+      if (!(err instanceof ClientRunFailure)) throw err;
+      countIncomplete(err);
+      await quarantineIfInFlight(err, `${what} (mutant ${m.mutantId})`);
+      // Amendment 8, ruling 2 (R1244): after a lost or inconsistent attestation read the run STOPS, so no further op
+      // calls a server that just lost an answer (on bcwin a second call after a lost answer wedged the server).
+      if (
+        err.reason === "client-attestation-unreadable" ||
+        err.reason === "client-attestation-pages"
+      )
+        throw err;
+      if (err.reason === "client-activation-unknown")
+        return {
+          verdict: "error",
+          cause: "client-activation-unknown",
+          note: `${err.message} (${what})`,
+        };
+      if (err.inFlight)
+        return {
+          verdict: "error",
+          cause: "stranded",
+          note: `${STRANDED_NOTE_PREFIX}${what}: ${err.message}`,
+        };
+      return {
+        verdict: "error",
+        cause: err.reason === "workdate-changed" ? "workdate-changed" : "client-run-failed",
+        note: `${err.message} (${what})`,
+      };
+    };
+    const ran: { cu: ClientCodeunit; result: ClientCodeunitResult }[] = [];
+    for (const [ci, cu] of codeunits.entries()) {
+      const base = cuBaselines[ci];
+      if (base === undefined) throw new Error("unreachable: one baseline per codeunit");
+      // PR-511 amendment 1 item 1: coverage chooses the covering CODEUNITS; each runs its full declared run, and a
+      // codeunit that does not cover this mutant is not run for it. Coverage off: every codeunit, as in 479a.
+      if (cov !== undefined && !covering.some((t) => t.codeunitId === cu.codeunitId)) continue;
+      let r: ClientCodeunitResult;
+      try {
+        r = await op(cu, m.mutantId);
+      } catch (err) {
+        return failed(err, `running ${cu.codeunitName} under the mutant`);
+      }
+      attest(r);
+      ran.push({ cu, result: r });
+      const killer = firstScoredFailure(r, base.scored);
+      if (killer === undefined) continue;
+      const ref = cu.refs.find((x) => x.method === killer.method);
+      if (ref === undefined) throw new Error("unreachable: the killer is a declared method");
+      const name = qualifiedTestName(ref);
+      const reach = killReach(r, killer, m.mutantId, m.reachGrain);
+      if (reach === undefined)
+        return {
+          verdict: "error",
+          cause: "client-kill-unreached",
+          note: `${name} failed under the mutant, but no row at or before it shows the mutant reached (the mutated run)`,
+        };
+      // (a) the no-mutant confirmation, in a fresh session
+      let a: ClientCodeunitResult;
+      try {
+        a = await op(cu, "");
+      } catch (err) {
+        return failed(err, `confirming ${name} with no mutant`);
+      }
+      attest(a);
+      const bad = confirmationFailures(a, base.scored);
+      if (bad.length > 0) throw new ClientConfirmationFailedError(m.mutantId, cu.codeunitName, bad);
+      // (b) the reproduction under the mutant
+      let b: ClientCodeunitResult;
+      try {
+        b = await op(cu, m.mutantId);
+      } catch (err) {
+        return failed(err, `reproducing ${name} under the mutant`);
+      }
+      attest(b);
+      const again = b.methods.find((x) => x.method === killer.method);
+      if (again === undefined || again.outcome !== "fail")
+        return {
+          verdict: "error",
+          cause: "kill-not-reproduced",
+          note: `${name} failed under the mutant and passed with no mutant, but passed again under the mutant in a fresh session`,
+        };
+      if (killReach(b, again, m.mutantId, m.reachGrain) === undefined)
+        return {
+          verdict: "error",
+          cause: "client-kill-unreached",
+          note: `${name} failed again under the mutant, but no row at or before it shows the mutant reached (the reproduction)`,
+        };
+      return {
+        verdict: "killed",
+        ref,
+        failure: killer.failureMessage,
+        reproducedFailure: again.failureMessage,
+        byAny: reach === "by-any",
+        redBefore: redBefore(base, killer.method),
+        reach: clientReach(ran, m.mutantId, m.reachGrain),
+      };
+    }
+    return { verdict: "survived", reach: clientReach(ran, m.mutantId, m.reachGrain) };
+  };
+  const killedAfterRed: string[] = [];
+  for (const [at, m] of toExecute.entries()) {
+    if (scope.timeBudget?.exhausted === true) {
+      const left = toExecute.slice(at).filter((x) => perMutantTests.has(x.mutantId)).length;
+      if (left > 0) reachBudget(scope.timeBudget, left, batchIdx + 1);
+      break;
+    }
+    const covering = perMutantTests.get(m.mutantId);
+    if (covering === undefined) continue; // recorded by `select`
+    const started = monoNow();
+    const d = await decide(m, covering);
+    const spent = monoNow() - started;
+    // Amendment 3 item 5: with coverage on, the covering tests are EVERY declared method of each covering codeunit
+    // (they all run), so a kill is credited to its codeunit and a survivor's note names them all.
+    const coveringNames =
+      cov === undefined
+        ? covering.map(qualifiedTestName)
+        : codeunits
+            .filter((cu) => covering.some((t) => t.codeunitId === cu.codeunitId))
+            .flatMap((cu) => cu.refs.map(qualifiedTestName));
+    if (d.verdict === "killed") {
+      if (d.redBefore.length > 0)
+        killedAfterRed.push(
+          `${m.mutantId} (${qualifiedTestName(d.ref)} after ${d.redBefore.join(", ")})`,
+        );
+      record(
+        store,
+        runId,
+        m,
+        "killed",
+        outcomes,
+        batchIdx,
+        emit,
+        d.ref.method,
+        d.byAny
+          ? "reach-by-any: the kill's reach is an observed guard of this mutant (observedAny), not its statement marker (enclosing or unplaced grain)"
+          : undefined,
+        undefined, // cause
+        spent,
+        coveringNames,
+        coverageAttribution.get(m.mutantId),
+        undefined, // guardObserved
+        undefined, // carried
+        undefined, // strandedSkip
+        undefined, // runner
+        undefined, // runnerDisagreement
+        undefined, // runnerDisagreementTest
+        undefined, // fromRunId
+        undefined, // permissionRefusedTest
+        d.failure,
+        undefined, // unplaceable
+        undefined, // killPosition: N7, left off client kills (it reads with headless meaning elsewhere)
+        d.reach,
+        d.ref,
+        d.reproducedFailure !== undefined ? { reproducedFailure: d.reproducedFailure } : {},
+      );
+    } else if (d.verdict === "survived") {
+      record(
+        store,
+        runId,
+        m,
+        "survived",
+        outcomes,
+        batchIdx,
+        emit,
+        undefined, // killingTest
+        undefined, // failureNote
+        undefined, // cause
+        spent,
+        coveringNames,
+        coverageAttribution.get(m.mutantId),
+        undefined, // guardObserved
+        undefined, // carried
+        undefined, // strandedSkip
+        undefined, // runner
+        undefined, // runnerDisagreement
+        undefined, // runnerDisagreementTest
+        undefined, // fromRunId
+        undefined, // permissionRefusedTest
+        undefined, // killingTestFailure
+        undefined, // unplaceable
+        undefined, // killPosition
+        d.reach,
+      );
+    } else {
+      record(
+        store,
+        runId,
+        m,
+        "error",
+        outcomes,
+        batchIdx,
+        emit,
+        undefined,
+        d.note,
+        d.cause,
+        spent,
+        coveringNames,
+      );
+    }
+    if (safety.isUnsafe) break;
+  }
+  emit({ type: "phase-left", phase: "mutants", elapsedMs: monoNow() - mutantsStartedMs });
+  if (killedAfterRed.length > 0) {
+    emit({
+      type: "warning",
+      code: "kill-after-red-method",
+      message: `[lethal] kill-after-red-method: ${killedAfterRed.length} kill(s) in a codeunit whose baseline-red method ran before the killer, so the killer ran after a failed method, as a headless run never runs it: ${killedAfterRed.join("; ")}. Do not compare these kills with headless ones (PR-479).`,
+    });
+  }
+  emitCounts();
+  gateUnattestedBatch(scope, input, toExecute, perMutantTests, attestation);
   return "scored";
+}
+
+/**
+ * PR-584: reads the server1 suspend log for the run's window and emits its warning (`suspendLogWarning`). Nothing when
+ * the host has no log. A malformed log is said, never thrown: it must not end the run that just measured everything.
+ */
+function emitSuspendLog(
+  emit: RunEmitter,
+  startWallMs: number,
+  clockSuspends: number,
+  freeze: FreezeReading | undefined,
+): void {
+  let verdict: ReturnType<typeof readSleepVerdict> | Error;
+  try {
+    verdict = readSleepVerdict(startWallMs, Date.now());
+  } catch (err) {
+    verdict = err instanceof Error ? err : new Error(String(err));
+  }
+  const w = suspendLogWarning(verdict, clockSuspends, freeze);
+  if (w !== undefined) emit({ type: "warning", code: w.code, message: w.message });
 }
 
 /** R912/R955: the exit code of a run its time budget or a stop signal ended (the CLI's `TIME_BUDGET_EXIT_CODE`). */
@@ -6983,6 +9153,36 @@ async function runSessionBody(
   cfg: SessionConfig,
   cleanups: Array<() => void>,
 ): Promise<SessionReport> {
+  // PR-671 §3: `on`'s own refusals, by name, before any call.
+  if (cfg.bcReachPrune !== undefined) {
+    assertBcReachPruneOn(cfg.bcReachPrune);
+    // R1289 item 4: the CLI's server-free refusals hold for every caller, not only the CLI (the same function).
+    const caps0 = cfg.backend.capabilities();
+    const g = cfg.groupRuns;
+    assertBcReachPruneConfig({
+      backendKind: caps0.kind,
+      // shortcut: the session has no hosted marker (the CLI refuses an envTool section); add one if a hosted caller appears.
+      hosted: false,
+      coverageMode: caps0.coverage,
+      group:
+        g?.enabled === false
+          ? undefined
+          : {
+              maxMethodsPerCall: g?.maxMethodsPerCall ?? Number.POSITIVE_INFINITY,
+              requestCeilingMs: g?.requestCeilingMs ?? REQUEST_CEILING_MS,
+              stopGraceMs: STOP_GRACE_MS,
+            },
+      resume: cfg.resume !== undefined,
+      hybrid: cfg.hybrid !== undefined,
+      lend: cfg.skipKnownSurvivors === true,
+    });
+  }
+  // PR-671 §4: the minimum audit and the shared stop flag are per batch; lanes run `runMutantsOnBackend` per unit.
+  if (cfg.bcReachPrune?.mode === "on" && (cfg.workers ?? 1) > 1)
+    throw new BcReachPruneRefusedError(
+      "bc-reach-prune-on-lanes",
+      "`on` runs one lane: its batch-end audit and its stop flag are per batch, not per lane unit",
+    );
   // Constructed once for the whole session and threaded to every activateOnce call site
   // (baseline activation below, and the per-mutant loop in runMutantsOnBackend) — the latch is
   // per-SESSION (spec §8), not per-call, so every activation attempt must consult and be able
@@ -7002,8 +9202,58 @@ async function runSessionBody(
   const reachPrune = cfg.reachPrune === false ? false : readReachPrune(process.env, cfg.backend);
   // PR-340: `LETHAL_V3_CARRY_WALK=off|on` (default on), refused by name when it is anything else.
   const carryWalk = readCarryWalk(process.env);
+  // PR-410: `LETHAL_V3_CARRY_SKIP=off` (only "off" or unset), refused by name when it is anything else.
+  const carrySkip = readCarrySkip(process.env);
   reachTrace?.start();
   const caps = cfg.backend.capabilities();
+  // R1296: refused by name before any BC call (status, preflight and lease reads included).
+  assertBcCallLimits(
+    caps.kind,
+    cfg,
+    cfg.mutantTimeoutMs ?? MIN_MUTANT_BUDGET_MS,
+    cfg.baselineTimeoutMs ?? BASELINE_TIMEOUT_DEFAULT,
+  );
+  // PR-472: refused by name before any run on a backend that never re-walks.
+  if (cfg.killLedger === false && !isBcdev(caps.kind))
+    throw new KillLedgerFlagBackendError(caps.kind);
+  // PR-479: a bcdev-client run is never mixed with another backend's runs, and switches no method off. Each is
+  // refused by name before any backend call.
+  if (isBcdevClient(caps.kind)) {
+    if (cfg.experimentalClientMode !== true) throw new BcdevClientExperimentalError();
+    if (cfg.stopHungSessions === true) {
+      throw new ClientModeRefusedError(
+        "stop-hung-sessions",
+        "a client run sends no stop: a mutant that never ends blocks the server until it is restarted",
+      );
+    }
+    if (cfg.confirm !== undefined) {
+      throw new ClientNeverMixedError(
+        "--confirm-from",
+        "a confirm run re-measures an al-runner-v3 report's survivors on headless BC",
+      );
+    }
+    if (cfg.resume !== undefined) {
+      throw new ClientNeverMixedError(
+        cfg.resume === "last" ? "--resume" : `--resume-run ${String(cfg.resume)}`,
+        "a bcdev-client run cannot be resumed, and cannot resume a run",
+      );
+    }
+    if (cfg.excludeTests !== undefined && cfg.excludeTests.length > 0) {
+      throw new ClientModeRefusedError(
+        "exclude-test",
+        "every mutant runs every test codeunit as its full declared run, and no method is switched off. A method-level exclusion such as --exclude-test would always end in a methods-mismatch refusal from the driver, because page 130455 lists every declared method",
+      );
+    }
+    if (Math.floor(cfg.workers ?? 1) > 1) {
+      throw new ClientModeRefusedError(
+        "workers",
+        "one client session at a time against one server tier",
+      );
+    }
+  }
+  // PR-466: likewise for `--tier-slowdown-stop` (headless bcdev only, so a bcdev-client run refuses it too).
+  if (cfg.tierSlowdownStop === true && !isBcdev(caps.kind))
+    throw new TierSlowdownFlagBackendError(caps.kind);
   const nowIso = cfg.nowIso ?? (() => new Date().toISOString());
   if (
     cfg.timeBudgetSeconds !== undefined &&
@@ -7026,11 +9276,26 @@ async function runSessionBody(
   const collectedEvents: RunEvent[] = [];
   // PR-250: the daemon-churn guard reads the stream LAST, so its warning follows the close that tripped it
   // in every subscriber; it stops through the budget (`timeBudget`, made below, before any daemon starts).
-  const churn = new DaemonChurnGuard();
+  // PR-545: a mutant that ended at its refusal-close cap does not reset it.
+  const churn = new DaemonChurnGuard((id) => cfg.backend.mutantChurnCapped?.(id) === true);
   const suspendWatch = createSuspendWatch();
+  // PR-658 (R1336): the freeze watch PR-252's clocks cannot be; stopped in the cleanups, so every exit path ends it.
+  const freezeWatch = (cfg.freezeWatch ?? defaultFreezeWatch)();
+  if (freezeWatch !== undefined) cleanups.push(() => freezeWatch.stop());
+  // PR-584: the run's wall-clock start (the suspend log is wall-clock) and how many suspends LethAL's own clock saw.
+  const runStartWallMs = Date.now();
+  let clockSuspends = 0;
   const onChurn: { stop?: (s: DaemonChurnStop) => void } = {};
+  // PR-621 (R1299): the baseline time so far, and the budget `rescaleTimeBudget` resets (set once the budget exists).
+  let baselineMsSoFar = 0;
+  const onBaselineLeft: { rescale?: (baselineSeconds: number) => void } = {};
+  // R1227: the `seq` of the last `mutant-scored` event, where a degraded window starts in the stream.
+  let lastScoredSeq = 0;
   const emit: RunEmitter = createEmitter([
     (e) => collectedEvents.push(e),
+    (e) => {
+      if (e.type === "mutant-scored") lastScoredSeq = e.seq;
+    },
     // PR-298: one trace row per scored mutant: the loop's full row, or a bare one for a mutant that
     // never reached the loop (no coverage, an error row). Not a mutant a probe scored: its events
     // are never emitted here.
@@ -7060,9 +9325,16 @@ async function runSessionBody(
       const s = churn.see(e);
       if (s !== undefined) onChurn.stop?.(s);
     },
+    (e) => {
+      if (cfg.rescaleTimeBudget === undefined || e.type !== "phase-left" || e.phase !== "baseline")
+        return;
+      baselineMsSoFar += e.elapsedMs;
+      onBaselineLeft.rescale?.(baselineMsSoFar / 1000);
+    },
     // PR-252: a suspend is seen at the next event (ponytail: no timer; events are frequent in a run).
     () => {
       const s = suspendWatch.sample();
+      if (s !== undefined) clockSuspends += 1;
       if (s !== undefined)
         emit({
           type: "warning",
@@ -7111,10 +9383,22 @@ async function runSessionBody(
           resume: cfg.resume !== undefined,
           exactSites: cfg.exactSites !== undefined,
         });
+  // PR-556 (R1279): likewise for `--hybrid-from` (bcdev only; R1-R6 run after generation, R3 before the first batch).
+  if (cfg.hybrid !== undefined && !isBcdev(caps.kind))
+    throw new HybridBackendNotBcdevError(caps.kind);
+  const hybridPlan =
+    cfg.hybrid === undefined
+      ? undefined
+      : planHybrid(cfg.hybrid, {
+          confirm: cfg.confirm !== undefined,
+          skipKnownSurvivors: cfg.skipKnownSurvivors === true,
+          exactSites: cfg.exactSites !== undefined,
+        });
   emit({
     type: "run-configured",
     caps,
     ...(confirmPlan !== undefined ? { confirm: confirmPlan.given } : {}),
+    ...(hybridPlan !== undefined ? { hybrid: hybridPlan.given } : {}),
     ...(cfg.only !== undefined ? { only: { patterns: cfg.only } } : {}),
     ...(cfg.exclude !== undefined ? { exclude: { patterns: cfg.exclude } } : {}),
     ...(resolvedOperators !== undefined ? { operators: { names: resolvedOperators } } : {}),
@@ -7186,6 +9470,12 @@ async function runSessionBody(
     emit,
   });
   cleanups.push(handNotify(cfg.backend, emit));
+  // PR-511 amendment 4 item 5: the route refusal needs only the test files, so it comes before any server call (status()).
+  // The OnRun refusal needs the selected set and stays below, still before any lease, publish or op.
+  if (isBcdevClient(caps.kind) && isClientFencedMode(caps.coverage)) {
+    await initParser(); // the check parses the test files; the init further down comes after status()
+    assertNoUnmeasuredRoutes(await readTestAppSources(cfg.testDir));
+  }
   const status = await cfg.backend.status();
   // R109: `status.details` is kept VERBATIM here — this call site knows only that string, so
   // naming a SPECIFIC cause ("environment stopped") would be an invented plausible default, this
@@ -7202,6 +9492,12 @@ async function runSessionBody(
       `backend not ready: ${status.details} — run \`lethal doctor --config <path>\` for a full read-only diagnosis before retrying.`,
     );
   }
+  // PR-479: the `/cs` probe and the control version of a bcdev-client run, before anything is published.
+  if (isBcdevClient(caps.kind)) {
+    if (cfg.backend.clientPreflight === undefined)
+      throw new ClientSessionUnavailableError("this backend cannot probe /cs");
+    await cfg.backend.clientPreflight();
+  }
 
   // R377: the backend the build's symbols are decided for, once, and the same value reaches
   // generation below. R586 (plan r2 §9): v3 runs only what LethAL's alc proof compiled, and alc
@@ -7209,7 +9505,10 @@ async function runSessionBody(
   // `predefined-symbols` fact, measured in the backend's `status()` (a `diverged` fact refuses the
   // session). R654 removed the .NET al-runner's provisioning, pin, selector and symbol probes here.
   const buildBackend: BuildBackend =
-    caps.kind === "al-runner-v3" ? { kind: "al-runner-v3" } : { kind: "bcdev" };
+    caps.kind === "al-runner-v3"
+      ? { kind: "al-runner-v3" }
+      : // PR-479: the collapse is gone; a client run is stored and fingerprinted under its own name.
+        { kind: caps.kind };
 
   // NOTE: a prior preflight here scanned [Test] codeunit sources for
   // `TestIsolation = Function;` and aborted session-isolation backends when
@@ -7299,9 +9598,66 @@ async function runSessionBody(
       excludeTestKeys.push(testKeyOf(t));
     }
   }
+  // PR-583 (R1292): `--bcdev-warm-up`, resolved here against the suite BEFORE `--exclude-test` (so an excluded test may
+  // serve), with the same name matching; refused by name before the lease. Not part of `tests` or the fingerprint.
+  let warmUpRef: TestMethodRef | undefined;
+  if (cfg.bcdevWarmUp !== undefined) {
+    if (!isBcdev(caps.kind)) {
+      throw new Error(
+        `--bcdev-warm-up is for the bcdev backend (not client mode); this run's backend is ${caps.kind}. Refusing rather than ignoring it.`,
+      );
+    }
+    const [w, ...more] = excludeNamedTests(chosen.tests, [cfg.bcdevWarmUp]).excluded;
+    if (w === undefined || more.length > 0) {
+      throw new Error(
+        `--bcdev-warm-up matched ${w === undefined ? "no test" : `${more.length + 1} tests`} for "${cfg.bcdevWarmUp}". A name is Codeunit.Method (the codeunit's AL name), compared whole, ignoring case and double quotes, against this run's tests after --tests-only and the #if arm filter (an --exclude-test test may serve).`,
+      );
+    }
+    if (scanTestPageModel(testModel, [w]).size > 0) {
+      throw new Error(
+        `--bcdev-warm-up names ${qualifiedTestName(w)}, which may open a TestPage; the fenced session never sends such a test (R-236c). Name another test.`,
+      );
+    }
+    // PR-583 review BLOCK 1: a BC run leaves Company-writing tests out by default (PR-212, R1113: one left a tier
+    // answering 401 to every call); the warm-up runs before every baseline, so it may not bring one back silently.
+    if (companyWriteMethods(testModel, [w]).length > 0 && cfg.keepCompanyTests !== true) {
+      throw new Error(
+        `--bcdev-warm-up names ${qualifiedTestName(w)}, which writes the Company table; a BC run leaves such tests out by default (R1113). Name another test, or pass --keep-company-tests.`,
+      );
+    }
+    warmUpRef = w;
+  }
   // PR-212 (R1113): on a BC backend, the test methods that write the Company table are left out by name, through
   // the same records as `--exclude-test`, unless `--keep-company-tests`. al-runner-v3 opens no BC tier: untouched.
-  const companyWrites = isBcdev(caps.kind) ? companyWriteMethods(testModel, tests) : [];
+  const companyWrites = isBcServer(caps.kind) ? companyWriteMethods(testModel, tests) : [];
+  // PR-479: a client run switches no method off, so company-write methods are refused by name, never left out.
+  if (isBcdevClient(caps.kind) && companyWrites.length > 0 && cfg.keepCompanyTests !== true) {
+    throw new ClientModeRefusedError(
+      "client-company-writes",
+      `${companyWrites.length} test method(s) write the Company table (${companyWrites
+        .slice(0, 5)
+        .map((m) => qualifiedTestName(m.test))
+        .join(
+          ", ",
+        )}${companyWrites.length > 5 ? ", ..." : ""}) and a client run leaves no method out. Pass --keep-company-tests to run them, or narrow the suite with --tests-only`,
+    );
+  }
+  // PR-511 (479b): the static refusals of client coverage, before any op, deploy or publish: an OnRun that holds code
+  // and a subscriber to a test-runner event not measured as seen. Then the id ranges the coverage op filters by.
+  let clientCoverage: BatchScope["clientCoverage"];
+  if (isBcdevClient(caps.kind) && isClientFencedMode(caps.coverage)) {
+    assertNoOnRunCode(testFiles, new Set(tests.map((t) => t.codeunitId)));
+    const rangesOf = async (dir: string): Promise<IdRange[]> =>
+      parseIdRanges(
+        JSON.parse(await readFile(join(dir, "app.json"), "utf8")) as Record<string, unknown>,
+      );
+    const targetRanges = await rangesOf(cfg.projectDir);
+    clientCoverage = {
+      idRanges: [...targetRanges, ...(await rangesOf(cfg.testDir))],
+      targetRanges,
+      testFiles,
+    };
+  }
   const companyLeftOut = cfg.keepCompanyTests === true ? [] : companyWrites;
   const companyRecords: { test: string; file: string; reason: "company-write" }[] = [];
   if (companyLeftOut.length > 0) {
@@ -7430,17 +9786,31 @@ async function runSessionBody(
   // company-write leave-out) that can change with the session kind. Unset `ciSessionKind` with one of them is refused here,
   // before the TestPage scan, the lease work and every baseline or mutant run. The bcdev scan is H only: its TestPage tests
   // are refused and labelled already.
+  // PR-479: a client run takes the TestPage and unreadable-source reasons too (it can open a TestPage); only headless bcdev is H only.
   const sessionKindSensitive = sessionKindSensitiveTests(testModel, tests, !isBcdev(caps.kind));
+  const backendKind = backendSessionKind({
+    bcdev: isBcdev(caps.kind),
+    client: isBcdevClient(caps.kind),
+    noClient: cfg.backend.noClient === true,
+  });
+  // PR-665: the per-mutant note names this when a covering test failed at baseline (unsupportedCoverageNote).
+  const sessionKindMismatch =
+    cfg.ciSessionKind !== undefined && cfg.ciSessionKind !== backendKind
+      ? {
+          handlers: new Set(
+            sessionKindSensitive.filter((s) => s.reasons.includes("handlers")).map((s) => s.test),
+          ),
+          backend: backendKind,
+          ci: cfg.ciSessionKind,
+        }
+      : undefined;
   if (sessionKindSensitive.length > 0) {
     if (cfg.ciSessionKind === undefined)
       throw new SessionKindUnsetError(sessionKindSensitive, cfg.configPath);
     emit({
       type: "tests-session-kind-sensitive",
       tests: sessionKindSensitive,
-      backendSessionKind: backendSessionKind({
-        bcdev: isBcdev(caps.kind),
-        noClient: cfg.backend.noClient === true,
-      }),
+      backendSessionKind: backendKind,
       ciSessionKind: cfg.ciSessionKind,
     });
   }
@@ -7452,9 +9822,25 @@ async function runSessionBody(
   // the per-test digests `lethal verify` compares against, recorded on the run row below.
   // (The parser was initialised before discovery, R403.)
   // R-371: ONE parse of the test sources, shared by the scan and the digests.
-  const testPageRefused: ReadonlyMap<string, string> = isBcdev(caps.kind)
+  const testPageScan: ReadonlyMap<string, string> = isBcServer(caps.kind)
     ? scanTestPageModel(testModel, tests)
     : new Map();
+  // PR-479: a client session can open a TestPage, so a bcdev-client run refuses none of them: they run, and are named
+  // below (`client-ran-testpage-unscored`).
+  const testPageRefused: ReadonlyMap<string, string> = isBcdevClient(caps.kind)
+    ? new Map()
+    : testPageScan;
+  // PR-511 (amendment 1 item 6): with coverage on a TestPage method is scored, so nothing is "unscored" to warn about.
+  if (isBcdevClient(caps.kind) && !isClientFencedMode(caps.coverage)) {
+    const ran = tests.filter((t) => testPageScan.has(testKeyOf(t))).map(qualifiedTestName);
+    if (ran.length > 0) {
+      emit({
+        type: "warning",
+        code: "client-ran-testpage-unscored",
+        message: `[lethal] ${ran.length} test(s) open a TestPage and ran in the client session: ${ran.join(", ")}. A headless run refuses them. How a TestPage test behaves in this backend's session is not measured, so what they do to a verdict is not scored.`,
+      });
+    }
+  }
   const testPageRefusedNames = tests
     .filter((t) => testPageRefused.has(testKeyOf(t)))
     .map((t) => ({ qualifiedName: qualifiedTestName(t), method: t.method }));
@@ -7471,7 +9857,7 @@ async function runSessionBody(
   // PR-36 (R1048, upstream #8160): on al-runner-v3 only (on BC the refusal is BC's own, which R35's
   // `tests-permission-refused` names), the tests al-runner passes that BC would refuse under the Restrictive
   // default. A label for the report; nothing here changes what runs or how it is scored.
-  if (!isBcdev(caps.kind) && (await testAppInstallsPermissionsMock(cfg.testDir))) {
+  if (!isBcServer(caps.kind) && (await testAppInstallsPermissionsMock(cfg.testDir))) {
     const restrictive = restrictiveDefaultAtRisk(testModel, tests);
     if (restrictive.length > 0)
       emit({ type: "tests-restrictive-default-at-risk", tests: restrictive });
@@ -7521,9 +9907,38 @@ async function runSessionBody(
       "the harness reported an empty databaseId, so this session cannot record which database it runs on (R969)",
     );
   }
+  // PR-559 (R1280): the BC build and the LethAL Control version, read right after the generation, by app id only
+  // (R433). Every BC session records what it can read, on its run row and its report; a resume of a session WITH A
+  // LEASE refuses a prior that recorded others or none. Not readable leaves it undefined, recorded NULL, and such a
+  // resume refuses that too (unknown is not equal).
+  const sessionBuild = isBcServer(caps.kind) ? await readSessionBuild(cfg.backend) : {};
+  // PR-606 (review M3): the prune's control check before the baseline, not after it (pruneBatchOf checks again).
+  if (cfg.bcReachPrune !== undefined) {
+    // PR-671 §1: the prune's safety premise is R577 (a kill must reproduce in its own call); without it, refuse.
+    if (cfg.backend.killsMustReproduce !== true)
+      throw new BcReachPruneRefusedError(
+        "bc-reach-prune-kills-must-reproduce",
+        "the backend does not require a kill to reproduce (R577); SUFFIX-C's safety rests on it",
+      );
+    if (sessionBuild.controlVersion === undefined)
+      throw new BcReachPruneRefusedError(
+        "bc-reach-prune-control-too-old",
+        `the LethAL Control version could not be read (${sessionBuild.why ?? "not a BC server"})`,
+      );
+    assertReplayControlVersion(sessionBuild.controlVersion);
+  }
+  // Review S3: said NOW, not hours later at --resume: a leased session whose build is unknown cannot be resumed.
+  if (cfg.lease !== undefined && sessionBuild.why !== undefined) {
+    emit({
+      type: "warning",
+      code: "bc-build-unknown",
+      message: `[lethal] the BC build or the LethAL Control version could not be read (${sessionBuild.why}); this run records it as unknown, and a later --resume of it will be refused (R1280). Run to the end, or fix the read and start fresh.`,
+    });
+  }
   // R-372: the digests come from the same read, so they describe the body the server RUNS.
   const {
     testAppHash,
+    bytesHash: testAppBytesHash,
     testDigests,
     testDigestParts,
     testDigestDependencies,
@@ -7555,6 +9970,9 @@ async function runSessionBody(
     (await provenWithoutHook(cfg, buildBackend.kind, publishedRead))
       ? testAppHash
       : undefined;
+  // PR-476: its within-session twin (`hashPackage` form; for al-runner the same `source:` identity).
+  // Set together with `testAppHash` by `reportPublishedTestApp`, so defined whenever it is proven.
+  const provenTestAppBytes = provenTestAppHash === undefined ? undefined : testAppBytesHash;
   if (
     envPublishes === undefined &&
     !isLocalRunner(buildBackend.kind) &&
@@ -7567,10 +9985,15 @@ async function runSessionBody(
   // package folders) is complete here and is recorded with the run row. Every other session takes
   // it under the lease (below).
   let alRunnerTestApp: TestAppIdentity | undefined;
-  if (provenTestAppHash !== undefined && isLocalRunner(buildBackend.kind)) {
+  if (
+    provenTestAppHash !== undefined &&
+    provenTestAppBytes !== undefined &&
+    isLocalRunner(buildBackend.kind)
+  ) {
     const got = await takeTestAppDependencies(cfg, "not-published", sourceSnapshot);
-    if ("deps" in got) alRunnerTestApp = { hash: provenTestAppHash, deps: got.deps };
-    else
+    if ("deps" in got) {
+      alRunnerTestApp = { hash: provenTestAppHash, bytesHash: provenTestAppBytes, deps: got.deps };
+    } else
       warnTestAppDependenciesUnproven(
         emit,
         `its dependencies could not be fingerprinted: ${got.why}`,
@@ -7578,6 +10001,34 @@ async function runSessionBody(
   }
   const sourceSymbols = cfg.preprocessorSymbols ?? [];
   const sourceHashAtGeneration = hashSourceSnapshot(sourceSnapshot, sourceSymbols);
+  // PR-556 (R1279): the TEST project's source, hashed the same way on every backend, so a hybrid run can refuse a v3
+  // report made from another test source. A test dir that cannot be read leaves it unrecorded, which the hybrid gate
+  // refuses by name; no other reader depends on it.
+  const testSnapshot = await readTargetSource(cfg.testDir).catch(() => undefined);
+  const testSourceHash =
+    testSnapshot === undefined ? undefined : hashSourceSnapshot(testSnapshot, []);
+  // PR-558 (N9): the same test source as a CONTENT set of its .al files, and, when this run fetched the published
+  // test app (bcdev), the set BC will actually run. A package that cannot be read or has no source leaves it unset.
+  const testAlSetHash =
+    testSnapshot === undefined
+      ? undefined
+      : alSourceSetSha256(
+          [...testSnapshot].filter(([rel]) => isAlSourceEntry(rel)).map(([, b]) => b),
+        );
+  // PR-558 review S1: on a hook session the pre-lease read may be the OUTGOING build. The test app that will run is
+  // the hook's own test-app file (its after-lease read-back proves those bytes run, R495); a hook with no test-app
+  // file leaves the hash unset, so the hybrid gate refuses rather than compare against the outgoing build.
+  const servedTestAppBytes = testAppBytesThatRun(envPublishes, publishedRead);
+  const publishedTestAlSetHash =
+    servedTestAppBytes === undefined
+      ? undefined
+      : (() => {
+          try {
+            return publishedAlSourceSetSha256(servedTestAppBytes);
+          } catch {
+            return undefined;
+          }
+        })();
   // R214: the EFFECTIVE symbols (config plus app.json), read from the same snapshot generation
   // parses. Recorded on the run and compared by history, resume and marks: a key names a site
   // within one build.
@@ -7590,7 +10041,12 @@ async function runSessionBody(
     backend: backendName,
     // R857: part of what lends, so a run under --isolate-tests lends nothing to a default run, and
     // the other way, by the one check every lend passes.
-    runnerBuild: v3Build !== undefined ? lendingRunnerBuild(cfg.backend, v3Build) : undefined,
+    runnerBuild:
+      v3Build !== undefined
+        ? lendingRunnerBuild(cfg.backend, v3Build)
+        : cfg.killLedger === false // PR-472: bcdev only (refused elsewhere); a default run stays undefined
+          ? NO_KILL_LEDGER_BUILD_TAG
+          : undefined,
   };
   // R886: the v3 settings a resume must find unchanged; undefined on a backend with none.
   const resumeInputs = await resumeInputsOf(cfg.backend);
@@ -7615,6 +10071,17 @@ async function runSessionBody(
   // fingerprint cannot be resumed later, and the run worth resuming is precisely the one nobody
   // knew would abort.
   const fingerprintBase: SessionFingerprintInput = {
+    // PR-556 (R1279): a hybrid run's digest names its v3 report, audit size and seed, so it resumes only a run that
+    // gated and drew exactly as it will (build review S3: another draw would refuse at merge, after the whole run).
+    ...(hybridPlan !== undefined
+      ? {
+          hybrid: JSON.stringify([
+            hybridPlan.given.inputSha256,
+            hybridPlan.given.audit,
+            hybridPlan.given.seed,
+          ]),
+        }
+      : {}),
     projectDir: cfg.projectDir,
     testDir: cfg.testDir,
     backend: backendName,
@@ -7635,6 +10102,7 @@ async function runSessionBody(
     ...(cfg.backend.license !== undefined ? { v3License: cfg.backend.license.sha256 } : {}), // R956
     ...(cfg.backend.companies !== undefined ? { v3Companies: cfg.backend.companies } : {}), // PR-282
     ...(cfg.backend.stopGroups === true ? { v3StopGroups: true } : {}), // PR-256
+    ...(cfg.backend.loginReplay === true ? { v3LoginReplay: true } : {}), // PR-402
     ...(cfg.only !== undefined ? { only: cfg.only } : {}),
     // R221: in the fingerprint for exactly the reason `only` is. Two runs with different
     // exclusions deployed different mutant sets, and a resume that carried verdicts across an
@@ -7688,18 +10156,56 @@ async function runSessionBody(
   // PR-347: `refusedCutTail` (PR-297) is on unless `false`; the key is in the digest only when on. A backend with no such
   // getter (every other backend) has `undefined` here and never gets the key or the cross-flag search.
   const cutTailOn = cfg.backend.refusedCutTail === true;
+  // PR-472: `--no-kill-ledger` (bcdev only, checked above); in the digest only when on.
+  const ledgerOffOn = cfg.killLedger === false;
+  // PR-466: `--tier-slowdown-stop` (bcdev only, checked above); in the digest only when on.
+  const slowdownStopOn = cfg.tierSlowdownStop === true;
   const fingerprintWith = (
     prune: boolean,
     carryOn: boolean = carryWalk,
     cutTail: boolean = cutTailOn,
+    ledgerOff: boolean = ledgerOffOn,
+    slowdownStop: boolean = slowdownStopOn,
   ) =>
     sessionFingerprint({
       ...fingerprintBase,
+      ...(ledgerOff ? { killLedgerOff: true as const } : {}), // PR-472
+      ...(slowdownStop ? { tierSlowdownStop: true as const } : {}), // PR-466
       ...(cutTail ? { v3RefusedCutTail: true as const } : {}), // PR-297
       ...(prune ? { v3ReachPrune: true as const } : {}),
       ...(carryApplies && !carryOn ? { v3CarryWalkOff: true as const } : {}),
+      ...(carryApplies && !carrySkip ? { v3CarrySkipOff: true as const } : {}), // PR-410
       ...(resolvedOperators === undefined ? { defaultOperators: 2 as const } : {}),
     });
+  // PR-556 (R1279): the verdict-moving al-runner-v3 settings, named as resume's fingerprint names them (the one list
+  // of what can move a v3 verdict), recorded on the report so a hybrid run can prove its configuration. A key is
+  // present only when on, as in the fingerprint; the record's presence says the settings were recorded.
+  const v3Settings: Readonly<Record<string, string | boolean>> | undefined =
+    caps.kind === "al-runner-v3" // PR-556 v3Settings: recorded for a v3 run only
+      ? {
+          ...(fingerprintBase.isolateTests === true ? { isolateTests: true } : {}),
+          ...(fingerprintBase.noClient === true ? { noClient: true } : {}),
+          ...(fingerprintBase.methodIsolation === true ? { methodIsolation: true } : {}),
+          ...(fingerprintBase.isolationBc === true ? { isolationBc: true } : {}),
+          ...(fingerprintBase.isolationAuto === true ? { isolationAuto: true } : {}),
+          ...(fingerprintBase.v3Environment !== undefined
+            ? { v3Environment: fingerprintBase.v3Environment }
+            : {}),
+          ...(fingerprintBase.v3License !== undefined
+            ? { v3License: fingerprintBase.v3License }
+            : {}),
+          ...(fingerprintBase.v3Companies !== undefined
+            ? { v3Companies: fingerprintBase.v3Companies }
+            : {}),
+          ...(fingerprintBase.v3StopGroups === true ? { v3StopGroups: true } : {}),
+          ...(fingerprintBase.v3LoginReplay === true ? { v3LoginReplay: true } : {}),
+          ...(cutTailOn ? { v3RefusedCutTail: true } : {}),
+          ...(reachPrune ? { v3ReachPrune: true } : {}),
+          ...(!carryWalk ? { v3CarryWalkOff: true } : {}),
+          ...(!carrySkip ? { v3CarrySkipOff: true } : {}),
+          ...(ledgerOffOn ? { killLedgerOff: true } : {}),
+        }
+      : undefined;
   const configFingerprint = fingerprintWith(reachPrune);
   const otherPruneFingerprint = fingerprintWith(!reachPrune);
   const otherCarryFingerprint = fingerprintWith(reachPrune, !carryWalk);
@@ -7710,6 +10216,9 @@ async function runSessionBody(
           ...(cutTailOn ? { v3RefusedCutTail: true as const } : {}),
           ...(reachPrune ? { v3ReachPrune: true as const } : {}),
           ...(carryApplies && !carryWalk ? { v3CarryWalkOff: true as const } : {}),
+          ...(carryApplies && !carrySkip ? { v3CarrySkipOff: true as const } : {}), // PR-410
+          ...(ledgerOffOn ? { killLedgerOff: true as const } : {}), // PR-472
+          ...(slowdownStopOn ? { tierSlowdownStop: true as const } : {}), // PR-466
         })
       : undefined;
   const resolvedResume = resolveResume(
@@ -7728,6 +10237,8 @@ async function runSessionBody(
       openWorldWhy,
       serverGeneration: sessionGeneration,
       ...(sessionDatabaseId !== undefined ? { databaseId: sessionDatabaseId } : {}),
+      // PR-559: compared only for a BC session with a lease (the same condition the read had).
+      ...(cfg.lease !== undefined && isBcServer(caps.kind) ? { build: sessionBuild } : {}),
     },
     resumeInputs,
     olderDefaultFingerprint,
@@ -7742,7 +10253,34 @@ async function runSessionBody(
           on: cutTailOn,
         }
       : undefined,
+    // PR-472: bcdev only; the flag is refused elsewhere.
+    isBcdev(caps.kind)
+      ? {
+          otherFingerprint: fingerprintWith(reachPrune, carryWalk, cutTailOn, !ledgerOffOn),
+          killLedgerOff: ledgerOffOn,
+        }
+      : undefined,
+    // PR-466: bcdev only; the flag is refused elsewhere.
+    isBcdev(caps.kind)
+      ? {
+          otherFingerprint: fingerprintWith(
+            reachPrune,
+            carryWalk,
+            cutTailOn,
+            ledgerOffOn,
+            !slowdownStopOn,
+          ),
+          stopOn: slowdownStopOn,
+        }
+      : undefined,
   );
+  // PR-606 (review S3): a run measured in the prune's planned calls never carries into a run without them (a prune run
+  // refuses any resume itself, in the CLI).
+  if (resolvedResume !== undefined && cfg.store.hasPruneShadow(resolvedResume.runId))
+    throw new BcReachPruneRefusedError(
+      "bc-reach-prune-resume",
+      `run ${resolvedResume.runId} ran under LETHAL_BC_REACH_PRUNE (planned calls), so its verdicts are not carried into this run; drop the resume flag`,
+    );
 
   const runId = cfg.store.createRun({
     ...(resumeInputs !== undefined ? { resumeInputs } : {}), // R886
@@ -7771,6 +10309,11 @@ async function runSessionBody(
     ...(sessionGeneration !== undefined ? { serverGeneration: sessionGeneration } : {}),
     // R969: and the database id, from the same moment.
     ...(sessionDatabaseId !== undefined ? { databaseId: sessionDatabaseId } : {}),
+    // PR-559 (R1280): the BC build and the control version, from the same moment; a resume compares both.
+    ...(sessionBuild.bcBuild !== undefined ? { bcBuild: sessionBuild.bcBuild } : {}),
+    ...(sessionBuild.controlVersion !== undefined
+      ? { controlVersion: sessionBuild.controlVersion }
+      : {}),
     // R492: an env-tool session records its test app only once the read-back after the hook is
     // proven installed (below), never the pre-lease read, which can hold the OUTGOING one.
     // R495: any other session records it only when proven, and the flag with it.
@@ -7795,9 +10338,31 @@ async function runSessionBody(
     // own app.json version instead of the placeholder when the caller didn't already supply one.
     appVersion:
       cfg.appVersion ??
-      (isBcdev(caps.kind) ? undefined : readAppVersionBestEffort(sourceSnapshot)) ??
+      (isBcServer(caps.kind) ? undefined : readAppVersionBestEffort(sourceSnapshot)) ??
       "0.0.0.0",
   });
+  // PR-606 (delta review 1): the run's own marker, written before any mutant and never caught, so the resume refusal
+  // and history's lending filter (hasPruneShadow) hold even when every per-mutant record fails (M2 makes those warnings).
+  if (cfg.bcReachPrune !== undefined)
+    cfg.store.recordPruneShadow({
+      runId,
+      mutantId: "",
+      siteKey: PRUNE_RUN_MARKER,
+      mode: "run",
+      payload: { mode: cfg.bcReachPrune.mode, doubleReplay: cfg.bcReachPrune.doubleReplay },
+    });
+  // PR-653's run-level reuse flag; PR-671 §2: a shadow run with the double replay also SEEDS the qualification.
+  const reuseRun:
+    | { off: boolean; pruneMismatch?: string; readonly seeding?: SeedingRun }
+    | undefined =
+    cfg.bcReachPrune?.reuse === undefined
+      ? undefined
+      : {
+          off: false,
+          ...(cfg.bcReachPrune.mode === "shadow" && cfg.bcReachPrune.doubleReplay
+            ? { seeding: { lineage: undefined, clean: true } }
+            : {}),
+        };
   // stream-started: the header event, carrying the run's own id. Emitted HERE, immediately after
   // `createRun()`, because this is the only point in the function with both `runId` and
   // `STREAM_SCHEMA_VERSION` in scope — `runId` does not exist before this line.
@@ -7827,6 +10392,7 @@ async function runSessionBody(
     cfg.timeBudgetSeconds ?? Number.POSITIVE_INFINITY,
     clockMs(),
     clockMs,
+    cfg.rescaleTimeBudget !== undefined, // PR-725: only the nested recheck sets it
   );
   // PR-277 (R1158, amendment 1): the first signal spends the budget and stops a recheck in progress gracefully (its
   // nested budget); the second aborts it and closes the daemons, so nothing the report waits on can hang.
@@ -7844,6 +10410,12 @@ async function runSessionBody(
       },
     ),
   );
+  onBaselineLeft.rescale = (baselineSeconds) => {
+    // Review m1: a budget already spent (cut inside this baseline, or out by its end) is not rescaled, so the report,
+    // the note and the warning name the limit that cut it, and the hook's own record (the recheck's formula) agrees.
+    if (cfg.rescaleTimeBudget === undefined || timeBudget.exhausted) return;
+    timeBudget.seconds = cfg.rescaleTimeBudget(baselineSeconds);
+  };
   onChurn.stop = (s) => {
     emit({
       type: "warning",
@@ -7852,6 +10424,42 @@ async function runSessionBody(
     });
     timeBudget.stopForChurn(s);
   };
+  // PR-466 (R1228): the tier-slowdown monitor. bcdev sessions only (al-runner builds none); the probes of
+  // `runNamedMutants` never receive it. It reads the reference from the store, so a --resume sees its prior run's.
+  const slowdownMonitor: TierSlowdownMonitor | undefined = isBcdev(caps.kind)
+    ? new TierSlowdownMonitor({
+        reference: storeReference(cfg.store, runId, resolvedResume?.runId),
+        scoredSeq: () => lastScoredSeq,
+        snapshotId: () => cfg.store.windowMark(runId).snapshotId,
+        now: monoNow,
+        psi: cfg.tierSlowdownHost?.psi ?? (() => readPsiCpuAvg60()),
+        load1: cfg.tierSlowdownHost?.load1 ?? (() => readLoad1()),
+        stopMode: cfg.tierSlowdownStop === true,
+        onTrigger: (stop) => {
+          if (cfg.tierSlowdownStop === true) {
+            onTierSlowdownStop(
+              {
+                store: cfg.store,
+                runId,
+                timeBudget,
+                emit,
+                renewWindow: () => leaseSession?.degradedWindow,
+              },
+              stop,
+            );
+          } else {
+            onTierSlowdownShadow(emit, cfg.tierSlowdownLine ?? ((l) => console.warn(l)), stop);
+          }
+        },
+        // r5 amendment 1: in BOTH modes, the first hot window the PSI guard suppressed; it changes nothing.
+        onGuarded: (g) => emit({ type: "tier-slowdown-guarded", ...g }),
+        // PR-589 (R1293): the server1 suspend log, read at most every 10 s; a test may inject its own.
+        sleep: cfg.tierSlowdownHost?.sleep ?? cachedSleepJudge(),
+        ...(cfg.tierSlowdownHost?.wallNow !== undefined
+          ? { wallNow: cfg.tierSlowdownHost.wallNow }
+          : {}),
+      })
+    : undefined;
   emit({ type: "phase-entered", phase: "generate" });
   const generateStartedMs = monoNow();
   const {
@@ -7896,7 +10504,7 @@ async function runSessionBody(
   });
   // R826: a warning only, once per session, and only for a BC tier: it changes no deploy decision.
   // R875: from the real emitted text; the list also names a batch's suspect in a quarantine.
-  const largeMethods = isBcdev(caps.kind)
+  const largeMethods = isBcServer(caps.kind)
     ? largeMethodsOf(generatedFiles, (name) => operatorTiers.get(name))
     : [];
   const foldWarning = largeMethodWarning(largeMethods);
@@ -7922,6 +10530,37 @@ async function runSessionBody(
   // anything is deployed.
   let excludedByConfirm = 0;
   let allFiles = generatedFiles;
+  // PR-556 (R1279): R1, R2, R4, R5, R6 against the v3 report, before anything is deployed. R3 needs BC's build and
+  // runs before the first batch; R7 after each batch's baseline.
+  const hybridFacts: HybridRunFacts | undefined =
+    hybridPlan === undefined
+      ? undefined
+      : {
+          v3: v3FactsOf(hybridPlan),
+          bc: {
+            backend: caps.kind,
+            scope: scopeOfRun({
+              only: cfg.only,
+              exclude: cfg.exclude,
+              operators: resolvedOperators,
+              lines: cfg.lines,
+              preprocessorSymbols: cfg.preprocessorSymbols,
+              testsOnly: cfg.testsOnly,
+              excludeTests: cfg.excludeTests,
+              sourceSha256: sourceHashAtGeneration,
+              dependencySourceSha256,
+              identityScheme: IDENTITY_SCHEME,
+            }),
+            testSourceSha256: testSourceHash,
+            coverageMode: caps.coverage,
+            // bcdev's mutants run on the fenced web-service path (GuiAllowed=No), whatever the baseline's mode.
+            guiAllowed: false,
+            // The same digest the report records (below), over the same numbered entries.
+            numberingDigest: numberingDigestOf(identityEntries, identityOrdinals),
+            publishedTestAlSetSha256: publishedTestAlSetHash, // PR-558 (N9)
+          },
+        };
+  if (hybridFacts !== undefined) checkHybridRun(hybridFacts);
   if (confirmPlan !== undefined) {
     assertSameScope(
       scopeOfReport(confirmPlan.report),
@@ -7984,15 +10623,36 @@ async function runSessionBody(
       );
     }
     const union = new Set([...prior.tuples, ...carryHidden.tuples]);
+    // PR-505: when the resumed run numbered exactly as this session did (R443's digest, the hidden tuples and the
+    // twin sites, all known and equal), every recorded key names the same site, so R307's refusal is not needed on
+    // resume. A `--lines` resume hides every site outside its range, and without this its in-range twins never
+    // carry. Any missing or different fact keeps the refusal (fail closed).
+    const keepRefusal = !numberingUnchanged(
+      {
+        digest: resolvedResume.priorNumberingDigest,
+        hidden: prior.tuples,
+        twins: resolvedResume.recorded.twins,
+      },
+      { digest: numberingDigest, hidden: carryHidden.tuples, twins: carryCurrent.twins },
+    );
+    if (union.size > 0 && !keepRefusal) {
+      emit({
+        type: "warning",
+        code: "resume-numbering-unchanged",
+        message: `[lethal] --resume: run ${resolvedResume.runId} numbered this scope exactly as this session does (the same numbering digest, ${union.size} hidden tuple(s) and twin sites), so mutants sharing a tuple with a site neither run numbered may carry (PR-505; R307 still applies to history and equivalence marks).`,
+      });
+    }
     resumeState = {
       ...resolvedResume,
       index: {
         ...resolvedResume.index,
-        ...(union.size > 0 ? { carryDisabled: union } : {}),
+        ...(union.size > 0 && keepRefusal ? { carryDisabled: union } : {}),
         // R391: the resumed run's generation facts against this session's.
         carryRule: { recorded: resolvedResume.recorded, current: carryCurrent },
       },
     };
+    // PR-595 (R1298): the link a later resume walks to compare baseline grades across every carried run.
+    cfg.store.setResumedFrom(runId, resolvedResume.runId);
   }
   // R298: objects declared inside, or after, a #if object wrapper, by the line map's own rule.
   // Passed to BOTH `coverageFilter` calls so no coverage mode and no fallback scores their mutants.
@@ -8001,7 +10661,7 @@ async function runSessionBody(
   // R497: on bcdev the BC shape rule under this build's arms admits the measured wrapped shapes,
   // and a key two compiled files declare is refused there too.
   const bcArms = new Map(
-    isBcdev(backendName)
+    isBcServer(backendName)
       ? allFiles.map((f) => [f.root, evaluateArms(f.root, f.source, buildSymbols)] as const)
       : [],
   );
@@ -8011,7 +10671,7 @@ async function runSessionBody(
     ...coverageRefusedObjects(
       allFiles,
       wrappedRule,
-      isBcdev(backendName)
+      isBcServer(backendName)
         ? (f) => bcArms.get(f.root) ?? evaluateArms(f.root, f.source, buildSymbols)
         : undefined,
     ),
@@ -8076,6 +10736,16 @@ async function runSessionBody(
     // GENERATION hash, not `runs.generation_source_sha256`, which is withheld when the source
     // changed mid-run: the positions still refer to the bytes generation parsed.
     sourceSha256: sourceHashAtGeneration,
+    ...(testSourceHash !== undefined ? { testSourceSha256: testSourceHash } : {}), // PR-556
+    ...(sessionBuild.bcBuild !== undefined ? { bcBuild: sessionBuild.bcBuild } : {}), // PR-559
+    ...(sessionBuild.controlVersion !== undefined
+      ? { controlVersion: sessionBuild.controlVersion }
+      : {}), // PR-559
+    ...(testAlSetHash !== undefined ? { testAlSetSha256: testAlSetHash } : {}), // PR-558
+    ...(publishedTestAlSetHash !== undefined
+      ? { publishedTestAlSetSha256: publishedTestAlSetHash }
+      : {}), // PR-558
+    ...(v3Settings !== undefined ? { v3Settings } : {}), // PR-556
     // R443: the run's numbering facts, for equivalence marks and `lethal explain`.
     numberingDigest,
     twinSites: twinTuples,
@@ -8111,7 +10781,19 @@ async function runSessionBody(
       message: `--stop-hung-sessions is off: ${STOP_HUNG_SESSIONS_OFF_TEXT}`,
     });
   }
+  // PR-472: the warning code is the caveat `buildReport` raises from it.
+  if (cfg.killLedger === false) {
+    emit({
+      type: "warning",
+      code: "kill-ledger-off" satisfies Caveat,
+      message:
+        "--no-kill-ledger is on: covering tests run in the no-ledger order, so R1174's re-walk is not needed, but a kill can take more tests to reach. Verdicts may differ from the default in either direction: this run uses one fixed order (narrowest first, then name), the same for every mutant and free of earlier kills; the default reorders by earlier kills. killingTest and cost also move. History, --resume and snapshots are not shared with a default run (PR-472).",
+    });
+  }
   emit({ type: "phase-left", phase: "generate", elapsedMs: generateMutationSetMs });
+  // PR-461 (R826): a BC call bears only so many guard checks; refused by name before any publish. On
+  // the deployed set (after --confirm narrows it), and before R48's refusal: it is the more specific.
+  if (isBcServer(caps.kind)) assertMethodGuards(allFiles, (name) => operatorTiers.get(name));
   // R48: refuse an unscoped run on a large project BEFORE anything is published. See
   // `LARGE_RUN_MUTANT_THRESHOLD` for why this refuses rather than warns.
   assertRunSizeAcceptable({
@@ -8176,9 +10858,9 @@ async function runSessionBody(
   // RunMutant calls, so two workers racing activate()/run() against the same container could
   // silently cross-attribute a verdict to the wrong mutant. Cross-process safety (a real lease)
   // is 5C-B; for now this must fail loudly rather than let it happen.
-  if (isBcdev(caps.kind) && workers > 1) {
+  if (isBcServer(caps.kind) && workers > 1) {
     throw new Error(
-      `runSession: workers=${workers} > 1 is rejected for an authoritative (bcdev) backend in Layer 5C-A — the single LC Mutation Active row is not lease-protected against parallel RunMutant calls (cross-process safety is 5C-B).`,
+      `runSession: workers=${workers} > 1 is rejected for an authoritative (${caps.kind}) backend in Layer 5C-A — the single LC Mutation Active row is not lease-protected against parallel RunMutant calls (cross-process safety is 5C-B).`,
     );
   }
   // R766 (b): the v3 backend runs `--workers N` as N serve lanes of ONE backend: the compile proof, the
@@ -8225,6 +10907,8 @@ async function runSessionBody(
   let historyCarryWarned = false;
   // R585: likewise for its test-scope warning.
   let historyTestScopeWarned = false;
+  // R1281 (PR-561): likewise for its BC-build warning.
+  let historyBcBuildWarned = false;
 
   // Layer 5C-B1 (design §6 step 1): acquire the machine-global lease BEFORE the first deploy —
   // outside the try/finally below, since a failed acquire has nothing to release. Everything from
@@ -8263,6 +10947,8 @@ async function runSessionBody(
     resourceKey,
     nowIso,
     emit,
+    scoredSeq: () => lastScoredSeq,
+    slowdownWindow: () => slowdownMonitor?.stop,
   }));
   if (leaseSession !== undefined) {
     const ending = leaseSession;
@@ -8335,7 +11021,12 @@ async function runSessionBody(
           message: SOURCE_LESS_UNPROVEN,
         });
       }
-      const proven = "proven" in readBackProof ? after.packageHash : undefined;
+      // PR-476: the identity is the c2 form (`after.testAppHash`); `after.packageHash` is its
+      // `hashPackage` twin, which the within-session drift check compares. Defined together.
+      const proven =
+        "proven" in readBackProof && after.packageHash !== undefined
+          ? after.testAppHash
+          : undefined;
       // R496: proof covers the whole closure: this fingerprint checks every extension in it
       // installed, including the ones the hook did not publish. From the served package's
       // manifest (F8), under the lease and after the hook (the race is impossible by order).
@@ -8345,9 +11036,12 @@ async function runSessionBody(
             ? await takeTestAppDependencies(cfg, afterRead.bytes, sourceSnapshot)
             : { why: "the test app read back after the hook has no package bytes" };
       }
-      const identity =
-        proven !== undefined && readBackDeps !== undefined && "deps" in readBackDeps
-          ? { hash: proven, deps: readBackDeps.deps }
+      const identity: TestAppIdentity | undefined =
+        proven !== undefined &&
+        after.packageHash !== undefined &&
+        readBackDeps !== undefined &&
+        "deps" in readBackDeps
+          ? { hash: proven, bytesHash: after.packageHash, deps: readBackDeps.deps }
           : undefined;
       // R486/R492: the row records the test app that ran, or NULL ("unknown"), never the outgoing
       // one and never an unproven one. R496: with its dependency fingerprint, or nothing.
@@ -8382,7 +11076,7 @@ async function runSessionBody(
           throw new TestAppRepublishedError(
             cfg.resume === "last" ? "--resume" : `--resume-run ${String(cfg.resume)}`,
             recorded,
-            reason,
+            withOldFormClause(reason, recorded, proven),
           );
         }
       }
@@ -8443,14 +11137,18 @@ async function runSessionBody(
             : pre !== undefined && pre !== got.deps
               ? `a dependency changed while this session waited for the lease (its digests were taken over dependencies ${pre}, and under the lease they are ${got.deps})`
               : undefined;
-        if (why === undefined && "deps" in got) {
+        if (why === undefined && "deps" in got && provenTestAppBytes !== undefined) {
           cfg.store.setRunTestAppHash(
             runId,
             recordedTestAppHash(provenTestAppHash),
             true,
             got.deps,
           );
-          historyTestApp = { hash: provenTestAppHash, deps: got.deps };
+          historyTestApp = {
+            hash: provenTestAppHash,
+            bytesHash: provenTestAppBytes,
+            deps: got.deps,
+          };
         } else {
           // In one step: no identity, no digests, one warning; `historyTestApp` stays undefined.
           cfg.store.setRunTestAppHash(runId, null, false, null);
@@ -8485,13 +11183,13 @@ async function runSessionBody(
             : prior.testAppDeps === null
               ? "it recorded no dependency fingerprint (it ran before R496, or its fingerprint could not be taken)"
               : prior.testAppDeps !== historyTestApp.deps
-                ? `the test app's dependencies changed (${prior.testAppDeps}, now ${historyTestApp.deps})`
+                ? `the test app's dependencies changed (${prior.testAppDeps}, now ${historyTestApp.deps}) (or LethAL changed how it fingerprints System, R1230: a run recorded before it cannot be resumed; start a fresh run)`
                 : undefined;
       if (reason !== undefined) {
         throw new TestAppRepublishedError(
           cfg.resume === "last" ? "--resume" : `--resume-run ${String(cfg.resume)}`,
           prior?.testAppHash ?? null,
-          reason,
+          withOldFormClause(reason, prior?.testAppHash, historyTestApp?.hash),
         );
       }
     }
@@ -8529,6 +11227,11 @@ async function runSessionBody(
     const lane0 = v3Lanes?.[0];
     const scope: BatchScope = {
       stopHungSessions: cfg.stopHungSessions === true,
+      // PR-479: the ledger (R197) and R1174's re-walk are off on bcdev-client: every mutant runs every codeunit.
+      killLedgerOff: cfg.killLedger === false || isBcdevClient(caps.kind),
+      ...(cfg.bcReachPrune !== undefined ? { bcReachPrune: cfg.bcReachPrune } : {}),
+      ...(cfg.bcReachPrune?.mode === "on" ? { sourceFiles: sourceSnapshot } : {}),
+      ...(reuseRun !== undefined ? { reuseMemo: new Map(), reuseRun } : {}), // PR-653 (M1: `off` is the run-level flag a mismatch sets)
       // R766 (b): under lanes the baseline runs on lane 0 (its N = 1 baseline), the rest on the owner.
       backend: lane0 !== undefined ? splitBackend(cfg.backend, lane0) : cfg.backend,
       ...(v3Lanes !== undefined
@@ -8536,7 +11239,7 @@ async function runSessionBody(
             parallel: {
               owner: cfg.backend,
               lanes: v3Lanes,
-              onMutantFinished: () => churn.finished(), // PR-281
+              onMutantFinished: (id) => churn.finished(id), // PR-281
             },
           }
         : {}),
@@ -8558,10 +11261,19 @@ async function runSessionBody(
       minMutantBudgetMs,
       baselineTimeoutMs,
       testPageRefused,
+      ...(warmUpRef !== undefined ? { warmUp: warmUpRef } : {}),
+      ...(isBcdevClient(caps.kind) && !isClientFencedMode(caps.coverage)
+        ? { clientUnscored: new Set(testPageScan.keys()) }
+        : {}),
+      ...(clientCoverage !== undefined ? { clientCoverage } : {}),
       ...(reachTrace !== undefined ? { reachTrace } : {}),
       ...(reachPrune ? { reachPrune: true as const } : {}),
       ...(carryWalk && carryApplies ? { carryWalk: true as const } : {}),
+      ...(resolvedResume?.restart !== undefined
+        ? { restart: { priorRunId: resolvedResume.runId } }
+        : {}),
       ...(timeBudget !== undefined ? { timeBudget } : {}),
+      ...(slowdownMonitor !== undefined ? { slowdown: slowdownMonitor } : {}),
       ...(cfg.backend.isolationAuto === true
         ? { isolationAuto: { decided: false, resumedRunId: resumeState?.runId } }
         : {}),
@@ -8578,6 +11290,18 @@ async function runSessionBody(
     // R845: the dependents that read found ("name version", direct then transitive), for the U3
     // error; undefined until read, and when the read failed or the backend cannot list them.
     let dependentNames: string[] | undefined;
+    // PR-556 (R1279): R3 before any batch, on the run's own lease: BC's build by app id (never a list, R433).
+    // PR-558: recorded at once by `hybrid-configured` (with the test table), and before the loop (review N4), so a run
+    // whose batches are all red, stranded or aborted still records the configuration it was checked under.
+    if (hybridFacts !== undefined && hybridPlan !== undefined) {
+      // PR-559: the session's one build read (`readSessionBuild`, exactly one version or unknown), never a second.
+      const configuration = provenConfiguration(
+        hybridFacts,
+        sessionBuild.bcBuild !== undefined ? [sessionBuild.bcBuild] : undefined,
+        cfg.hybrid?.proven ?? HYBRID_PROVEN_CONFIGS,
+      );
+      emit({ type: "hybrid-configured", configuration, tests: hybridPlan.tests });
+    }
     for (const [batchIdx, batchFiles] of artifacts.entries()) {
       // R912: the budget ran out between batches: this batch and the rest never start.
       if (timeBudget?.exhausted === true) {
@@ -8601,7 +11325,7 @@ async function runSessionBody(
         const now = await (
           await batchTestAppReader(cfg.backend, cfg.testDir, sessionClosedWorld)
         )();
-        assertNoTestAppDrift(cfg.store, runId, historyTestApp.hash, now, batchIdx);
+        assertNoTestAppDrift(cfg.store, runId, historyTestApp.bytesHash, now, batchIdx);
       }
       // 1. write the instrumented project for this artifact — currently
       // always every file `generateMutationSet` found (single artifact).
@@ -8830,6 +11554,17 @@ async function runSessionBody(
         {
           // R586: `runMayLend` step 1, first.
           session: lendingSession,
+          // R1281 (PR-561): a BC session lends only from a run on its own BC build and control version.
+          ...(isBcServer(caps.kind) ? { bcBuild: sessionBuild } : {}),
+          bcBuildChanged: (old) => {
+            if (historyBcBuildWarned || !(cfg.skipKnownSurvivors ?? false)) return;
+            historyBcBuildWarned = true;
+            emit({
+              type: "warning",
+              code: "history-bc-build-changed",
+              message: `[lethal] --skip-known-survivors: the latest finished run, run ${old.runId}, was measured on BC build ${old.bcBuild ?? "not recorded"} with LethAL Control ${old.controlVersion ?? "not recorded"}, and this session runs on BC build ${sessionBuild.bcBuild ?? "unknown"} with LethAL Control ${sessionBuild.controlVersion ?? "unknown"}${sessionBuild.why !== undefined ? ` (${sessionBuild.why})` : ""}. A survivor on one build says nothing about another, and an unknown build is never the same one, so none of its ${old.survivors} survivor(s) is skipped: every mutant is executed (R1281).`,
+            });
+          },
           testScopeChanged: (old) => {
             if (historyTestScopeWarned || !(cfg.skipKnownSurvivors ?? false)) return;
             historyTestScopeWarned = true;
@@ -8890,7 +11625,7 @@ async function runSessionBody(
                 old.proven,
               )}, with dependencies ${old.deps ?? "not recorded"}, and this session's test app is ${describeTestApp(historyTestApp?.hash)}${
                 historyTestApp === undefined ? ` (${TEST_APP_UNPROVEN})` : ""
-              }, with dependencies ${historyTestApp?.deps ?? "unknown"}. ${TEST_APP_WHY}; so does a changed dependency. No survivor from it is skipped: every mutant is executed (R247, R495, R496).`,
+              }, with dependencies ${historyTestApp?.deps ?? "unknown"}. ${TEST_APP_WHY}; so does a changed dependency, or LethAL changing how it fingerprints System (R1230).${oldFormSentence(old.testAppHash, historyTestApp?.hash)} No survivor from it is skipped: every mutant is executed (R247, R495, R496).`,
             });
           },
           carryUntrusted: (old) => {
@@ -8974,7 +11709,7 @@ async function runSessionBody(
         // dependent declares (BC refuses the upgrade and, unable to restore, removes the dependent).
         // bcdev only; this block precedes `deployStep`, the only route to `.deploy(`, so every path
         // that publishes a target passes it. Reads only. Sharing the dependents read above.
-        if (dependents !== null && isBcdev(caps.kind)) {
+        if (dependents !== null && isBcServer(caps.kind)) {
           const clashWarnings = await checkObjectClashes({
             dependents: dependents.read,
             testsAppId: dependents.testsAppId,
@@ -9381,10 +12116,86 @@ async function runSessionBody(
       const select = (
         baseline: readonly BaselineRow[],
         lineEvidence: ReadonlySet<TestMethodRef>,
+        restartDecision?: RestartBatchDecision,
+        priors?: ResumePriors,
       ): CoveringPlan | undefined => {
         const greenTests = baseline.filter((b) => b.verdict.outcome === "pass");
         if (greenTests.length < baseline.length) baselineGreenOverall = false;
+        // PR-595 (R1298): a resumed batch names any test whose baseline grade differs from an earlier carried run's,
+        // and the mutants whose verdict may rest on the other grade. `covering`: this batch's covering sets.
+        const reportDrift = (covering: ReadonlyMap<string, readonly TestMethodRef[]>): void => {
+          if (priors === undefined) return;
+          const { flips, unknownRuns } = baselineGradeFlips(baseline, priors.priors);
+          if (flips.length === 0 && unknownRuns.length === 0 && !priors.chainCut) return;
+          const { mutants, coverageUnknown } = driftAffected({
+            flips,
+            priors: priors.priors,
+            coverageNone: caps.coverage === "none",
+            execute: execute.map((m) => m.mutantId),
+            covering,
+            // Review 3: the earlier run's own split over its WHOLE baseline (its green tests as covering, its red
+            // ones as the non-green index), so the fallbacks and the line rule decide as they did when it scored.
+            splitOf: (earlier) => {
+              const green = earlier.filter((b) => b.verdict.outcome === "pass");
+              const rowsOf = (rows: typeof earlier) =>
+                rows.map((b) => ({
+                  ref: b.ref,
+                  ...(b.verdict.coverage !== undefined ? { coverage: b.verdict.coverage } : {}),
+                }));
+              return coverageFilter(
+                execute,
+                buildCoverageIndex(rowsOf(green), { lines: true, lineTrusted: () => true }),
+                green.map((b) => b.ref),
+                buildCoverageIndex(
+                  rowsOf(
+                    earlier.filter(
+                      (b) =>
+                        didNotPassAtBaseline(b.verdict.outcome) &&
+                        b.verdict.runnerRow !== "runner-refused",
+                    ),
+                  ),
+                ),
+                isHubCoverageMode(caps.coverage),
+                batchRefused,
+                () => {},
+              ).covered;
+            },
+            nameOf: qualifiedTestName,
+          });
+          const tests = flips.map((f) => ({
+            test: qualifiedTestName(f.ref),
+            now: f.now,
+            earlier: f.earlier,
+          }));
+          emit({
+            type: "resume-baseline-drift",
+            batchIndex: batchIdx,
+            tests,
+            mutants: [...mutants],
+            coverageUnknown: [...coverageUnknown],
+            unknownRuns: [...unknownRuns],
+            chainCut: priors.chainCut,
+          });
+          // Review 1/2: only a flip is a warning. An unknown or cut comparison is said in the event, the report
+          // field and the console line, once, not as a warning per batch.
+          if (tests.length === 0) return;
+          const shown = tests
+            .slice(0, 5)
+            .map(
+              (t) =>
+                `${t.test} now ${t.now}, ${t.earlier.map((e) => `run ${e.runId} ${e.grade}`).join(", ")}`,
+            )
+            .join("; ");
+          emit({
+            type: "warning",
+            // PR-599: the owner's name for the warning (q-20261202T095044-19884db2); the caveat keeps its own code.
+            code: "resume-baseline-grade-changed",
+            message: `[lethal] resume-baseline-grade-changed: batch ${batchIdx}: ${tests.length} baseline test(s) graded differently from an earlier run whose verdicts this report carries (${shown}${tests.length > 5 ? "; ..." : ""}): ${mutants.length} mutant(s) may rest on the other grade${coverageUnknown.length > 0 ? `, and ${coverageUnknown.length} red test(s) have no stored green coverage, so their mutants are not listed` : ""}. See resumeBaselineDrift (R1298).`,
+          });
+        };
         if (greenTests.length === 0) {
+          // Review 5: an all-red batch still names its flips (no test covers anything now).
+          reportDrift(new Map());
           const note = noGreenBaselineNote(baseline, cfg.backend.baselineNote?.());
           for (const m of execute) {
             record(cfg.store, runId, m, "error", outcomes, batchIdx, emit, undefined, note);
@@ -9595,6 +12406,7 @@ async function runSessionBody(
           // `SessionReport.untargetedTriggerCount` by report-fold.ts rather than a session-level
           // accumulator here — see events.ts's doc comment on why this is the strongest single
           // argument for events over the old end-of-run bag.
+          const resumeIndexNow = resumeState?.index;
           emit({
             type: "coverage-split",
             batchIndex: batchIdx,
@@ -9603,8 +12415,19 @@ async function runSessionBody(
             noCoverageCount: split.uncovered.length,
             unplaceableCount: split.unplaceable.size,
             unplaceableMutants: [...split.unplaceable].sort(),
+            // PR-627 (R1316): the progress line's "re-measured n of m" and "past the frontier".
+            ...(resumeIndexNow !== undefined
+              ? {
+                  resumeRecorded: execute
+                    // The MERGED coverage (review minor 3): a history candidate not lent is re-run like any other.
+                    .filter((m) => perMutantTests.has(m.mutantId) && wasRecorded(resumeIndexNow, m))
+                    .map((m) => m.mutantId)
+                    .sort(),
+                }
+              : {}),
           });
         }
+        reportDrift(perMutantTests);
         // A mutant uncovered by any GREEN test but covered by a non-passing
         // baseline test is `error` (score-excluded) with a named note — never a
         // silent `no-coverage` false-negative (a real test DOES cover it; it just
@@ -9779,20 +12602,91 @@ async function runSessionBody(
           toExecute = [];
           const carryNotFaced: MutantManifestEntry[] = [];
           const carryNoRecord: MutantManifestEntry[] = [];
+          // PR-505: every mutant with a RECORDED verdict that this resume re-runs, by reason, so a re-run is never
+          // silent (R1229's first live proof re-ran 54 survivors with no word). `not-faced` and `no-record` keep
+          // their own warnings above; these are the rest.
+          const recordedRerun = new Map<string, string[]>();
+          const rerunBecause = (why: string, m: MutantManifestEntry) => {
+            const list = recordedRerun.get(why) ?? [];
+            list.push(m.mutantId);
+            recordedRerun.set(why, list);
+          };
+          // PR-456: a resume across a restart that lost the database carries SURVIVORS only, and only
+          // of a batch whose fresh baseline equalled the prior run's (`restartDecision.carry`).
+          const restartMode = resumeState.restart !== undefined;
+          const rowBatchHashes = new Map<number, string | null>();
+          let restartCarried = 0;
+          let restartKillsRerun = 0;
+          let restartSeeded = 0;
           for (const m of remaining) {
             const covering = perMutantTests.get(m.mutantId);
             if (covering === undefined) continue; // step 5 already recorded no-coverage
             // R53's stranded skips were recorded at step 1b', before coverage (R-646c).
             const carried = carriedVerdictFor(resumeState.index, m);
             if (carried === undefined) {
+              // PR-505: a recorded verdict exists for this mutant, by key or by rule 2's member site, yet it is not
+              // carried: say why. (A recorded `no-coverage` is never carried by design, R621, and is not counted.)
+              const rec = recordedVerdictOf(resumeState.index, m);
+              if (rec !== undefined && rec !== "no-coverage")
+                rerunBecause(
+                  isCarryDisabled(m, resumeState.index.carryDisabled)
+                    ? "carry-disabled (R307: shares a tuple with a site a run numbered no ordinal for)"
+                    : "carry-refused (R391: the recorded key may name another mutant)",
+                  m,
+                );
               toExecute.push(m);
               continue;
+            }
+            if (restartMode) {
+              // PR-456: the row's whole decision (`restartRowAction`, exported so the offline harness
+              // runs the same code): a kill is re-run with its killer seeded; a survivor carries only
+              // for an equal batch, through the batch gate and R646.
+              const act = restartRowAction({
+                carried,
+                covering,
+                decision: restartDecision,
+                tests,
+                priorRunId: resumeState.runId,
+                rowBatchHash: (b) => {
+                  if (!rowBatchHashes.has(b)) {
+                    rowBatchHashes.set(
+                      b,
+                      cfg.store.snapshotBatchHash(resumeState.runId, b)?.batchHash ?? null,
+                    );
+                  }
+                  return rowBatchHashes.get(b) ?? null;
+                },
+              });
+              if (act.kind === "kill") {
+                // Its prior killer goes into R197's ledger FIRST, as an ordering hint only (D6). A
+                // seeded killer moves no verdict (R577 reproduces the kill live).
+                restartKillsRerun += 1;
+                if (act.seed !== undefined) {
+                  seedKill(killLedger, m, act.seed);
+                  restartSeeded += 1;
+                }
+                toExecute.push(m);
+                continue;
+              }
+              if (act.kind === "rerun") {
+                if (act.why === "no-record") carryNoRecord.push(m);
+                else if (act.why === "not-faced") carryNotFaced.push(m);
+                else
+                  rerunBecause(
+                    act.why === "batch"
+                      ? "restart-batch (PR-456: this batch's fresh baseline did not equal the prior run's)"
+                      : `restart-${act.why} (PR-456)`,
+                    m,
+                  );
+                toExecute.push(m);
+                continue;
+              }
             }
             // R646: R644's rule for a carried survivor. A test green in this session's baseline but
             // red where it was scored covers it now and never ran against it, so it is re-run. A
             // kill carries as is: a test failed under it, whatever else covers it now.
             const survivor = carried.verdict === "survived" || carried.verdict === "known-survivor";
-            if (survivor) {
+            if (survivor && !restartMode) {
               const faced = carried.coveringTests;
               if (faced === undefined || faced.length === 0) {
                 carryNoRecord.push(m);
@@ -9836,11 +12730,27 @@ async function runSessionBody(
               carried.killingTestFailure,
               undefined, // unplaceable
               carried.killPosition,
-              undefined, // reach
+              // R1317: a SURVIVOR's reach, with the run that measured it, over this run's covering tests
+              // (`carriedReachOf`). Only for a mutant THIS run's manifest gives the `"statement"` grain
+              // (GH-24: only it has a marker); otherwise dropped, never guessed. A kill's reach is
+              // partial and explain never reads it, so it is not carried. Another build carries nothing
+              // at all: R1280 on BC, the runner-build match on al-runner-v3.
+              survivor && carried.reach !== undefined && m.reachGrain === "statement"
+                ? carriedReachOf(
+                    carried.reach,
+                    covering.map((ref) => qualifiedTestName(ref)),
+                  )
+                : undefined,
               undefined, // killingTestRef
               carriedReproduction(carried),
               carried.stopEvidence,
+              // PR-456: a row carried across a restart (or from a run that did) keeps the caveat.
+              restartMode || resumeState.priorAcrossRestart,
             );
+            if (restartMode || resumeState.priorAcrossRestart) {
+              cfg.store.markResumedAcrossRestart(runId);
+              if (restartMode) restartCarried += 1;
+            }
             // R644 (build review I2): a carried survivor was not run here, so its STORE row keeps
             // the tests it faced where it was scored, never the tests covering it now; a later
             // history session reads that list as "faced". The report row above is unchanged.
@@ -9854,6 +12764,21 @@ async function runSessionBody(
               const killer = carriedKillerRef(carried, tests);
               if (killer !== undefined) recordKill(killLedger, m, killer);
             }
+          }
+          // PR-456 (D4, NIT9): said once per batch, at its decision and AFTER the carries happened (R969's
+          // rule: never claim a carry that did not). It names both generations and both database ids.
+          if (resumeState.restart !== undefined) {
+            const r = resumeState.restart;
+            const where = `run ${resumeState.runId}, server generation ${r.priorGeneration} -> ${r.generation}, database ${r.priorDatabaseId} -> ${r.databaseId}`;
+            const kills = `${restartKillsRerun} prior kill(s) are re-run${restartSeeded > 0 ? `, ${restartSeeded} with the prior killer tried first` : ""}`;
+            emit({
+              type: "warning",
+              code: "resume-across-restart",
+              message:
+                restartDecision?.carry === true
+                  ? `[lethal] --resume across a restart (${where}): batch ${batchIdx}: carried ${restartCarried} survivor(s). The fresh baseline equals the one run ${resumeState.runId} measured for this instrumented source, but equality was checked on the unmutated baseline only: those survivors were measured on the earlier database. ${kills}.`
+                  : `[lethal] --resume across a restart (${where}): batch ${batchIdx}: re-run, nothing carried (${restartDecision?.reason ?? "no decision was made for this batch"}). ${kills}.`,
+            });
           }
           if (carryNoRecord.length > 0) {
             emit({
@@ -9869,6 +12794,30 @@ async function runSessionBody(
               message: `[lethal] --resume: batch ${batchIdx}: ${carryNotFaced.length} survivor(s) of run ${resumeState.runId} are covered now by a test they were not run against there (a test red at that run's baseline, or coverage that changed), so they are executed, not carried: ${namesSample(carryNotFaced.map((m) => m.mutantId))} (R646).`,
             });
           }
+          if (recordedRerun.size > 0) {
+            emit({
+              type: "warning",
+              code: "resume-recorded-not-carried",
+              message: resumeRecordedNotCarriedMessage(batchIdx, resumeState.runId, recordedRerun),
+            });
+          }
+        }
+        // PR-556 (R1279): the hybrid gate, after resume (a carried row is BC's own) and before the loop. R7 first.
+        if (hybridPlan !== undefined) {
+          checkBatchTests(
+            hybridPlan.tests,
+            baseline.map((b) => qualifiedTestName(b.ref)),
+          );
+          const gated = gateBatch(hybridPlan, remaining, toExecute, (id) =>
+            perMutantTests.get(id)?.map((ref) => qualifiedTestName(ref)),
+          );
+          toExecute = gated.toExecute;
+          emit({
+            type: "hybrid-batch-gated",
+            batchIndex: batchIdx,
+            tests: hybridPlan.tests,
+            decisions: gated.decisions,
+          });
         }
         return {
           mutants: toExecute,
@@ -9901,8 +12850,11 @@ async function runSessionBody(
           // bytes, test app) cannot tell, so a batch holding such a member never reuses one: the
           // baseline runs again. 0 known sites; the cost is that one baseline.
           // R857: under --isolate-tests a resume runs its baseline again: the warm-up needs its rows.
+          // PR-456: and in restart mode every batch measures a FRESH baseline: it is the one the prior
+          // run's is compared with (a reuse would compare the prior run's baseline with itself).
           allowReuse:
             resumeState !== undefined &&
+            resumeState.restart === undefined &&
             cfg.backend.isolatesTests !== true &&
             cfg.backend.baselineBatchingKnobOff !== true && // PR-235: a stored baseline may be batched
             cfg.backend.isolationAuto !== true && // R896 (review 1)
@@ -9914,7 +12866,10 @@ async function runSessionBody(
           closedWorld: sessionClosedWorld,
           ...(resumeState !== undefined ? { resumedRunId: resumeState.runId } : {}),
           ...(historyTestApp !== undefined ? { provenTestApp: historyTestApp } : {}),
-          ...(sessionGeneration !== undefined ? { serverGeneration: sessionGeneration } : {}),
+          ...(sessionGeneration !== undefined
+            ? { serverGeneration: sessionGeneration, sessionBuild } // PR-559 (review S1)
+            : {}),
+          ...(sessionDatabaseId !== undefined ? { databaseId: sessionDatabaseId } : {}), // PR-653
           lendingSession,
         },
         select,
@@ -9953,6 +12908,9 @@ async function runSessionBody(
               testPageThisBatch,
               v3RefusedThisBatch,
               httpTextThisBatch,
+              // PR-665: only here. The no-coverage call above runs only when every covering test is v3-refused,
+              // so R609's cause always wins there.
+              sessionKindMismatch,
             ),
           );
         }
@@ -9989,6 +12947,9 @@ async function runSessionBody(
       throw err;
     }
   } finally {
+    // PR-511 amendment 4 item 2: once per run, on every way out, and BEFORE the lease is released (no server call
+    // without a lease). It never throws over the run's own outcome.
+    await restoreClientSuite(cfg.backend, emit, safety.isUnsafe);
     let late: Error | undefined;
     try {
       late = await closeLeaseScope({
@@ -10011,7 +12972,29 @@ async function runSessionBody(
       // R508: in the store too, and in a `finally` so it runs even when the session is failing or
       // the teardown throws. After `closeLeaseScope` so the teardown and the lease release always
       // run, even if this write throws.
-      invalidateLostBatch(cfg.store, runId, leaseSession, safety, emit, late, failure);
+      // PR-466: the slowdown stop's window is written again too, for a row an in-flight worker recorded after it.
+      try {
+        correctStoreAtEnd(
+          cfg.store,
+          runId,
+          leaseSession,
+          safety,
+          emit,
+          late,
+          failure,
+          slowdownMonitor,
+        );
+      } finally {
+        // PR-466 (S5): one console line, never an event: no warning set moves.
+        if (slowdownMonitor !== undefined) {
+          (cfg.tierSlowdownLine ?? ((l: string) => console.warn(l)))(slowdownMonitor.armingLine());
+          // PR-589 review S4: a monitor the suspend log silenced (most readings dropped) is said in the report, so it
+          // cannot be read as a quiet one. A host-following warning (LOGGED_ONLY in the gates).
+          const silenced = slowdownMonitor.sleepDropWarning();
+          if (silenced !== undefined)
+            emit({ type: "warning", code: TIER_SLOWDOWN_SLEEP_DROPPED_CODE, message: silenced });
+        }
+      }
     }
     surfaceLateRefusal(late, failing, safety, emit);
   }
@@ -10026,6 +13009,7 @@ async function runSessionBody(
         : {}),
       ...(timeBudget.memory !== undefined ? { stoppedByMemory: timeBudget.memory } : {}),
       ...(timeBudget.churn !== undefined ? { stoppedByDaemonChurn: timeBudget.churn } : {}),
+      ...slowdownFields(timeBudget),
       unscheduledCount: timeBudget.reached.unscheduledCount,
       batchesNotStarted: Math.max(0, artifacts.length - timeBudget.reached.firstUnstartedBatch),
       ...(timeBudget.reached.baselineStopped !== undefined
@@ -10118,7 +13102,8 @@ async function runSessionBody(
       );
     }
     // R912: a run stopped by its time budget is NOT finished, so `--resume` continues it.
-    if (timeBudget?.reached === undefined) {
+    // PR-466 (r2a-1): nor one a tier-slowdown stop ended, even on the last row of the last batch.
+    if (timeBudget?.reached === undefined && timeBudget.slowdown === undefined) {
       cfg.store.finishRun(runId, {
         batchCount: artifacts.length,
         baselineGreen: baselineGreenOverall,
@@ -10161,10 +13146,52 @@ async function runSessionBody(
       backend: cfg.backend,
     });
   }
+  // PR-537 (R1269 (b)): the shaped-survivor recheck, after PR-144's and under the same guards: never on a quarantined
+  // session, and a stopped one reports it as skipped. Only ever turns a `survived` row into `killed`, by its events.
+  if (cfg.shapedRecheck !== undefined && !safety.isUnsafe) {
+    const stopped = stopNameOf(timeBudget);
+    const skipped =
+      cfg.shapedRecheck.skipped ??
+      (stopped !== undefined ? `the session was stopped by ${stopped}` : undefined);
+    await runShapedRecheck({
+      ...(skipped !== undefined ? { skipped } : {}),
+      abort: recheckAbort.signal,
+      stopSignal: recheckStop.signal,
+      events: [...collectedEvents],
+      shaped: cfg.shapedRecheck.shaped,
+      unparsed: cfg.shapedRecheck.unparsed,
+      emit: (e) => emit(e),
+      main: {
+        ...(v3Build !== undefined
+          ? { version: v3Build.version, binarySha256: v3Build.binarySha256 }
+          : {}),
+        sourceSha256: sourceHashAtGeneration,
+        dependencySourceSha256,
+      },
+      budgetSeconds: cfg.shapedRecheck.budgetSeconds,
+      runner: cfg.shapedRecheck.runner,
+      backend: cfg.backend,
+    });
+  }
   // PR-277: a signal that came after the main pass's last check (during the recheck, or just before it) still makes
   // the report a signal stop, so the CLI exits with the stop's code. Nothing was left unscheduled.
   // The churn guard too, when it tripped on the last mutant (no check came after it).
-  if (
+  // PR-466 (r2a-1): a slowdown stop that came with nothing left to schedule NEVER finishes the run (its window's
+  // rows are `error`, so `--resume` has work): the same event, with no `afterMainPass`.
+  if (timeBudget.slowdown !== undefined && timeBudget.reached === undefined) {
+    emit({
+      type: "time-budget-reached",
+      budgetSeconds: Number.isFinite(timeBudget.seconds) ? timeBudget.seconds : 0,
+      ...(timeBudget.signalled && timeBudget.memory === undefined
+        ? { stoppedBySignal: true as const }
+        : {}),
+      ...(timeBudget.memory !== undefined ? { stoppedByMemory: timeBudget.memory } : {}),
+      ...(timeBudget.churn !== undefined ? { stoppedByDaemonChurn: timeBudget.churn } : {}),
+      ...slowdownFields(timeBudget),
+      unscheduledCount: 0,
+      batchesNotStarted: 0,
+    });
+  } else if (
     (timeBudget.signalled || timeBudget.churn !== undefined) &&
     timeBudget.reached === undefined
   ) {
@@ -10197,6 +13224,42 @@ async function runSessionBody(
           msUnderSurvivors: c.msUnderSurvivors,
         })),
     });
+  }
+  // PR-584 (owner rule 2026-12-01): the server1 suspend log's verdict for this run, cross-checked with LethAL's own
+  // clock (PR-252). Nothing on a host with no log (CI, the test preload). A log showing a suspend raises the
+  // `run-timings-void` caveat, as does a log that cannot vouch or a suspend LethAL's own clock saw: the run's timings
+  // are VOID, its verdicts are not (deadlines are monotonic, PR-264).
+  // PR-658 (R1336): the freeze watch's reading, its own warnings (on every host), then the log's verdict, which it feeds.
+  const freezeReading = freezeWatch?.stop();
+  if (freezeReading !== undefined)
+    for (const w of freezeWarnings(freezeReading, clockSuspends))
+      emit({ type: "warning", code: w.code, message: w.message });
+  emitSuspendLog(emit, runStartWallMs, clockSuspends, freezeReading);
+  // PR-671 §2: a seeding shadow run that ended clean (every batch clean, not stopped, not quarantined) writes one
+  // qualification row per file of its shadow rows, keyed by the file's source hash from the run's own snapshot.
+  const seeded = reuseRun?.seeding;
+  const storePath = cfg.bcReachPrune?.reuse?.storePath;
+  if (
+    seeded?.clean === true &&
+    seeded.lineage !== undefined &&
+    storePath !== undefined &&
+    reuseRun?.off === false &&
+    !safety.isUnsafe &&
+    timeBudget.reached === undefined &&
+    !timeBudget.signalled &&
+    timeBudget.slowdown === undefined
+  ) {
+    const bySlash = new Map([...sourceSnapshot].map(([k, v]) => [k.replaceAll("\\", "/"), v]));
+    const rows = cfg.store
+      .listPruneShadow(runId)
+      .filter((r) => r.mode === "shadow" && r.mutantId !== "");
+    const quals = qualificationsOf(rows, (file) => {
+      const b = bySlash.get(file);
+      return b === undefined ? undefined : sourceSha256Of(b);
+    });
+    const q = new QualificationStore(storePath);
+    const at = new Date().toISOString();
+    for (const f of quals) q.record(seeded.lineage, f, runId, at);
   }
   const totalMs = monoNow() - sessionStartedMs;
   emit({ type: "session-finished", elapsedMs: totalMs });
@@ -10231,6 +13294,7 @@ async function runSessionBody(
         }
       : {}),
     ...(confirmPlan !== undefined ? { confirm: confirmPlan.given } : {}),
+    ...(hybridPlan !== undefined ? { hybrid: hybridPlan.given } : {}), // PR-556
     ...(cfg.testsOnly !== undefined && cfg.testsOnly.length > 0
       ? { testsOnly: cfg.testsOnly }
       : {}),
@@ -10369,6 +13433,14 @@ export interface NamedMutantsConfig {
    * which drops a red method and scores the mutant on the rest.
    */
   readonly requireEveryMethodGreen?: boolean;
+  /**
+   * PR-650 (R1331), with `requireEveryMethodGreen` only (`lethal verify`): a mutant whose methods include some without
+   * a valid green baseline run is NOT made `error`. It runs against exactly the methods `invalidBaselineReason`
+   * accepts (never a non-fresh pass), and the rest are named in its FINAL outcome's `invalidBaseline`. A mutant with
+   * none left is `error`, never activated, as under decision 13. Verify alone decides what such a row's verdict means
+   * (its post-pass keeps only kills by new, stable tests). Off: decision 13 unchanged.
+   */
+  readonly leaveOutInvalidBaseline?: boolean;
   /**
    * R-236c: tests with a reachable call that may open a TestPage, by `testKeyOf`, each with its
    * reason. Never sent: their baseline and rerun are the synthetic refused `skip`, so they are
@@ -10518,6 +13590,13 @@ async function runNamedMutantsBody(
   cleanups: Array<() => void>,
 ): Promise<NamedMutantsResult> {
   const who = "runNamedMutants";
+  // PR-479: named mutants have no client preflight, refusals or session handling; refused before anything else.
+  if (isBcdevClient(cfg.backend.capabilities().kind)) {
+    throw new ClientModeRefusedError(
+      "named-mutants",
+      "named mutants run on headless bcdev only: they have no /cs probe, no control-version check and no client refusals",
+    );
+  }
   // The type requires it; this catches an untyped caller (run 002, review r1 #2).
   if (!(cfg.testPageRefused instanceof Map)) {
     throw new NamedMutantError(
@@ -10525,6 +13604,13 @@ async function runNamedMutantsBody(
     );
   }
   const { backend, store, runId, installed } = cfg;
+  // R1296: before any call. The baseline timeout counts: unmutated reruns and R516's confirms are sent with it.
+  assertBcCallLimits(
+    backend.capabilities().kind,
+    cfg,
+    cfg.mutantTimeoutMs ?? MIN_MUTANT_BUDGET_MS,
+    cfg.baselineTimeoutMs ?? BASELINE_TIMEOUT_DEFAULT,
+  );
   // Everything up to `status()` reads only the store, local files and the request.
   // Review r1 fix 1: rows written under a finished run, or under the source run, would be read
   // back by `priorSurvivorKeys` as history, and those survivors would be skipped next session.
@@ -10587,8 +13673,10 @@ async function runNamedMutantsBody(
   const invalidations: Array<{ batchIndex: number; reason: string }> = [];
   // PR-252: suspend detection is deliberately not wired on this attach path (a few named mutants;
   // durations are monotonic anyway).
+  let lastScoredSeq = 0; // R1227: the same subscriber as `runSession`'s
   const emit: RunEmitter = createEmitter([
     (e) => {
+      if (e.type === "mutant-scored") lastScoredSeq = e.seq;
       if (e.type === "batch-invalidated") {
         invalidations.push({ batchIndex: e.batchIndex, reason: e.reason });
       }
@@ -10630,6 +13718,7 @@ async function runNamedMutantsBody(
     resourceKey,
     nowIso,
     emit,
+    scoredSeq: () => lastScoredSeq,
   });
   if (leaseSession !== undefined) {
     const ending = leaseSession;
@@ -10646,6 +13735,10 @@ async function runNamedMutantsBody(
   }
   const outcomes: SessionOutcome[] = [];
   const strict = cfg.requireEveryMethodGreen === true;
+  // PR-650: mutant id -> the methods left out of its run. Only the main selection fills it (a probe sends one method,
+  // so one invalid method leaves it none, and it is `error` as before).
+  const leftOut =
+    strict && cfg.leaveOutInvalidBaseline === true ? new Map<string, LeftOutMethods>() : undefined;
   const baselineTests = baselineTestsOf(named);
   let failing = false; // R-496: an error is already unwinding through the teardown
   let failure: { readonly error: unknown } | undefined; // R508: that error, warned if lost
@@ -10721,7 +13814,7 @@ async function runNamedMutantsBody(
           unreached = applied.unreached;
           notRerun = applied.notRerun;
         }
-        return selectNamed(baseline, named, scope, installed.batchIndex, strict);
+        return selectNamed(baseline, named, scope, installed.batchIndex, strict, leftOut);
       },
     });
     // R259: before the reruns, so decision 11 still reruns each new test after every mutant run.
@@ -10773,7 +13866,7 @@ async function runNamedMutantsBody(
       late = await closeLeaseScope({ backend, safety, leaseSession, emit });
     } finally {
       // R508: the lost batch's event and store correction, as in `runSession`'s `finally`.
-      invalidateLostBatch(store, runId, leaseSession, safety, emit, late, failure);
+      correctStoreAtEnd(store, runId, leaseSession, safety, emit, late, failure);
     }
     surfaceLateRefusal(late, failing, safety, emit);
   }
@@ -10793,7 +13886,21 @@ async function runNamedMutantsBody(
     };
   };
   const byId = new Map(outcomes.map((o) => [o.mutant.mutantId, o]));
-  const answered = named.map(({ mutant }) => byId.get(mutant.mutantId) ?? notRunOf(mutant));
+  const answeredRaw = named.map(({ mutant }) => byId.get(mutant.mutantId) ?? notRunOf(mutant));
+  // PR-650: the left-out methods go on the FINAL outcome (after every invalidation above); the verdict is not touched.
+  const answered =
+    leftOut === undefined || leftOut.size === 0
+      ? answeredRaw
+      : answeredRaw.map((o) => {
+          const l = leftOut.get(o.mutant.mutantId);
+          if (l === undefined) return o;
+          if (o.invalidBaseline !== undefined) {
+            throw new Error(
+              `${who}: ${o.mutant.mutantId} was run with methods left out, but its outcome already names an invalid baseline (a bug)`,
+            );
+          }
+          return { ...o, invalidBaseline: l.refs, invalidBaselineWhy: l.why };
+        });
   // R259: a lost lease or an unattested batch discards the probes' verdicts too.
   const probeOutcomes = probeRuns?.map((p) => p.outcome ?? notRunOf(p.mutant));
   if (probeOutcomes !== undefined) applyBatchInvalidations(probeOutcomes, invalidations);
@@ -10957,12 +14064,14 @@ async function runProbes(
   // A probe is not a requested mutant: its `mutant-scored`, `mutant-lane-started` and
   // `mutant-lane-finished` would be counted as one by a progress reader. Its rows stay in the store,
   // under this never-finished run, where `sessionIdsOf` must see its sessions so a rerun in one is
-  // not fresh. Every other event (warnings) goes through.
+  // not fresh. Every other event (warnings) goes through, except PR-538's mark,
+  // which names the probe's dropped row (the fold would refuse it as naming no row).
   const probeEmit: RunEmitter = (e) => {
     if (
       e.type !== "mutant-scored" &&
       e.type !== "mutant-lane-started" &&
-      e.type !== "mutant-lane-finished"
+      e.type !== "mutant-lane-finished" &&
+      e.type !== "mutant-alone-rechecked"
     ) {
       scope.emit(e);
     }
@@ -11009,7 +14118,7 @@ async function runProbes(
         // R514: a probe's baseline is this run's own (`runNamedMutants` never reuses a snapshot).
         baselineReused: undefined,
       });
-      if (isBcdev(scope.caps.kind) && !attestation.clean) {
+      if (isBcServer(scope.caps.kind) && !attestation.clean) {
         for (const [i, o] of outcomes.entries()) {
           outcomes[i] = {
             mutant: o.mutant,
@@ -11032,6 +14141,12 @@ async function runProbes(
   }
 }
 
+/** PR-650: one mutant's methods left out of its run, and why ("<name> (<why>)", same order). */
+interface LeftOutMethods {
+  readonly refs: readonly TestMethodRef[];
+  readonly why: readonly string[];
+}
+
 /**
  * C02-04b: `select` for named mutants. Only methods green at THIS baseline run against a mutant;
  * a mutant with none is recorded `error` with its own methods' baseline failures. Nothing is
@@ -11044,6 +14159,8 @@ function selectNamed(
   batchIndex: number,
   /** C02-06 decision 13: `requireEveryMethodGreen`. */
   strict: boolean,
+  /** PR-650: `leaveOutInvalidBaseline` (strict only); filled with each run mutant's left-out methods. */
+  leftOut?: Map<string, LeftOutMethods>,
 ): CoveringPlan | undefined {
   const rowByKey = new Map(baseline.map((b) => [testKeyOf(b.ref), b]));
   const green = new Set(
@@ -11057,6 +14174,19 @@ function selectNamed(
         const why = invalidBaselineReason(rowByKey.get(testKeyOf(m))?.verdict);
         return why === undefined ? [] : [{ ref: m, text: `${qualifiedTestName(m)} (${why})` }];
       });
+      // PR-650: run on exactly the methods decision 13 accepts (NOT `green` below, which keeps non-fresh passes).
+      const valid = methods.filter(
+        (m) => invalidBaselineReason(rowByKey.get(testKeyOf(m))?.verdict) === undefined,
+      );
+      if (leftOut !== undefined && invalid.length > 0 && valid.length > 0) {
+        leftOut.set(mutant.mutantId, {
+          refs: invalid.map((i) => i.ref),
+          why: invalid.map((i) => i.text),
+        });
+        mutants.push(mutant);
+        perMutantTests.set(mutant.mutantId, valid);
+        continue;
+      }
       if (invalid.length > 0) {
         record(
           scope.store,
@@ -11316,6 +14446,40 @@ function carryWalkResumeMessage(subject: string, nowOn: boolean): string {
   return `carry-walk-resume-refused: ${subject} was recorded with ${CARRY_WALK_ENV} ${nowOn ? "off" : "on, or before the knob existed"}, and this session has it ${nowOn ? "on" : "off"}. A survivor scored with the carry walk must never be carried into a run without it as an ordinary one (PR-340). Set the knob as that run had it, or drop the resume flag to run from scratch.`;
 }
 
+/** PR-472: a resume or lend across a change of `--no-kill-ledger`. Extends `Error` directly. */
+export class KillLedgerResumeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "KillLedgerResumeError";
+  }
+}
+
+function killLedgerResumeMessage(subject: string, nowOff: boolean): string {
+  return `kill-ledger-resume-refused: ${subject} was recorded with --no-kill-ledger ${nowOff ? "off" : "on"}, and this session has it ${nowOff ? "on" : "off"}. A kill or survivor scored in one order must never be carried into a run with the other (PR-472). Pass the flag as that run had it, or drop the resume flag to run from scratch.`;
+}
+
+/** PR-466: a resume across a change of `--tier-slowdown-stop`. Extends `Error` directly. */
+export class TierSlowdownResumeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TierSlowdownResumeError";
+  }
+}
+
+function tierSlowdownResumeMessage(subject: string, nowOn: boolean): string {
+  return `tier-slowdown-resume-refused: ${subject} was recorded with --tier-slowdown-stop ${nowOn ? "off" : "on"}, and this session has it ${nowOn ? "on" : "off"}. A run that stops on a tier slowdown and one that only watches it must not share rows (PR-466). Pass the flag as that run had it, or drop the resume flag to run from scratch.`;
+}
+
+/** PR-466: `--tier-slowdown-stop` on a backend that is not bcdev. Extends `Error` directly. */
+export class TierSlowdownFlagBackendError extends Error {
+  constructor(backendKind: string) {
+    super(
+      `tier-slowdown-flag-backend: --tier-slowdown-stop is for the bcdev backend only (the monitor reads BC test own durations); this run's backend is ${backendKind}. Drop the flag.`,
+    );
+    this.name = "TierSlowdownFlagBackendError";
+  }
+}
+
 /** PR-303 rule 6: why a resume across a flag change is refused. */
 function reachPruneResumeMessage(subject: string, nowOn: boolean): string {
   return `reach-prune-resume-refused: ${subject} was recorded with ${REACH_PRUNE_ENV} ${nowOn ? "off" : "on"}, and this session has it ${nowOn ? "on" : "off"}. A pruned survivor must never be carried into a run without pruning as an ordinary one (PR-303). Set the flag as that run had it, or drop the resume flag to run from scratch.`;
@@ -11418,6 +14582,13 @@ export function unsupportedCoverageNote(
   v3RefusedThisBatch: ReadonlySet<string> = new Set(),
   /** R713: tests that failed at baseline with the web-service HTTP text (qualified name to diagnosis). */
   httpTextThisBatch: ReadonlyMap<string, string> = new Map(),
+  /** PR-665 (R1168): set only when the backend's session kind differs from `ciSessionKind`; `handlers` are the
+   *  qualified names of the tests the session-kind label gives the `handlers` reason. */
+  sessionKindMismatch?: {
+    readonly handlers: ReadonlySet<string>;
+    readonly backend: SessionKind;
+    readonly ci: SessionKind;
+  },
 ): string {
   // "Covered by refused tests AND others" and "covered ONLY by refused tests" are different facts;
   // saying "only" in both cases contradicts the list that follows it. Shared by both named causes.
@@ -11506,6 +14677,21 @@ export function unsupportedCoverageNote(
     );
   }
 
+  // PR-665 (R1168): tests bound to UI handlers, run in a session kind other than the CI's. They may pass in the CI.
+  const kindTests =
+    sessionKindMismatch === undefined
+      ? []
+      : qualified.filter((n) => sessionKindMismatch.handlers.has(n));
+  if (sessionKindMismatch !== undefined && kindTests.length > 0) {
+    return describe(
+      "session kind differs from your CI",
+      kindTests,
+      `this backend runs tests in a ${sessionKindMismatch.backend} session and your CI runs a ${sessionKindMismatch.ci} session (ciSessionKind); a test that binds UI handlers can change outcome with the session kind, so these tests may pass in your CI: the mutant is not measured here, and this is not evidence of a gap in your suite`,
+      // keeps "did not pass at baseline": scripts/bc-v3-join.ts classifies baseline errors by that phrase
+      "that bind UI handlers and did not pass at baseline",
+    );
+  }
+
   return `unsupported test type: mutant covered only by test(s) that did not pass at baseline (${qualified.join(", ")})`;
 }
 
@@ -11558,6 +14744,58 @@ export function facedEveryCoveringTest(
 ): boolean {
   const had = new Set(faced);
   return covering.length > 0 && covering.every((ref) => had.has(qualifiedTestName(ref)));
+}
+
+const isSeedableKillVerdict = (v: string): boolean => v === "killed" || v === "timeout-killed";
+
+/** PR-456: what a restart-mode resume does with one prior row it matched to this session's mutant. */
+export type RestartRowAction =
+  | { readonly kind: "carry" }
+  /** A kill or timeout-kill: re-run, its prior killer (when one is seedable, D6) goes into R197's ledger first. */
+  | { readonly kind: "kill"; readonly seed?: TestMethodRef }
+  /** A survivor that is re-run: its batch did not compare equal, or R646's record or faced rule failed. */
+  | {
+      readonly kind: "rerun";
+      readonly why: "batch" | "no-record" | "not-faced" | "not-carryable";
+    };
+
+/**
+ * PR-456 (r3 items 3-4, r5 #3-#4): the per-row decision of a resume across a restart that lost the
+ * database. `carried` is the prior verdict `carriedVerdictFor` matched (the index holds `survived` and
+ * kills only: `known-survivor` never enters it in restart mode). A kill is re-run, seeded through
+ * `isSeedableCarriedKill` and `carriedKillerRef` as R1179 does. A survivor carries only when its batch's
+ * baseline compared equal (`decision.carry`), its own batch hashes to that snapshot (a mismatch throws),
+ * and R646 holds (a recorded, non-empty faced list covering every test covering it now).
+ */
+export function restartRowAction(a: {
+  readonly carried: CarriedVerdict;
+  readonly covering: readonly TestMethodRef[];
+  readonly decision: RestartBatchDecision | undefined;
+  readonly tests: readonly TestMethodRef[];
+  readonly priorRunId: number;
+  /** `snapshotBatchHash(prior, batchIndex)?.batchHash ?? null`. */
+  readonly rowBatchHash: (batchIndex: number) => string | null;
+}): RestartRowAction {
+  const { carried, decision } = a;
+  // `known-survivor` (a history lend, R644) and anything else but a survivor or a kill is never carried here.
+  if (carried.verdict !== "survived" && !isSeedableKillVerdict(carried.verdict)) {
+    return { kind: "rerun", why: "not-carryable" };
+  }
+  if (carried.verdict !== "survived") {
+    const killer = isSeedableCarriedKill(carried) ? carriedKillerRef(carried, a.tests) : undefined;
+    return { kind: "kill", ...(killer !== undefined ? { seed: killer } : {}) };
+  }
+  if (decision?.carry !== true) return { kind: "rerun", why: "batch" };
+  assertRestartRowBatch(
+    decision,
+    a.priorRunId,
+    { batchIndex: carried.batchIndex },
+    carried.batchIndex === undefined ? undefined : a.rowBatchHash(carried.batchIndex),
+  );
+  const faced = carried.coveringTests;
+  if (faced === undefined || faced.length === 0) return { kind: "rerun", why: "no-record" };
+  if (!facedEveryCoveringTest(faced, a.covering)) return { kind: "rerun", why: "not-faced" };
+  return { kind: "carry" };
 }
 
 /** What the test project's `app.json` has to say for check 2 to have a local expectation at all. */
@@ -11617,6 +14855,20 @@ type PublishedTestAppRead =
       readonly name: string;
       readonly version: string;
     };
+
+/**
+ * PR-558 (review S1): the bytes of the test app that will RUN, for `publishedTestAlSetSha256`. On a hook session the
+ * pre-lease read may be the outgoing build, so the hook's own test-app file is used (its after-lease read-back proves
+ * those bytes run, R495), and a hook without a test-app file gives `undefined` (the hybrid gate then refuses).
+ * Without a hook, the pre-lease read of the served package.
+ */
+export function testAppBytesThatRun(
+  hook: { readonly testApp?: { readonly bytes: Uint8Array } } | undefined,
+  read: { readonly kind: string; readonly bytes?: Uint8Array },
+): Uint8Array | undefined {
+  if (hook !== undefined) return hook.testApp?.bytes;
+  return read.kind === "bytes" ? read.bytes : undefined;
+}
 
 async function fetchPublishedTestApp(cfg: SessionConfig): Promise<PublishedTestAppRead> {
   const fetchPackage = cfg.backend.fetchPublishedAppPackage;
@@ -11762,22 +15014,28 @@ async function reportPublishedTestApp(
    *  only by the read after its hook. */
   judge = true,
 ): Promise<{
+  /** The cross-session identity (`appContentIdentity` for a package, else `source:`). */
   testAppHash: string | undefined;
+  /** PR-476: the within-session republish signal: `package:` + `hashPackage`, or the same `source:`. */
+  bytesHash: string | undefined;
   sources: PublishedTestSources;
-  /** R486: the package's hash only when one was read AND parsed, never the source fallback. */
+  /** R486: the package's `bytesHash` only when one was read AND parsed, never the source fallback. */
   packageHash?: string;
 }> {
   // R247: this session's test-app identity, from the ONE package read (`testAppHashFor`'s rule:
-  // the package's hash when it was read, `undefined` when the read failed, else the test source
+  // the package's identity when it was read, `undefined` when the read failed, else the test source
   // tree's hash). With no package reader it can only be a hash or `undefined`.
   const sourceHash = async () => hashOf(await testAppHashFor(undefined, cfg.testDir));
   const warn: RunEmitter = judge ? emit : () => {};
   if (read.kind === "no-fetch") {
-    return { testAppHash: await sourceHash(), sources: { kind: "not-published" } };
+    const source = await sourceHash();
+    return { testAppHash: source, bytesHash: source, sources: { kind: "not-published" } };
   }
   if (read.kind === "not-requested") {
+    const source = await sourceHash();
     return {
-      testAppHash: await sourceHash(),
+      testAppHash: source,
+      bytesHash: source,
       sources: { kind: "unavailable", why: NO_PUBLISHED_READ },
     };
   }
@@ -11790,14 +15048,20 @@ async function reportPublishedTestApp(
     });
     return {
       testAppHash: undefined,
+      bytesHash: undefined,
       sources: { kind: "unavailable", why: unreadable(read.cause) },
     };
   }
   const { bytes, version } = read;
-  const testAppHash = `package:${hashPackage(bytes)}`;
-
+  // PR-476: the SAME function as `testAppReadFor`, or every bcdev session would drift at batch 0.
+  // S1: both values are computed inside the guard: a NAVX-shaped package whose zip cannot be walked
+  // takes the `unreadable` branch with neither value, never a raw zip error out of the session.
+  let testAppHash: string | undefined;
+  let bytesHash: string | undefined;
   let published: PublishedApp;
   try {
+    testAppHash = appContentIdentity(bytes);
+    bytesHash = `package:${hashPackage(bytes)}`;
     published = parsePublishedApp(
       Buffer.from(bytes),
       armSymbols !== undefined ? { buildSymbols: armSymbols } : {},
@@ -11808,7 +15072,7 @@ async function reportPublishedTestApp(
       code: "published-test-app-unreadable",
       message: `[lethal] the server returned a package for the test app "${name}" that could not be read (${err instanceof Error ? err.message : String(err)}), so this run did not verify the published suite.`,
     });
-    return { testAppHash, sources: { kind: "unavailable", why: UNREADABLE } };
+    return { testAppHash, bytesHash, sources: { kind: "unavailable", why: UNREADABLE } };
   }
 
   const message = publishedTestAppWarning(
@@ -11820,7 +15084,8 @@ async function reportPublishedTestApp(
   const files = publishedAlSources(Buffer.from(bytes));
   return {
     testAppHash,
-    packageHash: testAppHash,
+    bytesHash,
+    packageHash: bytesHash,
     sources:
       files.length > 0
         ? { kind: "published", files, pkg: bytes }
@@ -11882,6 +15147,8 @@ async function testAppIdentity(
   deferred: boolean,
 ): Promise<{
   testAppHash: string | undefined;
+  /** PR-476: `testAppHash`'s within-session twin (`hashPackage` form), tagged alike. */
+  bytesHash: string | undefined;
   testDigests?: Record<string, string>;
   testDigestParts?: TestDigestParts;
   closedWorld?: PendingClosedWorld;
@@ -11890,7 +15157,7 @@ async function testAppIdentity(
   /** R601 (review I3): why this session is open-world, when it is (no `closedWorld`). */
   openWorldWhy?: string;
 }> {
-  const { testAppHash, sources } = await reportPublishedTestApp(
+  const { testAppHash, bytesHash, sources } = await reportPublishedTestApp(
     cfg,
     read,
     tests,
@@ -11900,7 +15167,7 @@ async function testAppIdentity(
   );
   const none = (why: string) => {
     warnNoTestDigests(emit, why);
-    return { testAppHash, openWorldWhy: why };
+    return { testAppHash, bytesHash, openWorldWhy: why };
   };
   // An env-tool session publishes `envTool.publishApps`, PREBUILT .app files, only after the lease
   // is taken, which is after the read above (`afterLeaseAcquiredFor` in cli.ts calls
@@ -11911,6 +15178,7 @@ async function testAppIdentity(
     if (deferred)
       return {
         testAppHash,
+        bytesHash,
         openWorldWhy: "an env-tool session's test app is digested open-world (R389)",
       };
     return none(
@@ -11941,6 +15209,8 @@ async function testAppIdentity(
   return {
     testAppHash:
       testAppHash === undefined ? undefined : guardedTestAppHash(testAppHash, guard.closedWorld),
+    bytesHash:
+      bytesHash === undefined ? undefined : guardedTestAppHash(bytesHash, guard.closedWorld),
     testDigests: got.digests,
     testDigestParts: got.parts,
     testDigestDependencies: got.dependencies,
@@ -12329,6 +15599,13 @@ function stopText(stopMs: number, budgetMs: number, setFrom: string): string {
 }
 
 /**
+ * PR-600 (R1301): appended to a capped confirmation's note when its killer was sent to PR-538's alone re-run and the
+ * mutant still ended with no kill. It is the mutant's note only when that is so.
+ */
+export const CAPPED_ALONE_NOTE =
+  "the killer was then run alone under the mutant (PR-538's path) and gave no confirmed, reproduced kill there, and no later covering test killed the mutant, so the batched kill stays unconfirmed: not a survivor (R1301)";
+
+/**
  * PR-55 (R1067): what a kill measured ALONE under the mutant says when the same test also fails
  * (or hangs) alone with no mutant. The cause stays `unstable`.
  */
@@ -12408,9 +15685,37 @@ type WarmDecision =
       readonly failureNote: string;
       readonly permissionRefusedTest?: string;
       readonly transportError: boolean;
+      /** PR-565: the ending says nothing about whether the killer fails unmutated; the replay cache does not record it. */
+      readonly undecided?: true;
+      /** PR-600 (R1301): the replay stopped at the server's headroom cap before reaching the killer. */
+      readonly capped?: true;
     };
 
-async function confirmWarm(p: {
+/**
+ * PR-552 (R1278): the warm confirmation, through the batch's replay cache when one is given. A served decision is a
+ * replay this batch already ran live, twice, with the same unmutated answer (`warm-replay-cache.ts`); only `unstable`
+ * endings are ever served (amendment 1). On a hit the mutant is still deactivated first, exactly as the
+ * live replay does, so the walk's state after it is the same; only the `RunMutantMany` call is skipped.
+ */
+async function confirmWarm(
+  p: Parameters<typeof confirmWarmLive>[0] & { readonly cache?: WarmReplayCache<WarmDecision> },
+): Promise<WarmDecision> {
+  const { cache } = p;
+  if (cache === undefined) return confirmWarmLive(p);
+  const s = p.step.callSettings;
+  const key = warmReplayKey(p.step.chunkPrefix, s.requestCeilingMs, s.stopGraceMs);
+  const served = cache.serve(key);
+  if (served !== undefined) {
+    await activateOnce(p.args.backend, p.args.safety, null);
+    return served;
+  }
+  const startedMs = monoNow();
+  const decision = await confirmWarmLive(p);
+  cache.record(key, decision, monoNow() - startedMs, p.step.ref.method);
+  return decision;
+}
+
+async function confirmWarmLive(p: {
   readonly args: {
     readonly backend: ExecutionBackend;
     readonly safety: SessionSafety;
@@ -12434,6 +15739,8 @@ async function confirmWarm(p: {
     ref: TestMethodRef;
     outcome: TestVerdict["outcome"];
     durationMs: number;
+    /** PR-589 (R1293): wall clock when the call that gave this row returned, for the suspend log's window. */
+    endWallMs?: number;
     /** R963: the test's own time; absent = unknown (`durationMs` is the call's wall). */
     ownDurationMs?: number;
     failureMessage: string | undefined;
@@ -12459,8 +15766,8 @@ async function confirmWarm(p: {
   const error = (
     cause: MutantErrorCause,
     failureNote: string,
-    extra?: { permissionRefusedTest?: string; transportError?: boolean },
-  ): WarmDecision => ({
+    extra?: { permissionRefusedTest?: string; transportError?: boolean; capped?: true },
+  ): Extract<WarmDecision, { kind: "error" }> => ({
     kind: "error",
     cause,
     failureNote,
@@ -12468,6 +15775,15 @@ async function confirmWarm(p: {
       ? { permissionRefusedTest: extra.permissionRefusedTest }
       : {}),
     transportError: extra?.transportError === true,
+    ...(extra?.capped === true ? { capped: true } : {}),
+  });
+  // PR-565 (PR-552 amendments 3 and 4): an ending that says nothing about whether the killer fails unmutated (the replay
+  // never reached it, answered without a verdict, or was load-bound at it). The cache does not record it. Only these
+  // sites mark it (a transport ending is marked through the non-verdict branch); any other ending is recorded, so a new
+  // one can only turn the cache off. The sites are pinned in pr552-warm-replay-cache.test.ts.
+  const undecidedError = (...a: Parameters<typeof error>): WarmDecision => ({
+    ...error(...a),
+    undecided: true,
   });
 
   await activateOnce(args.backend, args.safety, null);
@@ -12503,6 +15819,7 @@ async function confirmWarm(p: {
       ref: verdict.ref,
       outcome: verdict.outcome,
       durationMs: verdict.durationMs,
+      endWallMs: Date.now(), // PR-589: when the call returned (the suspend log's window)
       ...(verdict.measuredDurationMs !== undefined
         ? { ownDurationMs: verdict.measuredDurationMs }
         : {}),
@@ -12523,7 +15840,7 @@ async function confirmWarm(p: {
         nowIso: args.nowIso,
         detail: `warm replay stopped without BC's 408, ${what} (mutant ${m.mutantId})${verdict.failureMessage !== undefined ? `: ${verdict.failureMessage}` : ""}${tombstoneSentence(verdict.stopState)}`,
       });
-      return error(
+      return undecidedError(
         "stranded",
         `${STRANDED_NOTE_PREFIX}${what}: the replay ran past its budget and LethAL stopped it, but BC never sent its 408, so the session may still run on the server — container may be stranded (R658)`,
       );
@@ -12531,7 +15848,7 @@ async function confirmWarm(p: {
     if (cause === "stopped-after-completion") {
       // G3(a): R204's narrowing fired on the REPLAY's own 408; the covering call's wording would
       // describe the mutated run. What it means here is that k's duration could not be established.
-      return error(
+      return undecidedError(
         "warm-timeout-unconfirmed",
         `warm-timeout-unconfirmed ${what}: the replay's method ${j} (${verdict.ref.method}) ran past its budget and was stopped, but the stop landed after its completion was recorded (R204), so the replay could not establish that it completes inside the budget measured cold; the ${grain} at position ${k} is not attributed to the mutant (R206)`,
       );
@@ -12562,7 +15879,7 @@ async function confirmWarm(p: {
       ...(args.stopHungSessions !== undefined ? { stopHungSessions: args.stopHungSessions } : {}),
     });
     if (nonVerdict !== null) {
-      return error(
+      return undecidedError(
         nonVerdict.cause ?? "warm-confirmation-incomplete",
         nonVerdict.failureNote ?? `${what}: the replay ended without a readable answer`,
         { transportError: nonVerdict.transportError },
@@ -12571,19 +15888,19 @@ async function confirmWarm(p: {
     if (verdict.outcome === "timeout") {
       // The replay's own watchdog stopped method j unmutated.
       if (j < k) {
-        return error(
+        return undecidedError(
           "warm-prefix-unstable",
           `warm-prefix-unstable ${what}: method ${j} (${verdict.ref.method}) ran past its budget and was stopped in the replay, without the mutant; the prefix does not complete on its own, so the ${grain} at position ${k} is the suite's own order sensitivity, not the mutant (R206)`,
         );
       }
-      return error(
+      return undecidedError(
         "warm-timeout-unconfirmed",
         `warm-timeout-unconfirmed ${what}: method ${k} (${verdict.ref.method}) ran past its cold-measured budget (${budgetOfIndex(k)} ms) and was stopped in the replay too, without the mutant; the warm session, not the mutant, makes it slow (R206)`,
       );
     }
     // A `call` result that is neither a non-verdict nor a timeout is a shape this function does
     // not know; refuse to confirm rather than guess.
-    return error(
+    return undecidedError(
       "warm-confirmation-incomplete",
       `warm-confirmation-incomplete ${what}: the replay answered at call level with outcome ${verdict.outcome}${verdict.failureMessage !== undefined ? ` (${verdict.failureMessage})` : ""}, which confirms nothing (R206)`,
     );
@@ -12596,6 +15913,7 @@ async function confirmWarm(p: {
       ref: rv.ref,
       outcome: rv.outcome,
       durationMs: rv.durationMs,
+      endWallMs: Date.now(), // PR-589: when the call returned (the suspend log's window)
       ...(rv.measuredDurationMs !== undefined ? { ownDurationMs: rv.measuredDurationMs } : {}),
       failureMessage: rv.failureMessage,
       opKind: "many",
@@ -12605,7 +15923,7 @@ async function confirmWarm(p: {
   }
   const reusedIn = verdicts.find(sessionWasReused);
   if (reusedIn !== undefined) {
-    return error(
+    return undecidedError(
       "session-reused",
       `session-reused ${what}: the server reported ${reusedIn.testRunsBefore} test method(s) had already run in session ${reusedIn.sessionId ?? "?"} before the replay started, so the replay did not start from a fresh session; the kill is unconfirmed (R206)`,
     );
@@ -12618,7 +15936,7 @@ async function confirmWarm(p: {
     const refused =
       failed !== undefined && refusal !== undefined ? qualifiedTestName(failed.ref) : undefined;
     if (j < k) {
-      return error(
+      return undecidedError(
         "warm-prefix-unstable",
         `warm-prefix-unstable ${what}: method ${j} (${failed?.ref.method ?? "?"}) failed in the replay, without the mutant, in the position it had; the suite's own order sensitivity, so the ${grain} at position ${k} is not attributed to the mutant${text !== undefined ? ` — replay failure: ${text.split("\n")[0] ?? ""}` : ""}${refusal !== undefined ? ` — ${refusal}` : ""} (R206)`,
         { ...(refused !== undefined ? { permissionRefusedTest: refused } : {}) },
@@ -12631,15 +15949,16 @@ async function confirmWarm(p: {
     );
   }
   if (endedBy === "cap") {
-    return error(
+    return undecidedError(
       "warm-confirmation-incomplete",
       `warm-confirmation-incomplete ${what}: the replay ran ${ranCount} of ${k} method(s) and stopped at the server's headroom cap before reaching ${killer.method}; a replay is a slower re-run on wall clock, so the cap can fire on a prefix that fitted once. The kill is unconfirmed (R206)`,
+      { capped: true },
     );
   }
   // endedBy === "complete": the transport guarantees ranCount === methods.length and every
   // entry passed; both are re-asserted here so the confirmation can never be satisfied by less.
   if (ranCount !== k || verdicts.length !== k || !verdicts.every((rv) => rv.outcome === "pass")) {
-    return error(
+    return undecidedError(
       "warm-confirmation-incomplete",
       `warm-confirmation-incomplete ${what}: the replay answered complete with ${ranCount} entr${ranCount === 1 ? "y" : "ies"} (${verdicts.filter((rv) => rv.outcome === "pass").length} passing) where ${k} passing entries were required (R206)`,
     );
@@ -12686,6 +16005,8 @@ interface KillErrorDecision {
   readonly cause: MutantErrorCause | undefined;
   readonly failureNote: string;
   readonly transportError: boolean;
+  /** PR-600 (R1301): the reproduction stopped at the server's headroom cap before reaching the killer. */
+  readonly capped?: true;
 }
 
 type ReproDecision =
@@ -12772,6 +16093,7 @@ async function reproduceKill(p: Parameters<typeof confirmWarm>[0]): Promise<Repr
       ref,
       outcome: v.outcome,
       durationMs: v.durationMs,
+      endWallMs: Date.now(), // PR-589: when the call returned (the suspend log's window)
       ...(v.measuredDurationMs !== undefined ? { ownDurationMs: v.measuredDurationMs } : {}),
       failureMessage: v.failureMessage,
       opKind,
@@ -12883,10 +16205,13 @@ async function reproduceKill(p: Parameters<typeof confirmWarm>[0]): Promise<Repr
     }
   }
   if (endedBy === "cap") {
-    return error(
-      "warm-confirmation-incomplete",
-      `warm-confirmation-incomplete ${what}: the replay stopped at the server's cap after ${ranCount} of ${k} method(s), before reaching ${killer.method}; the kill is unconfirmed (R577)`,
-    );
+    return {
+      ...error(
+        "warm-confirmation-incomplete",
+        `warm-confirmation-incomplete ${what}: the replay stopped at the server's cap after ${ranCount} of ${k} method(s), before reaching ${killer.method}; the kill is unconfirmed (R577)`,
+      ),
+      capped: true,
+    };
   }
   if (
     endedBy === "complete" &&
@@ -12944,6 +16269,7 @@ async function confirmFoundNone(p: Parameters<typeof confirmWarm>[0]): Promise<F
     ref,
     outcome: v.outcome,
     durationMs: v.durationMs,
+    endWallMs: Date.now(), // PR-589: when the call returned (the suspend log's window)
     ...(v.measuredDurationMs !== undefined ? { ownDurationMs: v.measuredDurationMs } : {}),
     failureMessage: v.failureMessage,
     opKind: "single",
@@ -13262,8 +16588,20 @@ interface RunMutantsArgs {
   readonly lane?: number;
   /** R766 (b): the owner already prefetched the whole batch once, so this call does not. */
   readonly skipPrefetch?: boolean;
+  /**
+   * PR-599 (R1300): each mutant's share of the prefetch requests that served it (`chargePrefetch`). The parallel queue
+   * passes its own, filled by the lanes' unit prefetches; absent, this call keeps one for its own window prefetches.
+   */
+  readonly prefetchShareMs?: Map<string, number>;
+  /**
+   * PR-552 (R1278): the BATCH's warm-replay cache (one per deployed build, shared by its lanes). Absent: every warm
+   * confirmation replays live, as before.
+   */
+  readonly warmReplayCache?: WarmReplayCache<WarmDecision>;
   /** R912: the session's `--time-budget` clock, when the flag is set. */
   readonly timeBudget?: TimeBudget | undefined;
+  /** PR-466: fed by the test-row loop of `commitRecord`; absent for probes (`runNamedMutants`) and al-runner. */
+  readonly slowdown?: TierSlowdownMonitor | undefined;
   /** PR-340: the carry walk is allowed (al-runner-v3 and `LETHAL_V3_CARRY_WALK` not `off`). */
   readonly carryWalk?: true;
   readonly safety: SessionSafety;
@@ -13324,6 +16662,8 @@ interface RunMutantsArgs {
   readonly sessionReuse: { warned: boolean; stopWarned?: boolean; wordingWarned?: boolean };
   /** PR-301: see `BatchScope.stopHungSessions`. Absent: unknown, and the note does not name the stop. */
   readonly stopHungSessions?: boolean;
+  /** PR-472: see `BatchScope.killLedgerOff`. Orders by the no-ledger order, so no re-walk is asked for. */
+  readonly killLedgerOff?: boolean;
   /** R514: this batch's baseline came from a stored snapshot (R192), so its durations, and every
    *  budget derived from them, are from another day. Since R516 every position-1 `timeout` is
    *  confirmed unmutated with R53's 2x margin on every batch; this field only names the cause of
@@ -13334,6 +16674,168 @@ interface RunMutantsArgs {
   readonly baselineReach?: BaselineReach;
   /** PR-298: stages each mutant's raw-reach trace row; absent: nothing is traced. */
   readonly reachTrace?: ReachTrace;
+  /** PR-606: the reach prune's batch inputs, when `LETHAL_BC_REACH_PRUNE` is plan or shadow. */
+  readonly prune?: PruneBatch;
+}
+
+/**
+ * PR-671 §4 "at least one per acting file per batch": at the batch's end, a file whose pruned survivors had no conclusive
+ * walk audit re-runs one of them (SUFFIX-C first, then E0) over its FULL S, mutated, kept calls then dropped calls, from
+ * its stored order and plan. Its own consumer: the result is evidence about the rule, never a verdict, so it goes only to
+ * `bc_prune_audit` (never `mutants`, `test_results`, the slowdown monitor, the kill ledger or any timing sink). Never on
+ * an unsafe or degraded tier (`blocked`): that audit is inconclusive. An inconclusive audit moves on to the file's next
+ * pruned survivor; with none left, `bc-reach-prune-audit-minimum-not-met` names the file and the batch.
+ */
+async function pruneBatchEndAudits(a: {
+  readonly backend: ExecutionBackend;
+  readonly safety: SessionSafety;
+  readonly budgetOf: (ref: TestMethodRef) => TestBudget;
+  readonly leaseSession: LeaseSession | undefined;
+  readonly emit: RunEmitter;
+  readonly resyncOpSeq: (() => Promise<void>) | undefined;
+  readonly group: GroupRunSettings | undefined;
+  readonly store: ResultsStore;
+  readonly runId: number;
+  readonly batchIndex: number;
+  readonly survivors: readonly {
+    readonly file: string;
+    readonly label: string;
+    readonly m: MutantManifestEntry;
+    readonly mutantId: string;
+    readonly siteKey: string;
+    readonly ordered: readonly TestMethodRef[];
+    readonly calls: readonly (readonly number[])[];
+    readonly dropped: readonly string[];
+  }[];
+  readonly audited: ReadonlySet<string>;
+  /** Why no audit call may be sent now (an unsafe session, a stop, a degraded tier), checked before every call. */
+  readonly blocked: () => string | undefined;
+  readonly quarantineStore: QuarantineStore | undefined;
+  readonly resourceKey: string | undefined;
+  readonly nowIso: () => string;
+  readonly stopHungSessions?: boolean;
+  /** PR-671 §5: a mismatch, after its record; the audits stop there (every pruned survivor is unchecked now). */
+  readonly onMismatch: (
+    mutantId: string,
+    r: Extract<PruneAuditResult, { result: "mismatch" }>,
+  ) => void;
+}): Promise<void> {
+  let activated = false;
+  let stopAudits = false; // a transport error: no further audit in this batch
+  files: for (const [file, candidates] of batchEndAuditCandidates(a.survivors, a.audited)) {
+    let conclusive = false;
+    const causes: string[] = [];
+    for (const c of candidates) {
+      const tests: { test: string; outcome: string; reachedActive: boolean | undefined }[] = [];
+      const blocked = stopAudits ? "a transport error ended this batch's audits" : a.blocked();
+      let result: PruneAuditResult;
+      let abortSession: string | undefined;
+      if (blocked !== undefined) result = { result: "inconclusive", cause: blocked };
+      else {
+        try {
+          activated = true;
+          await activateOnce(a.backend, a.safety, c.mutantId);
+          let noAnswer: string | undefined;
+          let stoppedBy: string | undefined;
+          for await (const step of coveringRuns({
+            backend: a.backend,
+            safety: a.safety,
+            ordered: c.ordered,
+            budgetOf: a.budgetOf,
+            leaseSession: a.leaseSession,
+            emit: a.emit,
+            resyncOpSeq: a.resyncOpSeq,
+            group: a.group,
+            mutantId: c.mutantId,
+            skip: new Set(),
+            plan: { calls: c.calls, next: 0, offPlan: undefined },
+            stopWhen: () => {
+              stoppedBy = a.blocked();
+              return stoppedBy !== undefined;
+            },
+          })) {
+            // Review B1: every non-verdict ending goes through the main loop's own branches, side effects included: an
+            // in-flight-unknown, a lease loss or an unconfirmed stop latches the session and quarantines the tier.
+            const nv = await classifyNonVerdictStep(step, {
+              m: c.m,
+              leaseSession: a.leaseSession,
+              safety: a.safety,
+              quarantineStore: a.quarantineStore,
+              resourceKey: a.resourceKey,
+              nowIso: a.nowIso,
+              what: `auditing ${step.ref.method}`,
+              ...(a.stopHungSessions !== undefined ? { stopHungSessions: a.stopHungSessions } : {}),
+            });
+            tests.push({
+              test: pruneTestKey(step.ref),
+              outcome: nv === null ? step.verdict.outcome : "error",
+              reachedActive: step.verdict.reachedActive,
+            });
+            if (step.abortSession !== undefined) {
+              abortSession = step.abortSession;
+              noAnswer = `the session stopped: ${step.abortSession}`;
+              break;
+            }
+            if (nv !== null) {
+              noAnswer = nv.failureNote ?? nv.cause ?? `${step.ref.method} gave no verdict`;
+              if (nv.transportError) stopAudits = true;
+              break;
+            }
+            if (step.verdict.outcome !== "pass") break;
+          }
+          result =
+            noAnswer !== undefined
+              ? { result: "inconclusive", cause: noAnswer }
+              : stoppedBy !== undefined
+                ? { result: "inconclusive", cause: stoppedBy }
+                : classifyBatchEndAudit(c.dropped, tests);
+        } catch (err) {
+          // Review m1: only an activation that failed without latching is "no answer"; anything else stops the run,
+          // as it does in the walk.
+          if (a.safety.isUnsafe || !(err instanceof ActivationFailure)) throw err;
+          result = { result: "inconclusive", cause: `the audit call failed: ${messageOf(err)}` };
+        }
+      }
+      a.store.recordPruneAudit({
+        runId: a.runId,
+        batchIndex: a.batchIndex,
+        mutantId: c.mutantId,
+        siteKey: c.siteKey,
+        kind: "batch-end",
+        result: { ...result, dropped: c.dropped },
+        tests: tests.map((t) => ({ ...t, reachedActive: t.reachedActive ?? null })),
+      });
+      a.emit({
+        type: "prune-audit",
+        mutantId: c.mutantId,
+        batchIndex: a.batchIndex,
+        audit: pruneAuditReport("batch-end", result),
+      });
+      // Latched (B1): no further call of any kind, not even the deactivation; the session's report quarantines.
+      if (a.safety.isUnsafe) return;
+      // Review S1: R198's abortSession stops the session, as it does in the walk, after the audit's record.
+      if (abortSession !== undefined)
+        throw new Error(
+          `the prune audit of ${c.mutantId} ended the session: ${abortSession} (R198, PR-671 §4)`,
+        );
+      if (result.result === "mismatch") {
+        a.onMismatch(c.mutantId, result);
+        break files;
+      }
+      if (result.result !== "inconclusive") {
+        conclusive = true;
+        break;
+      }
+      causes.push(`${c.mutantId}: ${result.cause}`);
+    }
+    if (!conclusive)
+      a.emit({
+        type: "warning",
+        code: "bc-reach-prune-audit-minimum-not-met",
+        message: `[lethal] bc-reach-prune-audit-minimum-not-met: ${file} in batch ${a.batchIndex} has pruned survivors but no conclusive audit (${causes.join("; ")}) (PR-671 §4)`,
+      });
+  }
+  if (activated && !a.safety.isUnsafe) await activateOnce(a.backend, a.safety, null);
 }
 
 /**
@@ -13387,6 +16889,14 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
   // raises a fast tier's budgets. It only ever raises a budget (`budgetOf` takes the max with the
   // baseline's duration); every kill is still judged against the budget its run was SENT.
   const measuredToday = new Map<string, { readonly ms: number; readonly byMutant: string }>();
+  // PR-599 (R1300): the prefetch share each mutant carries into its `costMs`, timed on the session's clock (monotonic;
+  // the `clockMs` seam in tests).
+  const prefetchShare = args.prefetchShareMs ?? new Map<string, number>();
+  const costNow = args.timeBudget?.now ?? monoNow;
+  const bcCapMs = isBcServer(args.backend.capabilities().kind)
+    ? bcBudgetCapMs(STOP_GRACE_MS)
+    : undefined;
+  const cappedTests = new Set<string>();
   const budgetOf = (ref: TestMethodRef): TestBudget => {
     const key = testKeyOf(ref);
     const baseline = args.baselineDuration.get(key) ?? args.fallbackTimeoutMs;
@@ -13398,7 +16908,18 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
         : today !== undefined && today.ms > baseline
           ? { kind: "confirm", confirmOf: today.byMutant, durationMs }
           : { kind: "baseline", durationMs };
-    return { ms: Math.max(2 * durationMs, args.minMutantBudgetMs), source };
+    const ms = Math.max(2 * durationMs, args.minMutantBudgetMs);
+    // R1296: on a BC server no call may outlive the OData operation limit; a longer budget is cut to fit, once said.
+    if (bcCapMs === undefined || ms <= bcCapMs) return { ms, source };
+    if (!cappedTests.has(key)) {
+      cappedTests.add(key);
+      args.emit({
+        type: "warning",
+        code: "bc-budget-capped",
+        message: `[lethal] bc-budget-capped: ${ref.codeunitName}.${ref.method}'s budget ${ms} ms (from ${durationMs} ms) is capped at ${bcCapMs} ms, so its call with the ${STOP_GRACE_MS} ms stop grace ends inside BC's OData operation limit (R1296). While the test itself takes more than half the cap, a mutant that runs it past ${bcCapMs} ms is timeout-unconfirmed (an error, not a kill: R516's 2x rule). Said once per test in each batch.`,
+      });
+    }
+    return { ms: bcCapMs, source };
   };
   const noteMeasured = (ref: TestMethodRef, ms: number, byMutant: string) => {
     // R516 I1: only where the in-run stop IS the budget. On al-runner `--server` a larger budget
@@ -13414,10 +16935,19 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
   const prefetch = args.skipPrefetch !== true ? args.backend.prefetchMutants : undefined;
   const windowAt = new Map<string, readonly MutantManifestEntry[]>();
   if (prefetch !== undefined) {
+    // PR-644: the TEST-ONLY window cap reaches the N = 1 path too, so a gate leg can force several windows here.
+    const testMethods = (
+      args.backend as { testWindowMethods?: () => number | undefined }
+    ).testWindowMethods?.();
     const windows = cutWindows(
       args.mutants,
       args.perMutantTests,
       costModelOf(args.backend, args.measuredDuration, args.fallbackTimeoutMs),
+      // PR-644 Amendment 1: a budget stop discards a whole window here, so under a budget a window is also time-capped.
+      windowCaps(
+        testMethods,
+        Number.isFinite(args.timeBudget?.seconds ?? Number.POSITIVE_INFINITY),
+      ),
     );
     for (const w of windows) windowAt.set(w[0]?.mutantId ?? "", w);
     // Nothing to window (no mutants): the one empty prefetch the whole-batch call made.
@@ -13467,10 +16997,25 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
   // PR-327 (c), R1174: a survivor whose ledger order crossed test codeunits is walked once more, in the
   // no-ledger order, by yielding the same mutant a second time. `ask` is set by the walk's end, `cur` is
   // live for the second yield only. The second walk's rows replace the first's: it is scored alone.
-  const rw: {
-    ask?: { readonly id: string; readonly order: TestMethodRef[] } | undefined;
-    cur?: { readonly id: string; readonly order: TestMethodRef[] } | undefined;
-  } = {};
+  // PR-599 (review 3): `prior` carries the first walk's call costs into the re-walk's `costMs` (its `durationMs` stays
+  // the re-walk's only, as before).
+  type RewalkPrior = { covering: number; warmReplay: number; reproduce: number; confirm: number };
+  type RewalkAsk = {
+    readonly id: string;
+    readonly order: TestMethodRef[];
+    readonly prior?: RewalkPrior;
+    /** PR-671: the first walk was pruned (it survived only its kept tests). */
+    readonly firstPruned?: true;
+    /** PR-671 §4 (review M2): the first walk was a picked audit; its result, judged before the re-walk replaced it. */
+    readonly firstAudit?: PruneAuditResult & {
+      readonly kind: "walk";
+      readonly dropped: readonly string[];
+    };
+    /** PR-671 §9 (step 4 review S1): the first walk's decided drop and the check that kept it, for the report. */
+    readonly firstDecision?: "E0" | "SUFFIX-C";
+    readonly firstNotStopped?: string;
+  };
+  const rw: { ask?: RewalkAsk | undefined; cur?: RewalkAsk | undefined } = {};
   const mutantEntries = function* () {
     for (const e of args.mutants.entries()) {
       yield e;
@@ -13482,6 +17027,270 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
       }
     }
   };
+  /** PR-606: a mutant's ordered covering refs as the prune plans them (frozen baseline durations and this run's budgets). */
+  const pruneMethodsOf = (ordered: readonly TestMethodRef[]) =>
+    ordered.map((ref) => ({
+      key: pruneTestKey(ref),
+      baselineMs: args.baselineDuration.get(testKeyOf(ref)) ?? args.fallbackTimeoutMs,
+      budgetMs: budgetOf(ref).ms,
+    }));
+  /** PR-653: whether a mutant's sequence may be replayed or lent (shadow: eligible with a reach line; plan and `on`: any). */
+  const shadowEligible = (m: MutantManifestEntry): boolean =>
+    ineligibleBecause(shadowMutantOf(m, args.coverageAttribution.get(m.mutantId))).length === 0 &&
+    m.bcReachLine !== null &&
+    m.bcReachLine !== undefined;
+  const reuseEligible = (m: MutantManifestEntry): boolean =>
+    args.prune?.settings.mode === "plan" || args.prune?.settings.mode === "on" || shadowEligible(m);
+  // PR-653 (spec §2.4): before the first mutant, list the batch's sequences, drop the age-capped, and audit a quarter of
+  // the hits as single live replays in their stored layout. With the knob off `reuseSetup` is absent: nothing runs.
+  const prune0 = args.prune;
+  if (prune0?.reuseSetup !== undefined) {
+    const { store: evidence, parts, run: reuseRun } = prune0.reuseSetup;
+    const sequences: ReuseSequence[] = [];
+    const owner = new Map<string, MutantManifestEntry>();
+    for (const m of args.mutants) {
+      const covering = args.perMutantTests.get(m.mutantId);
+      if (covering === undefined || covering.length === 0 || !reuseEligible(m)) continue;
+      const ordered = orderCoveringTests(
+        covering,
+        m,
+        args.killLedgerOff === true ? newKillLedger() : args.killLedger,
+        args.memberCountsByTest,
+      );
+      const methods = pruneMethodsOf(ordered);
+      const key = reuseKeyOf(
+        { parts },
+        methods.map((x) => x.key),
+      );
+      if (owner.has(key)) continue;
+      owner.set(key, m);
+      sequences.push({ refs: ordered, methods });
+    }
+    prune0.reuse = await reuseBatchStart({
+      store: evidence,
+      parts,
+      sequences,
+      batchOd: prune0.od,
+      settings: PRUNE_PLAN,
+      runId: args.runId,
+      now: args.nowIso,
+      runOff: reuseRun.off,
+      warn: (code, message) => args.emit({ type: "warning", code, message }),
+      audit: async (seq, entry) => {
+        const m = owner.get(
+          reuseKeyOf(
+            { parts },
+            seq.methods.map((x) => x.key),
+          ),
+        );
+        if (m === undefined) throw new Error("reuse audit: a sequence with no owner mutant");
+        const cache = new Map<string, ReplayRound>();
+        try {
+          const r = await replaySequence({
+            backend: fencedReplayBackend({
+              backend: args.backend,
+              safety: args.safety,
+              leaseSession,
+              emit: args.emit,
+              resyncOpSeq,
+              m,
+              controlVersion: prune0.controlVersion,
+              quarantineStore: args.quarantineStore,
+              resourceKey: args.resourceKey,
+              nowIso: args.nowIso,
+              stopHungSessions: args.stopHungSessions,
+              stop: () => budgetCutsWalk(args.timeBudget),
+            }),
+            store: { recordWarmReplay: () => {}, findWarmReplay: () => undefined },
+            cache,
+            runId: args.runId,
+            refs: seq.refs,
+            methods: seq.methods,
+            settings: PRUNE_PLAN,
+            od: new Set(entry.payload.od),
+            buildHash: prune0.buildHash,
+            server: prune0.server,
+            calls: entry.payload.calls,
+          });
+          const round = cache.get(r.key);
+          if (round === undefined) throw new Error("the audit replay left no round");
+          return round;
+        } catch (err) {
+          if (args.safety.isUnsafe || err instanceof ReplayAbortError) throw err;
+          return { verdict: { none: `the audit replay failed: ${messageOf(err)}` }, answers: [] };
+        }
+      },
+    });
+    // M1: a mismatch turns reuse off for the rest of the run, every later batch included.
+    if (!prune0.reuse.on) reuseRun.off = true;
+    // S4 (a): each audit's time, once per key, as a batch record the scorer reads (a row may not use that key).
+    for (const [key, auditMs] of prune0.reuse.auditMs)
+      try {
+        args.store.recordPruneShadow({
+          runId: args.runId,
+          mutantId: "",
+          siteKey: `${PRUNE_AUDIT_MARKER}|${key}`,
+          mode: PRUNE_AUDIT_MODE,
+          payload: { key, auditMs },
+        });
+      } catch (err) {
+        args.emit({
+          type: "warning",
+          code: "replay-reuse-audit-unrecorded",
+          message: `[lethal] replay-reuse-audit-unrecorded: the audit time of key ${key} was not recorded: ${messageOf(err)} (PR-653).`,
+        });
+      }
+  }
+  // PR-671 §2 "the decision", once per file before the batch's first mutant. A file that does not qualify runs as `plan`.
+  // cost(key) is `prunePlanKeyCost` of the key's reuse state in this batch (a key the batch does not know is a miss).
+  if (prune0?.settings.mode === "on") {
+    const storePath = prune0.settings.reuse?.storePath;
+    if (storePath === undefined) throw new Error("bc-reach-prune on: no evidence store path");
+    const qstore = new QualificationStore(storePath);
+    const parts = prune0.reuseSetup?.parts;
+    const reuse = prune0.reuse;
+    for (const m of args.mutants) {
+      const file = fileKeyOf(m);
+      if (args.perMutantTests.get(m.mutantId) === undefined || prune0.qualification.has(file))
+        continue;
+      const no = (why: string): QualificationDecision => ({ act: false, why });
+      const bytes = prune0.sources?.get(file);
+      let d: QualificationDecision;
+      if (parts === undefined || reuse === undefined) d = no("no reuse lineage for this batch");
+      else if (!reuse.on)
+        d = no("a reuse audit disagreed: the evidence store is not trusted this run");
+      else if (bytes === undefined) d = no("no source text for the file");
+      else {
+        d = decideQualification({
+          record: qstore.find(parts, file),
+          sourceSha256: sourceSha256Of(bytes),
+          nowIso: args.nowIso(),
+          maxAgeMs: REUSE_MAX_AGE_MS,
+          auditShareN: prune0.settings.auditN ?? PRUNE_AUDIT_DEFAULT_N,
+          keyCost: (key, ms) => prunePlanKeyCost(reuseKeyState(reuse, key), ms),
+        });
+      }
+      prune0.qualification.set(file, d);
+    }
+  }
+  // PR-671 §5: the run-wide flag lives on `reuseRun`, the one object every batch shares (`on` runs one lane).
+  const pruneRun = prune0?.reuseSetup?.run;
+  const NO_PRUNE_AFTER_MISMATCH = "a prune audit disagreed this run";
+  if (prune0 !== undefined && pruneRun?.pruneMismatch !== undefined)
+    for (const f of prune0.qualification.keys())
+      prune0.qualification.set(f, { act: false, why: NO_PRUNE_AFTER_MISMATCH });
+  // §9: the batch's decisions as they stand before its first mutant (a mismatch later in the batch is its own event).
+  if (prune0?.settings.mode === "on" && prune0.qualification.size > 0)
+    args.emit({
+      type: "prune-qualification",
+      batchIndex: args.batchIndex,
+      files: [...prune0.qualification].map(([file, d]) =>
+        d.act
+          ? { file, act: true, netMs: d.netMs }
+          : { file, act: false, why: d.why, ...(d.netMs !== undefined ? { netMs: d.netMs } : {}) },
+      ),
+    });
+  // The bucket UPDATE (only after the flag), and every file it touched, plus `alsoFile`, disqualified. Returns the rows.
+  const settlePruneUnchecked = (alsoFile?: string): string[] => {
+    const note = pruneRun?.pruneMismatch;
+    if (note === undefined || prune0 === undefined) return [];
+    const rows = args.store
+      .markPruneUnchecked(args.runId, note)
+      .map((f) => f.replaceAll("\\", "/"));
+    const storePath = prune0.settings.reuse?.storePath;
+    const parts = prune0.reuseSetup?.parts;
+    if (storePath === undefined || parts === undefined)
+      throw new Error(
+        "bc-reach-prune: a prune-audit mismatch with no evidence store — caller-contract violation",
+      );
+    const qstore = new QualificationStore(storePath);
+    // Review 3d S2: one file's failure does not skip the rest; every failure is named, then thrown.
+    const failed: string[] = [];
+    for (const file of new Set([...rows, ...(alsoFile !== undefined ? [alsoFile] : [])])) {
+      const bytes = prune0.sources?.get(file);
+      try {
+        if (bytes === undefined) throw new Error("no source text for the file");
+        qstore.disqualify(parts, file, sourceSha256Of(bytes), note, args.runId, args.nowIso());
+      } catch (err) {
+        failed.push(`${file}: ${messageOf(err)}`);
+      }
+    }
+    if (failed.length > 0)
+      throw new Error(
+        `bc-reach-prune: ${failed.length} file(s) could not be disqualified after a prune-audit mismatch (${failed.join("; ")}); a later run could prune them again (PR-671 §5)`,
+      );
+    return rows;
+  };
+  const onPruneMismatch = (
+    m: MutantManifestEntry,
+    kind: "walk" | "batch-end",
+    r: Extract<PruneAuditResult, { result: "mismatch" }>,
+  ): void => {
+    const setup = prune0?.reuseSetup;
+    if (prune0 === undefined || setup === undefined)
+      throw new Error(
+        "bc-reach-prune: a prune-audit mismatch with no reuse lineage — caller-contract violation",
+      );
+    const ev = { mutantId: m.mutantId, kind, check: r.check, test: r.test };
+    // Review 3d S2: in-memory state first (cannot fail), then the event (a failing write cannot hide it), then the
+    // bucket and the disqualification, and the evidence store's staling last.
+    const first = setup.run.pruneMismatch === undefined;
+    if (first) {
+      setup.run.pruneMismatch = pruneUncheckedNote(ev);
+      setup.run.off = true;
+      // Review 3d S1: reuse off in THIS batch too (`reuseLend` reads only `on`), as PR-653's own mismatch does.
+      if (prune0.reuse !== undefined) prune0.reuse.on = false;
+      for (const f of prune0.qualification.keys())
+        prune0.qualification.set(f, { act: false, why: NO_PRUNE_AFTER_MISMATCH });
+    }
+    args.emit({
+      type: "prune-audit-mismatch",
+      ...ev,
+      batchIndex: args.batchIndex,
+      ...(r.unconfirmed === true ? { unconfirmed: true as const } : {}),
+    });
+    let rows: string[] = [];
+    let settleError: unknown;
+    try {
+      rows = settlePruneUnchecked(fileKeyOf(m));
+    } catch (err) {
+      settleError = err;
+    }
+    if (first)
+      try {
+        setup.store.staleLineage(
+          setup.parts.server,
+          setup.parts.serverGeneration,
+          setup.parts.databaseId,
+        );
+      } catch (err) {
+        args.emit({
+          type: "warning",
+          code: "replay-reuse-stale-failed",
+          message: `[lethal] replay-reuse-stale-failed: the evidence lineage could not be marked stale after a prune-audit mismatch (${messageOf(err)}); this run lends nothing more, but a later run may lend from it (PR-671 §5)`,
+        });
+      }
+    if (settleError !== undefined) throw settleError;
+    const byFile = new Map<string, number>();
+    for (const f of rows) byFile.set(f, (byFile.get(f) ?? 0) + 1);
+    args.emit({
+      type: "warning",
+      code: "bc-reach-prune-audit-mismatch",
+      message: `[lethal] bc-reach-prune-audit-mismatch: the ${kind} audit of ${m.mutantId} found dropped test ${r.test} ${r.check === "dropped-failed" ? "failing" : "reaching the mutated line"}${r.unconfirmed === true ? " (unconfirmed: not a confirmed kill, possibly a flaky test)" : ""}. Pruning stopped for the run, replay reuse is off and its lineage stale; ${rows.length} pruned survivor(s) are now error / prune-unchecked${byFile.size > 0 ? ` (${[...byFile].map(([f, n]) => `${f}: ${n}`).join(", ")})` : ""}, and their files and ${fileKeyOf(m)} are disqualified. Re-run them (PR-671 §5).`,
+    });
+  };
+  // PR-671 §4: this batch's pruned survivors (first walks, committed), and the files with a conclusive walk audit.
+  const prunedSurvivors: {
+    readonly file: string;
+    readonly label: string;
+    readonly m: MutantManifestEntry;
+    readonly mutantId: string;
+    readonly siteKey: string;
+    readonly ordered: readonly TestMethodRef[];
+    readonly calls: readonly (readonly number[])[];
+    readonly dropped: readonly string[];
+  }[] = [];
+  const auditedFiles = new Set<string>();
   mutantLoop: for (const [at, m] of mutantEntries()) {
     if (rw.cur === undefined) flushTiming(); // a re-walk adds to the same unit's timing
     // R766 (b): the queue closed (a latch or a stop elsewhere) or the session latched unsafe: take no more.
@@ -13493,13 +17302,16 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
     if (win !== undefined && prefetch !== undefined && rw.cur === undefined) {
       const clock = args.timeBudget;
       const prefetchT0 = performance.now();
-      await prefetch.call(args.backend, prefetchPlans({ ...args, mutants: win }), {
+      const winPlans = prefetchPlans({ ...args, mutants: win });
+      const shareT0 = costNow();
+      await prefetch.call(args.backend, winPlans, {
         // R955: no clamp for a session with no `--time-budget` (its clock is only a signal latch).
         ...(clock !== undefined && Number.isFinite(clock.seconds)
           ? { remainingMs: () => clock.remainingMs() }
           : {}),
         ...(firstWindow ? { batchPlans: prefetchPlans(args) } : {}),
       });
+      chargePrefetch(prefetchShare, winPlans, costNow() - shareT0); // PR-599
       firstWindow = false;
       if (timings !== undefined) {
         timings.window += 1;
@@ -13674,6 +17486,31 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
     // this used to be written to alongside, which nothing ever read.
     let permissionRefusedTest: string | undefined;
     let spent = 0;
+    // PR-599 (R1300): the calls `spent` leaves out, timed where they are made (monotonic: a suspend is outside).
+    const extraMs = { warmReplay: 0, reproduce: 0, confirm: 0 };
+    const timedAs = async <T>(role: keyof typeof extraMs, run: () => Promise<T>): Promise<T> => {
+      const t0 = costNow();
+      try {
+        return await run();
+      } finally {
+        extraMs[role] += costNow() - t0;
+      }
+    };
+    // PR-599: this mutant's `costMs`, the first walk's added on a re-walk (review 3). Review 1: a mutant that got a
+    // prefetch share was answered from that prefetch (al-runner-v3), so its covering rows' time is already inside
+    // `prefetch`: `covering` is 0 there, never counted twice. (A mutant served partly from a prefetch and partly live
+    // loses its live part from `covering`; named, rare.) `durationMs` is unchanged.
+    const costOf = (coveringMs: number): MutantCostMs => {
+      const prefetch = Math.round(prefetchShare.get(m.mutantId) ?? 0);
+      const prior = rw.cur?.id === m.mutantId ? rw.cur.prior : undefined;
+      return {
+        covering: (prefetch > 0 ? 0 : coveringMs) + (prior?.covering ?? 0),
+        warmReplay: Math.round(extraMs.warmReplay + (prior?.warmReplay ?? 0)),
+        reproduce: Math.round(extraMs.reproduce + (prior?.reproduce ?? 0)),
+        confirm: Math.round(extraMs.confirm + (prior?.confirm ?? 0)),
+        prefetch,
+      };
+    };
     const chargedWalls = new Set<string>(); // R963: the calls whose wall is already charged (rows with no own time)
     // Whether any instrumented guard fired during this mutant's runs — see
     // `MutantOutcome.guardObserved`. Left undefined on a backend that never attests.
@@ -13691,6 +17528,8 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
       ref: TestMethodRef;
       outcome: TestVerdict["outcome"];
       durationMs: number;
+      /** PR-589 (R1293): wall clock when the call that gave this row returned. */
+      endWallMs?: number;
       ownDurationMs?: number;
       failureMessage: string | undefined;
       opKind?: "single" | "many";
@@ -13707,18 +17546,228 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
     // R197: tests that already killed in this procedure first, then the narrowest, then the
     // fastest. A cost heuristic only; see test-order.ts for the measurement behind it.
     const ordered =
-      rw.cur?.order ?? orderCoveringTests(covering, m, args.killLedger, args.memberCountsByTest);
+      rw.cur?.order ??
+      orderCoveringTests(
+        covering,
+        m,
+        args.killLedgerOff === true ? newKillLedger() : args.killLedger, // PR-472
+        args.memberCountsByTest,
+      );
     // R586 (F5): a backend that runs a whole test codeunit per call learns every covering ref's
     // budget up front, so one call can be sent the largest of them.
     args.backend.useCoveringBudgets?.(
       m.mutantId,
       ordered.map((ref) => ({ ref, budgetMs: budgetOf(ref).ms })),
     );
+    // PR-606: in shadow, the warm replay of the FULL ordered S (frozen baseline durations), unmutated, before the
+    // mutant's first covering call; then its planned calls. The walk follows the plan until it leaves it. PR-646: the
+    // plan comes AFTER the replay, with the `od` its final round was planned with, so walk and evidence share a layout;
+    // a mutant with no replay is planned with the batch's `od` as it stands (spec §2).
+    let plan: PlanState | undefined;
+    // PR-671 (`on`): this mutant's file qualification; the acting walk runs only for a qualified file's FIRST walk (a
+    // R1174 re-walk is never pruned). Anything else in `on` runs as `plan`.
+    const pruneQual =
+      args.prune?.settings.mode === "on" ? args.prune.qualification.get(fileKeyOf(m)) : undefined;
+    const acting = pruneQual?.act === true && rw.cur === undefined;
+    // Whether this mutant runs the shadow's replay-and-decide path (`shadow`, or an acting mutant in `on`).
+    const decides = args.prune?.settings.mode === "shadow" || acting;
+    // The decided drop, set below for an acting mutant: where the stop sits and what it drops.
+    let actStop:
+      | { readonly stopNext: number; readonly dropped: readonly string[]; readonly label: string }
+      | undefined;
+    // Both are set inside `pruneStop` (a closure), so they are typed by assertion: TS would narrow a bare `let` to undefined.
+    let pruneNotStopped = undefined as string | undefined; // the first check that kept the decided stop from happening
+    let pruneAuditWalk = undefined as { readonly dropped: readonly string[] } | undefined; // §4: a picked audit
+    let pruneDecision: "E0" | "SUFFIX-C" | undefined; // §9: the first walk's decided drop, for the report
+    const pruneSiteKey = [
+      m.file.replaceAll("\\", "/"),
+      m.startLine,
+      m.operatorName,
+      m.startIndex,
+      m.endIndex,
+    ].join("|");
+    let prunedStop = undefined as
+      | { readonly dropped: readonly string[]; readonly label: string }
+      | undefined;
+    let pruneNonPass = false; // some step of this walk was not a `pass`
+    let pruneMethods: { key: string; baselineMs: number; budgetMs: number }[] = [];
+    let pruneWarm: PruneReplay | undefined;
+    let pruneOd: ReadonlySet<string> = new Set();
+    const pruneSteps: WalkStep[] = [];
+    // PR-653: a stored layout lent to this mutant's sequence (spec §2.2); it replaces the replay and `planCalls`.
+    let lentCalls: readonly (readonly number[])[] | undefined;
+    if (args.prune !== undefined) {
+      pruneMethods = pruneMethodsOf(ordered);
+      pruneOd = new Set(args.prune.od);
+      // R1289 item 3: every walk that does not decide (a file that does not act, and an R1174 re-walk, review finding
+      // 2) walks as a `plan` run would: planned with, and lent against, the `od` a `plan` run has (`planOd`), never one
+      // an acting file's replay grew. In `plan` mode the two sets are equal. After a §5 mismatch turns reuse off, the
+      // run lends no more while a `plan` run would, so from then on this is no longer exact (review finding 3).
+      const asPlan = !decides;
+      if (asPlan) pruneOd = new Set(args.prune.planOd);
+      const judge = asPlan ? args.prune.planOd : undefined;
+      const shadowM = shadowMutantOf(m, args.coverageAttribution.get(m.mutantId));
+      const reuse = args.prune.reuse;
+      const reuseKey =
+        reuse !== undefined && reuseEligible(m)
+          ? reuseKeyOf(
+              reuse,
+              pruneMethods.map((x) => x.key),
+            )
+          : undefined;
+      // Judged before either merge, as a `plan` run judges this mutant's lend.
+      const planLent =
+        reuse !== undefined && reuseKey !== undefined
+          ? planRunLend(reuse, reuseKey, pruneMethods, args.prune.planOd)
+          : undefined;
+      const lent: ReuseLend | undefined =
+        reuse !== undefined && reuseKey !== undefined
+          ? reuseLend(reuse, reuseKey, pruneMethods, args.prune.od, judge)
+          : undefined;
+      if (planLent !== undefined)
+        for (const t of planLent.entry.payload.od) args.prune.planOd.add(t);
+      if (lent !== undefined && reuse !== undefined && reuseKey !== undefined) {
+        lentCalls = lent.entry.payload.calls;
+        pruneOd = new Set(lent.entry.payload.od);
+        for (const t of lent.entry.payload.od)
+          if (!args.prune.odFoundBy.has(t))
+            args.prune.odFoundBy.set(t, `reuse:run-${lent.entry.recordedRun}`);
+        pruneWarm = {
+          warm: !decides
+            ? { kind: "none", why: "plan mode: no replay" }
+            : { kind: "one", verdict: lent.round.verdict },
+          key: reuseKey,
+          keys: [],
+          replans: 0,
+          odAdded: [],
+          ms: 0,
+          checkedLines: lent.entry.payload.checkedLines,
+          reuse: reuseRowOf(reuse, reuseKey, lent),
+        };
+      } else if (
+        decides &&
+        ineligibleBecause(shadowM).length === 0 &&
+        m.bcReachLine !== null &&
+        m.bcReachLine !== undefined
+      ) {
+        const replayed = await pruneReplay({
+          prune: args.prune,
+          fenced: fencedReplayBackend({
+            backend: args.backend,
+            safety: args.safety,
+            leaseSession,
+            emit: args.emit,
+            resyncOpSeq,
+            m,
+            controlVersion: args.prune.controlVersion,
+            quarantineStore: args.quarantineStore,
+            resourceKey: args.resourceKey,
+            nowIso: args.nowIso,
+            stopHungSessions: args.stopHungSessions,
+            stop: () => budgetCutsWalk(args.timeBudget),
+          }),
+          safety: args.safety,
+          store: args.store,
+          runId: args.runId,
+          refs: ordered,
+          methods: pruneMethods,
+        });
+        pruneWarm =
+          reuse !== undefined && reuseKey !== undefined
+            ? { ...replayed, reuse: reuseRowOf(reuse, reuseKey) }
+            : replayed;
+        pruneOd = replayed.od;
+        for (const t of replayed.odAdded)
+          if (!args.prune.odFoundBy.has(t)) args.prune.odFoundBy.set(t, m.mutantId);
+        // PR-653 (spec §2.3): only an AGREED double replay (both gave evidence, no disagreement) is queued for the store.
+        if (reuse !== undefined && reuseKey !== undefined && replayed.warm.kind === "two") {
+          const { first, second } = replayed.warm;
+          const round = replayed.key !== undefined ? args.prune.first.get(replayed.key) : undefined;
+          if (
+            round !== undefined &&
+            !("none" in first) &&
+            !("none" in second) &&
+            replaysDisagree(first, second, args.prune.reachLines) === undefined
+          )
+            reuseNote(reuse, {
+              tests: pruneMethods.map((x) => x.key),
+              calls: planCalls(pruneMethods, PRUNE_PLAN, replayed.od),
+              od: [...replayed.od],
+              round: serializeRound(round),
+              checkedLines: args.prune.reachLines,
+            });
+        }
+        // The replay ran with no mutant active: activate this one again before its first covering call.
+        await activateOnce(args.backend, args.safety, m.mutantId);
+      } else if (reuse !== undefined && reuseKey !== undefined && !decides) {
+        pruneWarm = {
+          warm: { kind: "none", why: "plan mode: no replay" },
+          key: reuseKey,
+          keys: [],
+          replans: 0,
+          odAdded: [],
+          ms: 0,
+          reuse: reuseRowOf(reuse, reuseKey),
+        };
+      }
+      const planned: PlanState = {
+        calls: lentCalls ?? planCalls(pruneMethods, PRUNE_PLAN, pruneOd),
+        next: 0,
+        offPlan: undefined,
+      };
+      plan = planned;
+      // PR-671 §3 steps 2-3: decide from the evidence with SUFFIX-C; the walker still gets the FULL S and full plan.
+      if (acting) {
+        const pb = args.prune;
+        const tests = pruneMethods.map((x) => x.key);
+        const dec = decideShadow({
+          mutant: shadowM,
+          tests,
+          warm: warmEvidence(
+            pruneWarm?.warm ?? {
+              kind: "none",
+              why: "no replay (ineligible, or a null bcReachLine)",
+            },
+            pb.reachLines,
+          ),
+          cold: (t) => pb.cold.get(t),
+          deviated: undefined,
+          od: pruneOd,
+          ...(pruneWarm?.checkedLines !== undefined
+            ? { checkedLines: new Set(pruneWarm.checkedLines) }
+            : {}),
+        });
+        const c = suffixByCall(dec, planned.calls);
+        if (c.droppedC.length > 0) {
+          pruneDecision = c.decisionC === "E0" ? "E0" : "SUFFIX-C";
+          // E0 stops before the first call; SUFFIX-C after the call of the last kept test r.
+          const r = dec.pairs.length - dec.dropped.length - 1;
+          const stopNext =
+            c.decisionC === "E0" ? 0 : planned.calls.findIndex((call) => call.includes(r)) + 1;
+          const tail = planned.calls.slice(stopNext).flatMap((call) =>
+            call.flatMap((i) => {
+              const t = tests[i];
+              return t === undefined ? [] : [t];
+            }),
+          );
+          const label = c.decisionC === "E0" ? "e0" : `suffix ${c.droppedC.length}`;
+          if (
+            tail.length === c.droppedC.length &&
+            c.droppedC.every((t) => tail.includes(t)) &&
+            (c.decisionC === "E0" || stopNext > 0)
+          )
+            actStop = { stopNext, dropped: c.droppedC, label };
+          else pruneNotStopped = "the dropped tests are not whole planned calls";
+        }
+      }
+    }
     // R198: every method a call REPORTED as run with a mapped pass/fail result. A survivor stands
     // only if this equals the covering set (checked after the loop): a chunking bug that skipped a
     // test must not manufacture a survivor. On the sequential path it is trivially complete.
     const attempted = new Set<string>();
     const ranRefs: TestMethodRef[] = []; // R926: the covering tests that ran, in run order
+    // PR-570 (R1285): the passes' `readerNote`s (v3), written into the row's note only if it SURVIVES.
+    const readerNotes: string[] = [];
     // PR-51 (R1057): a timeout step is HELD, not scored, and the walk goes on. A later test that
     // fails, confirmed and reproduced, makes the mutant `killed`; otherwise the held step is replayed
     // through the timeout path below, unchanged, with the mutant-level fields as they were when it
@@ -13759,10 +17808,7 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
     // signal came too) ran out between two covering steps. The mutant is dropped unrecorded; see the exit
     // right after the `for await`.
     let budgetCut = false;
-    const clockSpent = (): boolean =>
-      args.timeBudget?.exhausted === true &&
-      args.timeBudget.memory === undefined &&
-      (args.timeBudget.churn === undefined || args.timeBudget.signalled);
+    const clockSpent = (): boolean => budgetCutsWalk(args.timeBudget);
     // PR-81 (R1066): the mutant-level fields now; one copy per step start and one per held error.
     type WalkSnap = HeldTimeout["snap"];
     const snapNow = (): WalkSnap => ({
@@ -13803,7 +17849,72 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
     let heldRounds = 0;
     let errNoted = false; // the held error is already named in the note
     let errNote: string | undefined;
-    const walker = coveringRuns({
+    // PR-538 (R1273): tests whose warm replay showed a batch-only failure, queued to run once more alone (a single
+    // call, a fresh session) before the next batched chunk; `aloneRechecked` names each one queued, for the row's mark.
+    const aloneQueue: TestMethodRef[] = [];
+    const aloneRechecked: string[] = [];
+    // PR-671 §3 step 4: the walker asks this before each round. It is true (the walk drops every call not yet sent)
+    // only at the stop point, with every check holding; the first failing check is named for the row's note. A walk
+    // that fails one simply goes on, so it IS the unpruned walk.
+    const pruneStop = (): boolean => {
+      const stop = actStop;
+      const p = plan;
+      if (stop === undefined || p === undefined || rw.cur !== undefined) return false;
+      // §4: an audited walk skipped its stop on purpose; a later step must not name a check that "kept" it.
+      if (pruneAuditWalk !== undefined) return false;
+      if (p.offPlan !== undefined) {
+        pruneNotStopped ??= "off-plan";
+        return false;
+      }
+      if (p.next !== stop.stopNext) return false;
+      // PR-671 §3 step 6 (PR-577 r2 S5): an E0 stop sends no covered call, so it stands only once the batch has an
+      // attested covered run (§G). Before that, the E0 mutant runs unpruned and earns it; a SUFFIX-C walk sends its
+      // kept calls, which attest by themselves.
+      if (stop.label === "e0" && !args.attestation.clean) {
+        pruneNotStopped ??= "e0-unattested";
+        return false;
+      }
+      const fail = pruneStopFailure({
+        held: held !== undefined || heldErr !== undefined,
+        notReproduced: notReproduced !== undefined,
+        refusedPending: refusedPending !== undefined,
+        skipped: skip.size > 0,
+        aloneQueued: aloneQueue.length > 0,
+        walkClosed,
+        survived: verdict === "survived",
+        nonPass: pruneNonPass,
+        layout: layoutDeviation(pruneSteps) !== undefined,
+        capEdge: () => {
+          const budget = new Map(pruneMethods.map((x) => [x.key, x.budgetMs]));
+          const edge = capEdge({
+            decision: {
+              eligible: true,
+              ineligible: [],
+              pairs: [],
+              decision: stop.label === "e0" ? "E0" : "SUFFIX",
+              dropped: stop.dropped,
+            },
+            tests: pruneMethods.map((x) => x.key),
+            calls: p.calls,
+            steps: pruneSteps,
+            budgetMs: (t) => budget.get(t) ?? Number.POSITIVE_INFINITY,
+          });
+          return edge === "fires" || edge === "unobservable";
+        },
+      });
+      if (fail !== undefined) {
+        pruneNotStopped ??= fail;
+        return false;
+      }
+      // PR-671 §4: a picked pruned survivor is audited by simply not stopping: the walk IS the unpruned walk.
+      if (pruneAuditPicked(pruneSiteKey, args.prune?.settings.auditN ?? PRUNE_AUDIT_DEFAULT_N)) {
+        pruneAuditWalk ??= { dropped: stop.dropped };
+        return false;
+      }
+      prunedStop = { dropped: stop.dropped, label: stop.label };
+      return true;
+    };
+    const walkerArgs = {
       backend: args.backend,
       safety: args.safety,
       ordered,
@@ -13814,12 +17925,15 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
       group: args.groupRuns,
       mutantId: m.mutantId,
       skip,
+      ...(plan !== undefined ? { plan } : {}),
+      ...(actStop !== undefined ? { stopWhen: pruneStop } : {}),
       beforeRun: async () => {
         if (!needsReactivate) return;
         needsReactivate = false;
         await activateOnce(args.backend, args.safety, m.mutantId);
       },
-    });
+    };
+    const walker = coveringRuns(walkerArgs);
     const feed = async function* (): AsyncGenerator<CoveringStep, void, undefined> {
       if (replayStep !== undefined) {
         const again = replayStep;
@@ -13831,6 +17945,13 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
         if (!replaying && clockSpent()) {
           budgetCut = true;
           return;
+        }
+        // PR-538: a queued alone re-run goes first, so the test is decided at its own place in the order.
+        const alone = aloneQueue.shift();
+        if (alone !== undefined) {
+          await walkerArgs.beforeRun();
+          yield await singleStep(walkerArgs, alone, budgetOf(alone));
+          continue;
         }
         // PR-81 (L1): the re-activation is sent by `beforeRun`, inside this pull, so it comes after
         // the clock check above and only when a covering test is really about to run.
@@ -13871,6 +17992,7 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
             ref,
             outcome: v.outcome,
             durationMs: v.durationMs,
+            endWallMs: Date.now(), // PR-589: when the call returned (the suspend log's window)
             ...(v.measuredDurationMs !== undefined ? { ownDurationMs: v.measuredDurationMs } : {}),
             failureMessage: v.failureMessage,
             opKind: step.opKind,
@@ -13881,6 +18003,23 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
             attempted.add(testKeyOf(ref));
             ranRefs.push(ref);
           }
+          if (v.outcome !== "pass") pruneNonPass = true;
+          if (plan !== undefined)
+            pruneSteps.push({
+              test: pruneTestKey(ref),
+              planCall: step.planCall,
+              sessionId: v.sessionId,
+              retried,
+              ownMs: v.measuredDurationMs,
+              callElapsedMs: step.callElapsedMs,
+              reachedActive: v.reachedActive,
+            });
+          if (
+            v.outcome === "pass" &&
+            v.readerNote !== undefined &&
+            !readerNotes.includes(v.readerNote)
+          )
+            readerNotes.push(v.readerNote);
           // R934: the test's own time where the backend measured it. On al-runner `durationMs` is the whole
           // call's (the whole request on serve), so summing it per covering test multiplied it. A row with
           // no own figure is charged its call's wall ONCE per call, not once per row (R963).
@@ -13930,15 +18069,17 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
         }
         const reproduce = async (): Promise<ReproDecision | undefined> => {
           if (args.backend.killsMustReproduce !== true) return undefined;
-          const r = await reproduceKill({
-            args,
-            m,
-            step,
-            leaseSession,
-            resyncOpSeq,
-            testResultBuffer,
-            ...(aloneKill ? { alone: true as const } : {}),
-          });
+          const r = await timedAs("reproduce", () =>
+            reproduceKill({
+              args,
+              m,
+              step,
+              leaseSession,
+              resyncOpSeq,
+              testResultBuffer,
+              ...(aloneKill ? { alone: true as const } : {}),
+            }),
+          );
           stepDeactivated = false; // reproduceKill re-activates the mutant first
           return r;
         };
@@ -13953,6 +18094,32 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
           failureNote = r.failureNote;
           if (r.transportError) transportErrorRef = ref;
           return false;
+        };
+        // PR-600 (R1301): a warm kill whose replay or reproduction stopped at the server's headroom cap confirmed
+        // nothing either way. Its killer goes to PR-538's alone re-run next, where the position-1 path decides it
+        // (a cold, unmutated alone confirm, then an alone reproduction). The capped ending is held like R577's
+        // `kill-not-reproduced`: if no test kills the mutant after it, the mutant is that error, never `survived`.
+        // `true`: the covering loop goes on. Fail kills only: the op stopped at the failure, as PR-538 relies on.
+        // After a capped reproduction the mutant is still active and no pair is pending, so the drop and the
+        // re-activation cost one spare activate there; kept on purpose, so both paths share one helper.
+        const queueCappedAlone = (d: {
+          readonly capped?: true;
+          readonly cause: MutantErrorCause | undefined;
+          readonly failureNote: string;
+        }): boolean => {
+          if (d.capped !== true || replaying || aloneRechecked.includes(qualifiedTestName(ref)))
+            return false;
+          aloneQueue.push(ref);
+          aloneRechecked.push(qualifiedTestName(ref));
+          args.backend.dropPendingPair?.(m.mutantId);
+          needsReactivate = true;
+          notReproduced ??= {
+            kind: "error",
+            cause: d.cause,
+            failureNote: `${d.failureNote}; ${CAPPED_ALONE_NOTE}`,
+            transportError: false,
+          };
+          return true;
         };
         // R639: v3's refusal that follows a timeout in the same call is a cascade of that stop. The
         // next covering test's row is one it would get were it first in the order, so the loop goes
@@ -13990,14 +18157,16 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
             isRunMutantFoundNone(v.failureMessage)
           ) {
             stepDeactivated = true;
-            const d = await confirmFoundNone({
-              args,
-              m,
-              step,
-              leaseSession,
-              resyncOpSeq,
-              testResultBuffer,
-            });
+            const d = await timedAs("confirm", () =>
+              confirmFoundNone({
+                args,
+                m,
+                step,
+                leaseSession,
+                resyncOpSeq,
+                testResultBuffer,
+              }),
+            );
             if (d.kind === "confirmed") {
               skip.add(ref.codeunitId);
               discoveryFailed.push(ref);
@@ -14081,14 +18250,17 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
         if (v.outcome === "timeout") {
           if (step.groupPosition > 1) {
             stepDeactivated = true;
-            const warm = await confirmWarm({
-              args,
-              m,
-              step,
-              leaseSession,
-              resyncOpSeq,
-              testResultBuffer,
-            });
+            const warm = await timedAs("warmReplay", () =>
+              confirmWarm({
+                args,
+                m,
+                step,
+                leaseSession,
+                resyncOpSeq,
+                testResultBuffer,
+                ...(args.warmReplayCache !== undefined ? { cache: args.warmReplayCache } : {}),
+              }),
+            );
             if (warm.kind === "confirmed") {
               // PR-43: always reproduced here; the warm replay has no unmutated confirm of this
               // test's own time, so the v3-cpu-stop skip (cold site below) cannot apply.
@@ -14122,18 +18294,21 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
           // R206 §2.2: a kill at group position k > 1 was measured WARM. Confirm it by replaying
           // methods 1..k of the SAME call unmutated, in another fresh session.
           stepDeactivated = true;
-          const warm = await confirmWarm({
-            args,
-            m,
-            step,
-            leaseSession,
-            resyncOpSeq,
-            testResultBuffer,
-          });
+          const warm = await timedAs("warmReplay", () =>
+            confirmWarm({
+              args,
+              m,
+              step,
+              leaseSession,
+              resyncOpSeq,
+              testResultBuffer,
+              ...(args.warmReplayCache !== undefined ? { cache: args.warmReplayCache } : {}),
+            }),
+          );
           if (warm.kind === "confirmed") {
             const repro = await reproduce();
             if (repro?.kind === "error") {
-              if (notKilled(repro)) continue;
+              if (queueCappedAlone(repro) || notKilled(repro)) continue;
               break;
             }
             reproduction = repro?.reproduction;
@@ -14144,6 +18319,24 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
             killingTestFailure = v.failureMessage;
             killPosition = warm.killPosition;
             if (rw.cur === undefined) recordKill(args.killLedger, m, ref);
+          } else if (
+            warm.cause === "unstable" &&
+            !replaying &&
+            !aloneRechecked.includes(qualifiedTestName(ref))
+          ) {
+            // PR-538 (R1273): the killer fails unmutated only in the batched replay, so the failure may be state an
+            // earlier method of the op left in the shared session. Run it once more alone, under the mutant, next;
+            // the position-1 path decides it (its cold confirm is the alone baseline). The confirm left the mutant
+            // inactive, so the alone step re-activates it first, after dropping any pending pair as the held path
+            // does. "Next" is before the walker's next step, which is the next batched call: the op stopped at
+            // this failure, so nothing of it is left behind the alone step.
+            aloneQueue.push(ref);
+            aloneRechecked.push(qualifiedTestName(ref));
+            args.backend.dropPendingPair?.(m.mutantId);
+            needsReactivate = true;
+            continue;
+          } else if (queueCappedAlone(warm)) {
+            continue;
           } else {
             verdict = "error";
             cause = warm.cause;
@@ -14173,7 +18366,10 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
             args.backend.sendKillPair !== undefined
           ) {
             args.safety.assertSafe(`sendKillPair(${m.mutantId})`);
-            await args.backend.sendKillPair(m.mutantId, ref);
+            // PR-599 (review 2): the pair request runs the unmutated confirm and the reproduction at once; the reads
+            // after it are near 0 ms, so its wall is charged here, as the confirm's.
+            const sendKillPair = args.backend.sendKillPair.bind(args.backend);
+            await timedAs("confirm", () => sendKillPair(m.mutantId, ref));
           }
           if (aloneKill) {
             // PR-55: one event per alone confirm, so a measured diff can attribute a moved verdict.
@@ -14184,29 +18380,32 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
             });
           }
           stepDeactivated = true;
-          await activateOnce(args.backend, args.safety, null);
           // Layer 5C-B2: `runFenced` here too — the confirm rerun earns the same single fresh
           // attempt after a proven-complete lost ack, so an intermittent unreadable answer during
           // confirmation costs a kill verdict no more than it costs a covering run's.
+          // PR-599: timed with its activation, as the cold confirm's cost (R516).
           const {
             verdict: confirmRaw,
             lostAck: confirmLostAck,
             retried: confirmRetried,
             retryAfter: confirmRetryAfter,
             original: confirmOriginal,
-          } = await runFenced(
-            args.backend,
-            args.safety,
-            ref,
-            {
-              coverage: "none",
-              timeoutMs: confirmMs,
-              ...(aloneKill ? { alone: true as const } : {}),
-            },
-            leaseSession,
-            args.emit,
-            resyncOpSeq,
-          );
+          } = await timedAs("confirm", async () => {
+            await activateOnce(args.backend, args.safety, null);
+            return runFenced(
+              args.backend,
+              args.safety,
+              ref,
+              {
+                coverage: "none",
+                timeoutMs: confirmMs,
+                ...(aloneKill ? { alone: true as const } : {}),
+              },
+              leaseSession,
+              args.emit,
+              resyncOpSeq,
+            );
+          });
           // R658 (D6): our stop's `op-stopped` and `stopped-after-completion` on the confirm are the
           // timeout they are, so they reach `confirm-stopped` below, never a lease branch.
           const confirm = ownStopAsTimeout(confirmRaw);
@@ -14534,9 +18733,17 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
         // the replaced one is only named, as any later held error is.
         const eligible = (s: WalkSnap): boolean =>
           withheldKillOf(s.verdict, s.cause, s.failureNote) !== undefined;
+        // PR-545 (amendments 1, 2): the order kept is a withheld-eligible error (PR-341), then the cap's row (it names
+        // the cause), then any other held error, whatever the walk order. The mutant stays an error; a real kill
+        // still ends the walk.
+        const isCap = (s: WalkSnap): boolean =>
+          s.failureNote?.startsWith(V3_MUTANT_CHURN_CAP_CAUSE) === true;
         const snap = snapNow();
         if (heldErr === undefined) heldErr = { test: name, snap };
-        else if (!eligible(heldErr.snap) && eligible(snap)) {
+        else if (
+          (eligible(snap) && !eligible(heldErr.snap)) ||
+          (isCap(snap) && !isCap(heldErr.snap) && !eligible(heldErr.snap))
+        ) {
           // The replaced error ran BEFORE the kept one: named as earlier, and the "after" list restarts here.
           notedErr.push(heldErr.test);
           earlierErr.push(heldErr.test);
@@ -14682,24 +18889,44 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
       const skippedKeys = new Set(
         ordered.filter((ref) => skip.has(ref.codeunitId)).map((ref) => testKeyOf(ref)),
       );
-      const wanted = new Set(
-        ordered.map((ref) => testKeyOf(ref)).filter((k) => !skippedKeys.has(k)),
-      );
-      const missing = [...wanted].filter((k) => !attempted.has(k));
-      const counted = [...attempted].filter((k) => !skippedKeys.has(k)).length;
-      if (missing.length > 0 || counted !== wanted.size) {
+      // PR-671 §3: a pruned survivor is wanted against the full S minus exactly the tests its walk dropped.
+      const prunedSet = new Set(prunedStop?.dropped ?? []);
+      const gap = attemptedSetGap({
+        ordered: ordered.map((ref) => testKeyOf(ref)),
+        skipped: skippedKeys,
+        pruned: new Set(
+          ordered.filter((ref) => prunedSet.has(pruneTestKey(ref))).map((ref) => testKeyOf(ref)),
+        ),
+        attempted,
+      });
+      if (gap.incomplete) {
         verdict = "error";
         cause = "group-coverage-incomplete";
-        failureNote = `group-coverage-incomplete: every call answered and every returned method passed, but ${missing.length} of ${wanted.size} covering test(s) were never attempted (${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", …" : ""}) — not a survivor (R198)`;
+        failureNote = `group-coverage-incomplete: every call answered and every returned method passed, but ${gap.missing.length} of ${gap.wanted} covering test(s) were never attempted (${gap.missing.slice(0, 5).join(", ")}${gap.missing.length > 5 ? ", …" : ""}) — not a survivor (R198)`;
       } else if (blanked !== undefined) {
         verdict = "error";
         cause = "test-discovery-failed";
-        failureNote = `test-discovery-failed: ${blanked}; ${wanted.size > 0 ? `the other ${wanted.size} covering test(s) ran and none killed it` : "no other test covers it"}, so this is not a survivor (R688)`;
+        failureNote = `test-discovery-failed: ${blanked}; ${gap.wanted > 0 ? `the other ${gap.wanted} covering test(s) ran and none killed it` : "no other test covers it"}, so this is not a survivor (R688)`;
       }
     } else if (blanked !== undefined && (verdict === "killed" || verdict === "timeout-killed")) {
       // Q6: a kill elsewhere stands, and says which tests did not run against the mutant.
       failureNote = failureNote !== undefined ? `${failureNote} ${blanked}` : blanked;
     }
+    // PR-671 §4: this walk's own audit, when the hash picked it (a re-walk's is carried in `rw.cur.firstAudit`).
+    const walkAudit = () =>
+      pruneAuditWalk === undefined || rw.cur !== undefined
+        ? undefined
+        : {
+            kind: "walk" as const,
+            dropped: pruneAuditWalk.dropped,
+            ...classifyPruneAudit({
+              verdict,
+              cause,
+              killer: killingTestRef !== undefined ? pruneTestKey(killingTestRef) : undefined,
+              dropped: pruneAuditWalk.dropped,
+              steps: pruneSteps,
+            }),
+          };
     // PR-327 (c), R1174: a survivor in a ledger order that put one test codeunit ahead of another is
     // walked once more in the no-ledger order, bcdev only (a session carries state across codeunits).
     // al-runner-v3 never re-walks: every covering codeunit is a fresh entry there (PR-298 O1), so the
@@ -14716,14 +18943,151 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
       // only; the unit timing spans both walks.
       const noLedger = orderCoveringTests(covering, m, newKillLedger(), args.memberCountsByTest);
       if (ledgerCrossedCodeunits(ordered, noLedger)) {
-        rw.ask = { id: m.mutantId, order: noLedger };
+        // PR-599 (review 3): the first walk's calls, carried into the re-walk's `costMs`.
+        rw.ask = {
+          id: m.mutantId,
+          order: noLedger,
+          ...(prunedStop !== undefined ? { firstPruned: true as const } : {}),
+          ...((fa) => (fa !== undefined ? { firstAudit: fa } : {}))(walkAudit()),
+          ...(pruneDecision !== undefined ? { firstDecision: pruneDecision } : {}),
+          ...(pruneNotStopped !== undefined ? { firstNotStopped: pruneNotStopped } : {}),
+          prior: {
+            covering: spent,
+            warmReplay: extraMs.warmReplay,
+            reproduce: extraMs.reproduce,
+            confirm: extraMs.confirm,
+          },
+        };
         continue;
+      }
+    }
+    // PR-606: the prune's record of this mutant's FINAL walk (a R1174 re-walk replaced the first above). Nothing here
+    // touches the verdict, and a failed write (review M2) is said, never thrown: the mutant is still recorded below.
+    // PR-671 §3 step 5: a stop is named; a decided stop that a failed check prevented is named too (not on a kill).
+    if (prunedStop !== undefined && verdict === "survived")
+      failureNote = appendNote(failureNote, `[bc-reach-pruned: ${prunedStop.label}]`);
+    else if (pruneNotStopped !== undefined && verdict !== "killed" && verdict !== "timeout-killed")
+      failureNote = appendNote(failureNote, `[bc-reach-prune: not stopped, ${pruneNotStopped}]`);
+    // PR-671 §3 step 7: in `on` mode the record goes with the mutant's row, in one transaction inside `commitRecord`.
+    let pruneWrite:
+      | {
+          siteKey: string;
+          mode: string;
+          payload: object;
+          marker: PruneMarker;
+          report?: MutantPrune;
+        }
+      | undefined;
+    // PR-671 §5: this walk's audit disagreed; the mismatch path runs once its row is committed.
+    let walkMismatch: Extract<PruneAuditResult, { result: "mismatch" }> | undefined;
+    if (args.prune !== undefined && plan !== undefined) {
+      const prune = args.prune;
+      const siteKey = pruneSiteKey;
+      // §4: the first walk's audit, judged on the first walk (a re-walk carries it: review M2).
+      const audit = rw.cur !== undefined ? rw.cur.firstAudit : walkAudit();
+      if (audit !== undefined && audit.result !== "inconclusive") auditedFiles.add(fileKeyOf(m));
+      if (audit?.result === "mismatch") walkMismatch = audit;
+      try {
+        const row = {
+          siteKey,
+          mode: prune.settings.mode,
+          payload: pruneRowOf({
+            // `on` outside an acting walk has the plan row's shape.
+            mode: prune.settings.mode === "on" && !acting ? "plan" : prune.settings.mode,
+            ...(prune.settings.mode === "on"
+              ? {
+                  acting: {
+                    qualification:
+                      pruneQual === undefined
+                        ? { act: false, why: "file not decided" }
+                        : pruneQual.act
+                          ? { act: true, netMs: pruneQual.netMs }
+                          : {
+                              act: false,
+                              why: pruneQual.why,
+                              ...(pruneQual.netMs !== undefined ? { netMs: pruneQual.netMs } : {}),
+                            },
+                    // The stop is a fact of the walk: kept even when a later guard turns the verdict to error.
+                    prunedTests: prunedStop?.dropped ?? [],
+                    ...(prunedStop !== undefined ? { pruned: prunedStop.label } : {}),
+                    ...(pruneNotStopped !== undefined ? { notStopped: pruneNotStopped } : {}),
+                    ...(audit !== undefined ? { audit } : {}),
+                  },
+                }
+              : {}),
+            mutant: shadowMutantOf(m, args.coverageAttribution.get(m.mutantId)),
+            cold: (t) => prune.cold.get(t),
+            reachLines: prune.reachLines,
+            walk: rw.cur !== undefined ? 1 : 0,
+            verdict,
+            cause,
+            killer: killingTestRef !== undefined ? pruneTestKey(killingTestRef) : undefined,
+            doubleReplay: prune.settings.doubleReplay,
+            methods: pruneMethods,
+            plan,
+            steps: pruneSteps,
+            od: pruneOd,
+            odFoundBy: prune.odFoundBy,
+            replay: pruneWarm,
+          }),
+        };
+        // §9: the report's view of this mutant's prune; absent when the walk had no decided drop and no audit.
+        const dropped = new Set(prunedStop?.dropped ?? []);
+        // Review S1: a re-walk (unpruned, so never stopped) reports the first walk's decision and its check.
+        const decision = rw.cur !== undefined ? rw.cur.firstDecision : pruneDecision;
+        const notStopped = rw.cur !== undefined ? rw.cur.firstNotStopped : pruneNotStopped;
+        const report: MutantPrune | undefined =
+          decision === undefined && audit === undefined
+            ? undefined
+            : {
+                ...(decision !== undefined ? { decision } : {}),
+                stopped: prunedStop !== undefined,
+                ...(rw.cur?.firstPruned === true ? { rewalked: true as const } : {}), // R1362
+                ...(prunedStop !== undefined
+                  ? {
+                      prunedTests: prunedStop.dropped,
+                      prunedMs: pruneMethods
+                        .filter((x) => dropped.has(x.key))
+                        .reduce((s, x) => s + x.baselineMs, 0),
+                    }
+                  : {}),
+                // Review M5: as the row's note, never on a kill (a kill needs no stop to explain it).
+                ...(notStopped !== undefined && verdict !== "killed" && verdict !== "timeout-killed"
+                  ? { notStopped }
+                  : {}),
+                ...(audit !== undefined ? { audit: pruneAuditReport("walk", audit) } : {}),
+              };
+        if (prune.settings.mode === "on")
+          pruneWrite = {
+            ...row,
+            ...(report !== undefined ? { report } : {}),
+            marker: {
+              batchIndex: args.batchIndex,
+              mutantId: m.mutantId,
+              siteKey,
+              artifactId: prune.buildHash,
+              // A re-walk's row is scored by an unpruned walk (review r4); `record` also requires `survived`.
+              prunedSurvivor: prunedStop !== undefined && rw.cur === undefined,
+            },
+          };
+        else args.store.recordPruneShadow({ runId: args.runId, mutantId: m.mutantId, ...row });
+      } catch (err) {
+        // `on`: never a pruned survivor without its marker, so a failed record fails the run, by name.
+        if (prune.settings.mode === "on")
+          throw new Error(
+            `bc-reach-prune-record-failed: ${m.mutantId}'s prune record could not be built (${messageOf(err)}); in \`on\` mode the run stops (PR-671 §3 step 7)`,
+          );
+        args.emit({
+          type: "warning",
+          code: "bc-reach-prune-record-failed",
+          message: `[lethal] bc-reach-prune-record-failed: ${m.mutantId}'s prune record was not written (${messageOf(err)}); its verdict is recorded as usual, and the P1-warm scorer will not see it (PR-606)`,
+        });
       }
     }
     if (rw.cur !== undefined && (verdict === "killed" || verdict === "timeout-killed")) {
       failureNote = appendNote(
         failureNote,
-        `${LEDGER_ORDER_SURVIVED} survived in the kill ledger's order; killed in the no-ledger order (R1174)`,
+        `${LEDGER_ORDER_SURVIVED} ${rw.cur.firstPruned === true ? "survived its kept tests (the first walk was PRUNED)" : "survived"} in the kill ledger's order; killed in the no-ledger order (R1174)`,
       );
     }
     // PR-340: a survivor that would get the PR-327 (a) label is first walked in al-runner's sequential
@@ -14771,6 +19135,9 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
         // The walk answered the question the label raises: the label is replaced by its own note.
         note = note.replace(V3_SINGLEINSTANCE_NOTE, "").trim();
       }
+      // PR-570 (R1285): BEFORE the survivor note: `appendNote` prepends, so `[v3-refused-test-nearby]` stays first
+      // (confirm.ts reads it with startsWith).
+      for (const r of readerNotes) failureNote = appendNote(failureNote, r);
       if (note !== undefined && note !== "") failureNote = appendNote(failureNote, note);
       if (carry?.kind === "walked")
         failureNote = appendNote(
@@ -14879,7 +19246,19 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
         killingTestRef,
         reproduction,
         stopEvidence,
+        undefined, // acrossRestart: a carried survivor's only
+        costOf(spent),
+        pruneWrite,
       );
+      // PR-538 (R1273): after the row it marks, so the fold attaches the mark to a row that exists.
+      if (aloneRechecked.length > 0) {
+        args.emit({
+          type: "mutant-alone-rechecked",
+          mutant: m,
+          batchIndex: args.batchIndex,
+          tests: [...aloneRechecked],
+        });
+      }
       const costWalls = new Set<string>(); // PR-247: per mutant, the calls already charged
       for (const t of testResultBuffer) {
         args.store.recordTestResult(
@@ -14896,6 +19275,8 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
         );
         // PR-247: the rows written against a mutant, counted where they are written. Only rows that
         // carry a mutant code: the unmutated confirmation rows are not mutation time under a mutant.
+        // PR-466 (R1228): fed after the row and its `mutant-scored` exist, synchronously with them.
+        feedTierSlowdown(args.slowdown, t, args.batchIndex, mutantRowId);
         if (t.mutantCode === null) continue;
         const test = qualifiedTestName(t.ref);
         const key = `${args.batchIndex}\0${test}`;
@@ -14947,6 +19328,33 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
     // (another lane's stop), and then there is neither a row nor a warning for this mutant.
     const commitAndWarn = (): void => {
       commitRecord();
+      // §9: the walk audit, counted by the report from this event (once per mutant: a re-walk carries the first's).
+      const walked = pruneWrite?.report?.audit;
+      if (walked !== undefined)
+        args.emit({
+          type: "prune-audit",
+          mutantId: m.mutantId,
+          batchIndex: args.batchIndex,
+          audit: walked,
+        });
+      if (walkMismatch !== undefined) onPruneMismatch(m, "walk", walkMismatch);
+      // PR-671 §4: a committed pruned survivor is a batch-end audit candidate for its file.
+      if (
+        pruneWrite?.marker.prunedSurvivor === true &&
+        verdict === "survived" &&
+        prunedStop !== undefined &&
+        plan !== undefined
+      )
+        prunedSurvivors.push({
+          file: fileKeyOf(m),
+          label: prunedStop.label,
+          m,
+          mutantId: m.mutantId,
+          siteKey: pruneSiteKey,
+          ordered,
+          calls: plan.calls,
+          dropped: prunedStop.dropped,
+        });
       if (capK !== undefined) {
         args.emit({
           type: "warning",
@@ -14968,6 +19376,45 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
       break;
     }
   }
+  if (prunedSurvivors.length > 0 && pruneRun?.pruneMismatch === undefined)
+    await pruneBatchEndAudits({
+      onMismatch: (mutantId, r) => {
+        const s = prunedSurvivors.find((x) => x.mutantId === mutantId);
+        if (s === undefined) throw new Error(`prune audit: ${mutantId} is not a pruned survivor`);
+        onPruneMismatch(s.m, "batch-end", r);
+      },
+      backend: args.backend,
+      safety: args.safety,
+      budgetOf,
+      leaseSession,
+      emit: args.emit,
+      resyncOpSeq,
+      group: args.groupRuns,
+      store: args.store,
+      runId: args.runId,
+      batchIndex: args.batchIndex,
+      survivors: prunedSurvivors,
+      audited: auditedFiles,
+      quarantineStore: args.quarantineStore,
+      resourceKey: args.resourceKey,
+      nowIso: args.nowIso,
+      ...(args.stopHungSessions !== undefined ? { stopHungSessions: args.stopHungSessions } : {}),
+      blocked: () =>
+        args.safety.isUnsafe
+          ? "the session is unsafe"
+          : args.timeBudget?.signalled === true
+            ? "a stop signal arrived"
+            : args.timeBudget?.exhausted === true
+              ? "the time budget is spent"
+              : args.slowdown?.triggered !== undefined
+                ? "the tier slowdown monitor triggered"
+                : leaseSession?.degradedWindow !== undefined ||
+                    args.store.hasDegradedWindow(args.runId)
+                  ? "a degraded window is open"
+                  : undefined,
+    });
+  // PR-671 §5: the batch's teardown pass of the bucket (a single lane: the last batch's is the run's end).
+  settlePruneUnchecked();
   flushTiming();
   if (timings !== undefined)
     args.backend.noteUnitTimings?.({
@@ -15051,6 +19498,22 @@ function prefetchPlans(
 }
 
 /**
+ * PR-599 (R1300): one prefetch request's wall, shared over the mutants it served by their test-call count (a mutant
+ * with 10 covering tests carries twice the share of one with 5), into `share`. A request that served none charges
+ * nobody.
+ */
+export function chargePrefetch(
+  share: Map<string, number>,
+  plans: readonly { readonly mutantId: string; readonly refs: readonly unknown[] }[],
+  wallMs: number,
+): void {
+  const calls = plans.reduce((n, p) => n + p.refs.length, 0);
+  if (calls === 0) return;
+  for (const p of plans)
+    share.set(p.mutantId, (share.get(p.mutantId) ?? 0) + (wallMs * p.refs.length) / calls);
+}
+
+/**
  * R766 (b): the batch's mutants on N lanes (`--workers N`, al-runner v3 only). The owner prefetches the
  * whole batch once, with the N = 1 grouping; then a pull queue hands out procedure scopes (see
  * `parallel-queue.ts`), each scope's mutants in manifest order on one lane, through the ordinary loop
@@ -15072,6 +19535,10 @@ async function runMutantsParallel(
       packEntryCap?: () => number | undefined;
       /** PR-281: `costliest` (`LETHAL_V3_UNIT_ORDER=costliest`, opt-in) orders units costliest first under the split; absent or `manifest` keeps the manifest order. */
       unitOrder?: () => "costliest" | "manifest";
+      /** PR-592: the split look-ahead in windows (`LETHAL_V3_LOOKAHEAD`; Infinity: no bound); absent: 1. */
+      lookAheadWindows?: () => number;
+      /** PR-644: TEST-ONLY window cap a lane, in test methods (`LETHAL_V3_TEST_WINDOW_METHODS`); undefined: production. */
+      testWindowMethods?: () => number | undefined;
       /** PR-241: the entries a unit's plans would send. */
       prefetchEntryCount?: (
         plans: { mutantId: string; refs: readonly TestMethodRef[] }[],
@@ -15089,10 +19556,13 @@ async function runMutantsParallel(
     };
     readonly lanes: readonly ExecutionBackend[];
     /** PR-281: a lane finished a mutant (the daemon-churn guard counts from there). */
-    readonly onMutantFinished?: () => void;
+    readonly onMutantFinished?: (mutantId: string) => void;
   },
 ): Promise<void> {
   const { owner, lanes, onMutantFinished, ...rest } = args;
+  // PR-599 (R1300): one map for the call, filled by every lane's unit prefetch, read by each unit's covering loop.
+  const prefetchShareMs = new Map<string, number>();
+  const costNow = args.timeBudget?.now ?? monoNow;
   // PR-99: N > 1 splits the prefetch: no owner-wide window prefetch; each lane prefetches exactly the unit it
   // takes, on its own daemon, then scores it (the batch setup is the owner's, once, below).
   const { prepareBatch, barrierPassed, laneGateMeasured, watchLaneGate } = owner;
@@ -15102,24 +19572,24 @@ async function runMutantsParallel(
     laneGateMeasured !== undefined &&
     watchLaneGate !== undefined;
   // R912: window by window: the owner prefetches one window, its lanes score it, then the next.
-  // A stop of the queue (a latch, a thrown stop) ends the call from `runScopeQueue` as before. The
-  // time budget is checked between windows only: a lane's mutant cannot be left out of an ordered commit.
-  // PR-99 r6 (§13): under the split a window holds N lanes' work (`splitWindowCaps`), so it keeps about
-  // 600 s of wall and holds enough units for every lane.
-  const windows = cutWindows(
-    args.mutants,
-    args.perMutantTests,
-    costModelOf(owner, args.measuredDuration, args.fallbackTimeoutMs),
-    ...(split ? [splitWindowCaps(lanes.length)] : []),
-  );
+  // A stop of the queue (a latch, a thrown stop) ends the call from `runScopeQueue` as before.
+  // PR-99 r6 (§13): under the split a window holds N lanes' work (`splitWindowCaps`), so it holds enough units
+  // for every lane. PR-644: caps count test methods, so the cut does not move with load.
+  const testMethods = owner.testWindowMethods?.();
+  const windowCostModel = costModelOf(owner, args.measuredDuration, args.fallbackTimeoutMs);
+  const budgeted = args.timeBudget !== undefined && Number.isFinite(args.timeBudget.seconds);
+  // PR-644 Amendment 1: without the split, a budget stop discards a whole window, so under a budget it is time-capped.
+  const caps = split
+    ? splitWindowCaps(lanes.length, testMethods)
+    : windowCaps(testMethods, budgeted);
+  const windows = cutWindows(args.mutants, args.perMutantTests, windowCostModel, caps);
   if (split) prepareBatch.call(owner, prefetchPlans(args));
   else if (windows.length === 0) await owner.prefetchMutants?.([]);
   // The latch is shared by every lane: the owner's is the one to read.
   const probe: Latch = () => owner.latched?.();
   const asked = lanes.length;
   // PR-241: off under a time budget: R912 clamps each prefetch request's deadline to the time left, so a
-  // stop must lose at most one window's request, never a packed one.
-  const budgeted = args.timeBudget !== undefined && Number.isFinite(args.timeBudget.seconds);
+  // stop must lose at most one window's request (`budgeted`, above), never a packed one.
   const packCap = split && !budgeted ? owner.packEntryCap?.() : undefined;
   const packOn = packCap !== undefined && owner.prefetchEntryCount !== undefined;
   // PR-395 (R1200): the pack notice is said HERE, where the decision is made. It used to be printed by the
@@ -15128,6 +19598,11 @@ async function runMutantsParallel(
   if (askedCap !== undefined) {
     if (packOn) {
       console.warn(`[lethal] al-runner-v3 pack-entries ${askedCap} (PR-241 A/B; experimental)`);
+    } else if (budgeted && args.timeBudget?.internal === true) {
+      // PR-725 (R1373): a nested recheck's budget is its own (`rescaleTimeBudget`), never the user's --time-budget.
+      console.warn(
+        `[lethal] al-runner-v3 pack-entries ${askedCap}: off under the recheck's own time budget (PR-621; a budget stop must lose at most one unit's request)`,
+      );
     } else if (budgeted) {
       console.warn(
         `[lethal] al-runner-v3 pack-entries ${askedCap}: off under --time-budget (PR-241: a budget clamps each prefetch deadline, so packed requests are not sent; run without --time-budget to pack)`,
@@ -15165,10 +19640,13 @@ async function runMutantsParallel(
         : {}),
     };
     if (!split) {
-      await owner.prefetchMutants?.(prefetchPlans({ ...args, mutants: window }), {
+      const plans = prefetchPlans({ ...args, mutants: window });
+      const t0 = costNow();
+      await owner.prefetchMutants?.(plans, {
         ...prefetchOpts,
         ...(wi === 0 ? { batchPlans: prefetchPlans(args) } : {}),
       });
+      chargePrefetch(prefetchShareMs, plans, costNow() - t0); // PR-599 (review 6)
       // The prefetch itself can use up the budget: no lane runs a live mutant after that.
       if (spent()) break;
     }
@@ -15246,6 +19724,7 @@ async function runMutantsParallel(
               windowOf: (unit: readonly MutantManifestEntry[]) =>
                 windowOfMutant.get(unit[0]?.mutantId ?? "") ?? 0,
               budgetSpent: () => args.timeBudget?.exhausted === true,
+              windows: owner.lookAheadWindows?.() ?? 1,
             },
           }
         : {}),
@@ -15271,10 +19750,12 @@ async function runMutantsParallel(
                   return;
                 const per = batch.map((u) => prefetchPlans({ ...args, mutants: u }));
                 try {
+                  const t0 = costNow();
                   await backend.prefetchMutants(per.flat(), {
                     ...prefetchOpts,
                     unitSizes: per.map((p) => p.length),
                   });
+                  chargePrefetch(prefetchShareMs, per.flat(), costNow() - t0); // PR-599
                 } catch (err) {
                   commit.fail(batch[0]?.[0]?.mutantId, err);
                   throw err;
@@ -15300,7 +19781,10 @@ async function runMutantsParallel(
           // own daemon. A throw here is before the unit's first `begin`: blame the unit's first mutant
           // (`selfKept` false), not the lane's previous unit (`current()` would name that one).
           try {
-            await backend.prefetchMutants(prefetchPlans({ ...args, mutants: unit }), prefetchOpts);
+            const plans = prefetchPlans({ ...args, mutants: unit });
+            const t0 = costNow();
+            await backend.prefetchMutants(plans, prefetchOpts);
+            chargePrefetch(prefetchShareMs, plans, costNow() - t0); // PR-599
           } catch (err) {
             commit.fail(unit[0]?.mutantId, err);
             throw err;
@@ -15313,6 +19797,7 @@ async function runMutantsParallel(
           sink,
           lane: k,
           skipPrefetch: true,
+          prefetchShareMs,
         });
       },
     });
@@ -15335,8 +19820,28 @@ async function runMutantsParallel(
     }
   }
   // One notice for the call: the window that started the most lanes speaks for it.
-  if ((paced || split) && widest !== undefined)
-    owner.noteLanes?.(lanesNotice(widest.started, asked, cap, widest.reason, widest.warmupMs));
+  if ((paced || split) && widest !== undefined) {
+    // PR-592: name a non-default look-ahead, so a run's events tell an A/B arm apart (unset: unchanged text).
+    const look = split ? (owner.lookAheadWindows?.() ?? 1) : 1;
+    const lookNote =
+      look === 1
+        ? ""
+        : `; split look-ahead ${look === Number.POSITIVE_INFINITY ? "unbounded" : `${look} windows`} (LETHAL_V3_LOOKAHEAD, PR-592)`;
+    // PR-592 (amendment): the split's own window count, so an A/B can tell a run whose bound could bind (3+ windows)
+    // from one it never could.
+    // PR-644: with the test methods it cut and the cap a lane, so a reader can check the count by hand.
+    const windowNote = split
+      ? `; ${windows.length} window(s) in this call's split (${windowMethodsTotal(args.mutants, args.perMutantTests, windowCostModel)} test methods, cap ${caps.methods / lanes.length} a lane)`
+      : "";
+    // PR-644: the TEST-ONLY window cap is named whenever it is set (unset: unchanged text).
+    const capNote =
+      testMethods === undefined
+        ? ""
+        : `; window cap set to ${testMethods} test methods a lane (LETHAL_V3_TEST_WINDOW_METHODS, PR-644; test-only, not for production)`;
+    owner.noteLanes?.(
+      `${lanesNotice(widest.started, asked, cap, widest.reason, widest.warmupMs)}${windowNote}${lookNote}${capNote}`,
+    );
+  }
 }
 
 /** R807: the build plus the run seed the v3 backend saw reported (structural; absent when none). */
@@ -15388,7 +19893,7 @@ function assertSameResumeInputs(
 
 /**
  * The v3 session's `runner_build` lending key. ORDER MATTERS: `store.unfinishedRunUnderOtherEnvironment`
- * strips the end-anchored ` environment-X[ license-H][ companies-H][ refused-cut-tail][ stop-groups][ isolation-auto]`, and ` isolation-auto` must be
+ * strips the end-anchored ` environment-X[ license-H][ companies-H][ refused-cut-tail][ stop-groups][ login-replay][ isolation-auto]`, and ` isolation-auto` must be
  * last (`runMayLend`). So the isolation (` isolation-method`, ` isolation-bc`) and baseline-source tags go BEFORE the environment tag.
  */
 export function lendingRunnerBuild(
@@ -15398,7 +19903,7 @@ export function lendingRunnerBuild(
   refusedCutTailAs?: boolean,
 ): string {
   const cutTail = refusedCutTailAs ?? backend.refusedCutTail === true;
-  return `${v3Build.version} ${v3Build.binarySha256}${backend.isolatesTests === true ? " isolate-tests" : ""}${backend.noClient === true ? " no-client" : ""}${backend.skipAfterTimeoutSupported === true ? " skip-after-timeout" : ""}${backend.methodIsolation === true ? " isolation-method" : ""}${backend.bcIsolation === true ? " isolation-bc" : ""}${baselineSourceTag(backend)}${backend.environmentChoice?.value !== undefined ? ` environment-${backend.environmentChoice.value}` : ""}${backend.license !== undefined ? ` license-${backend.license.sha256.slice(0, 8)}` : ""}${backend.companies !== undefined ? ` companies-${createHash("sha256").update(backend.companies).digest("hex").slice(0, 8)}` : ""}${cutTail ? " refused-cut-tail" : ""}${backend.stopGroups === true ? " stop-groups" : ""}${backend.isolationAuto === true ? ISOLATION_AUTO_BUILD_TAG : ""}`;
+  return `${v3Build.version} ${v3Build.binarySha256}${backend.isolatesTests === true ? " isolate-tests" : ""}${backend.noClient === true ? " no-client" : ""}${backend.skipAfterTimeoutSupported === true ? " skip-after-timeout" : ""}${backend.methodIsolation === true ? " isolation-method" : ""}${backend.bcIsolation === true ? " isolation-bc" : ""}${baselineSourceTag(backend)}${backend.environmentChoice?.value !== undefined ? ` environment-${backend.environmentChoice.value}` : ""}${backend.license !== undefined ? ` license-${backend.license.sha256.slice(0, 8)}` : ""}${backend.companies !== undefined ? ` companies-${createHash("sha256").update(backend.companies).digest("hex").slice(0, 8)}` : ""}${cutTail ? " refused-cut-tail" : ""}${backend.stopGroups === true ? " stop-groups" : ""}${backend.loginReplay === true ? " login-replay" : ""}${backend.isolationAuto === true ? ISOLATION_AUTO_BUILD_TAG : ""}`;
 }
 
 /**
@@ -16120,6 +20625,21 @@ function noGreenBaselineNoteBase(
     : `${NO_GREEN_BASELINE} — ${baseline.length} failed with ${distinct.length} distinct messages; the first was: ${shown}`;
 }
 
+/**
+ * R1317 (review M1): a carried SURVIVOR's reach over THIS run's covering tests. R646 carries a survivor only when
+ * the tests it faced include every test covering it now, and a survivor's `reachedBy` is complete over what it
+ * faced. So `reachedBy` kept to the covering tests, and `guardReached` decided from that, is exactly what this
+ * run's covering set would have shown; a faced test that no longer covers it is never named.
+ */
+export function carriedReachOf(
+  reach: StoredReach,
+  coveringNow: readonly string[],
+): { guardReached: boolean; reachedBy: readonly string[]; measuredInRun: number } {
+  const now = new Set(coveringNow);
+  const reachedBy = reach.reachedBy.filter((t) => now.has(t));
+  return { guardReached: reachedBy.length > 0, reachedBy, measuredInRun: reach.run };
+}
+
 /** R577: `record()`'s `reproduction` argument for a carried verdict: its prior row's, unchanged. */
 function carriedReproduction(
   c: CarriedVerdict,
@@ -16216,8 +20736,14 @@ export function record(
   killPosition?: number,
   // GH-24: a decided reach, `guardReached` with its `reachedBy` (see `MutantOutcome.guardReached`).
   // Passed only by the covering loop, and only for a `"statement"`-grain mutant it measured. The
-  // grain itself rides on `m`. Rides on `mutant-scored` only; the store gets none of it.
-  reach?: { readonly guardReached: boolean; readonly reachedBy: readonly string[] },
+  // grain itself rides on `m`. R1317: the store keeps it with the run that measured it (`measuredInRun`,
+  // passed only by the resume replay, which carries a prior row's; else this run), and a carried one
+  // rides on `mutant-carried` with that run.
+  reach?: {
+    readonly guardReached: boolean;
+    readonly reachedBy: readonly string[];
+    readonly measuredInRun?: number;
+  },
   // C02-06 decision 14: the killer's full ref, beside `killingTest`. Passed only by the covering
   // loop's three kill-deciding branches (confirmation, timeout, warm-confirmation), never by
   // `--resume`'s replays, which carry no ref. `SessionOutcome`-only: NOT written to the store and
@@ -16230,8 +20756,35 @@ export function record(
   // GitHub #49: a `timeout-killed`'s stop evidence (see `MutantOutcome.stopEvidence`). Passed by the
   // covering loop's timeout kill sites and by the resume replay, which carries a prior row's.
   stopEvidence?: StopEvidence,
+  // PR-456: a carried survivor measured on a database the server has since lost (a resume across a
+  // restart, or of a run that carried so). Rides ONLY on `mutant-carried`; the fold derives the
+  // `resumed-across-restart` caveat from it, never from a warning code.
+  acrossRestart?: boolean,
+  // PR-599 (R1300): every call this mutant cost, by role (`MutantCostMs`). Passed by the covering loop only.
+  costMs?: MutantCostMs,
+  // PR-671 §3 step 7 (`on` mode): the prune record, written with the row in one transaction; its marker rides on
+  // `mutant-scored`, emitted after. `prunedSurvivor` holds only if the verdict recorded here is still `survived`.
+  prune?: {
+    readonly siteKey: string;
+    readonly mode: string;
+    readonly payload: object;
+    readonly marker: PruneMarker;
+    /** PR-671 §9: the mutant's prune as the report shows it (rides on `mutant-scored`). */
+    readonly report?: MutantPrune;
+  },
 ): number {
   const key = identityKeyOf(m);
+  // R1317: a carried reach was measured by an earlier run, never this one, so it must name that run.
+  if (carried === true && reach !== undefined && reach.measuredInRun === undefined) {
+    throw new Error(
+      "record(): a carried reach requires measuredInRun (the run that measured it) — caller-contract violation",
+    );
+  }
+  if (carried !== true && reach?.measuredInRun !== undefined) {
+    throw new Error(
+      "record(): measuredInRun on a reach measured in this run — caller-contract violation (only a carry names another run)",
+    );
+  }
   // PR-212 §2c (i): no remaining test covers this mutant, and a left-out company-writing test names its object,
   // so it is not measured: `error` / `left-out-test-reach`, never `no-coverage` and never `survived`. Here, because
   // `no-coverage` is recorded from many places. A carried verdict keeps what its own run recorded.
@@ -16260,7 +20813,11 @@ export function record(
             : {}),
         }
       : {};
-  const mutantRowId = store.recordMutant(runId, {
+  const pruneMarker: PruneMarker | undefined =
+    prune === undefined
+      ? undefined
+      : { ...prune.marker, prunedSurvivor: prune.marker.prunedSurvivor && verdict === "survived" };
+  const row: MutantRow = {
     mutantCode: m.mutantId,
     astHash: key.astHash,
     codeunitName: key.codeunitName,
@@ -16289,7 +20846,33 @@ export function record(
     carried: carried === true,
     // R474: from the manifest entry; an entry without one (before R474) writes NULL, never a guess.
     ...(m.memberHash !== undefined ? { memberHash: m.memberHash } : {}),
-  });
+    ...(reach !== undefined
+      ? {
+          reach: {
+            guardReached: reach.guardReached,
+            reachedBy: reach.reachedBy,
+            run: reach.measuredInRun ?? runId,
+          },
+        }
+      : {}),
+  };
+  const mutantRowId =
+    prune === undefined || pruneMarker === undefined
+      ? store.recordMutant(runId, row)
+      : store.recordMutantWithPrune(runId, row, {
+          siteKey: prune.siteKey,
+          mode: prune.mode,
+          payload: { ...prune.payload, marker: pruneMarker },
+        });
+  // R1317: a carried reach names the run that measured it; a fresh one was measured here.
+  const carriedReach =
+    carried === true && reach?.measuredInRun !== undefined
+      ? {
+          guardReached: reach.guardReached,
+          reachedBy: reach.reachedBy,
+          reachMeasuredInRun: reach.measuredInRun,
+        }
+      : {};
   outcomes.push({
     mutant: m,
     verdict,
@@ -16301,6 +20884,7 @@ export function record(
     ...(reach !== undefined
       ? { guardReached: reach.guardReached, reachedBy: reach.reachedBy }
       : {}),
+    ...carriedReach,
     ...(carried === true ? { carried: true } : {}),
     ...(killingTest !== undefined ? { killingTest } : {}),
     // C02-06 decision 14: `SessionOutcome` only, never store, never an event (see the parameter's
@@ -16336,6 +20920,8 @@ export function record(
       coveringTests,
       ...(coverageAttribution !== undefined ? { coverageAttribution } : {}),
       ...(runner !== undefined ? { runner } : {}),
+      ...(acrossRestart === true ? { acrossRestart: true as const } : {}),
+      ...carriedReach,
     });
   } else if (strandedSkip === true) {
     if (failureNote === undefined) {
@@ -16351,6 +20937,9 @@ export function record(
       verdict,
       batchIndex,
       durationMs,
+      ...(costMs !== undefined ? { costMs } : {}),
+      ...(pruneMarker !== undefined ? { pruneMarker } : {}),
+      ...(prune?.report !== undefined ? { prune: prune.report } : {}),
       ...(killingTest !== undefined ? { killingTest } : {}),
       ...(failureNote !== undefined ? { failureNote } : {}),
       ...(killingTestFailure !== undefined ? { killingTestFailure } : {}),

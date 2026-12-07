@@ -1,5 +1,7 @@
 import type { V3EnvironmentChoice } from "./al-runner-v3-environment";
 import type { CompiledArtifact } from "./artifact";
+import type { IdRange } from "./client-coverage";
+import type { ClientCodeunitResult } from "./client-run";
 import type { MicrosoftMode } from "./digest-inputs";
 import type { AlSource, RenamedMemberNames } from "./line-map";
 import type { OperationOutcome } from "./operation-outcome";
@@ -108,6 +110,45 @@ export interface CoverageMap {
    * than guess.
    */
   readonly namingGaps?: readonly NamingGap[];
+  /**
+   * PR-578 (R1289, PR-577 §4 step 1): the lines a FENCED baseline row executed, per object (`objectKeyOf`
+   * keys, sorted line numbers), for the artifact's own declared, unrefused objects: the rows the procedure
+   * `entries` were bucketed from. Kept beside a procedure-grain map, so nothing that reads `granularity` or
+   * `entries` changes; persisted in baseline snapshots with the verdict. Read by nothing yet: it is the
+   * evidence PR-577's P1 compares with warm reach. Absent when no declared row had a line.
+   * For the first reader (review of PR-578): an absent KEY is not "not hit" either. A refused (#if-wrapped)
+   * object never gets one, and on the client path page rows go to `pageRows` before this map is built, so a
+   * page never has one there. The lines also include BC's procedure and trigger header rows (a superset, fine
+   * for a reach-line check). Once anything decides from this field, restart equality (`coverageDiff`) must
+   * compare it too, and `SNAPSHOT_PAYLOAD_FORMAT` must be bumped.
+   */
+  readonly lineEvidence?: Readonly<Record<string, readonly number[]>>;
+}
+
+/**
+ * PR-645 (R1330): how one fenced baseline test's coverage rows went from BC to the coverage map, as
+ * counts, so a test credited to nothing says where its rows were lost. Stored on the baseline row
+ * (`test_results.coverage_evidence`); no verdict path reads it.
+ */
+export interface FencedCoverageEvidence {
+  /** Code Coverage rows the control app read (after its object filter); absent: no server stats. */
+  readonly scanned?: number;
+  /** Of those, rows with a hit, which the control app sent; absent: no server stats. */
+  readonly emitted?: number;
+  /** Rows LethAL parsed from the answer. */
+  readonly received: number;
+  /** Received rows on an object the artifact declares and does not refuse. */
+  readonly declared: number;
+  /** Received rows on a declared but refused object (R298). */
+  readonly refused: number;
+  /** Declared rows the line map placed in a named member. */
+  readonly placed: number;
+  /** Declared rows in no known span (R175 naming gaps, R753's unnamed-member rows included). */
+  readonly gaps: number;
+  /** Procedure-level entries in the test's coverage map. */
+  readonly procedures: number;
+  /** Object-level entries in it. */
+  readonly objects: number;
 }
 
 export interface TestVerdict {
@@ -198,6 +239,8 @@ export interface TestVerdict {
    */
   readonly discoveryError?: { readonly text: string; readonly frame: string };
   readonly coverage?: CoverageMap;
+  /** PR-645: set only by bcdev on a fenced run that answered with rows; internal, never in a report. */
+  readonly coverageEvidence?: FencedCoverageEvidence;
   /**
    * The dispatch/effect state of this run (spec §7/§11). Absent ⇒ a terminal test outcome
    * (`completed-accepted`). Set on failure paths to distinguish a retry-safe pre-dispatch
@@ -307,6 +350,13 @@ export interface TestVerdict {
    */
   readonly backendNote?: string;
   /**
+   * PR-570 (R1285): on a `pass` under a mutant, a tagged note (`[v3-refused-reader-before-covering] ...`) when an
+   * earlier test of the same v3 entry, NOT covering this mutant and green at baseline, did not pass under it: state it
+   * left part-way may be what this test passed on. The orchestrator writes it into a SURVIVOR's `failureNote`; it never
+   * moves a verdict. Internal only; absent on every backend but v3.
+   */
+  readonly readerNote?: string;
+  /**
    * R639: on a `runner-refused` row under a mutant, the test whose timeout was the call's first
    * not-run row and came before this one (R978: or whose plain failure was the call's first row that
    * did not pass, before this one). The covering loop may then go on to the next test; a
@@ -378,7 +428,29 @@ export function stopIsRetrySafe(s: StopState | undefined): boolean {
  * on a different session type than the one that produces verdicts (R55: 12 of 56 Continia Document
  * Output tests fail on the hub and pass on the fence, taking their coverage with them).
  */
-export type CoverageMode = "none" | "procedure" | "line" | "fenced" | "al-runner";
+export type CoverageMode =
+  | "none"
+  | "procedure"
+  | "line"
+  | "fenced"
+  | "al-runner"
+  /** PR-511 (479b): coverage from a bcdev-client session's page 130455. Never lends to or compares with a headless mode. */
+  | "client-fenced";
+
+/** PR-511: callers ask this, so the mode's name is written in few files (the audit test pins them). */
+export function isClientFencedMode(mode: CoverageMode | undefined): mode is "client-fenced" {
+  return mode === "client-fenced";
+}
+
+/** R355/R252/R354: the closed set of coverage modes, exhaustive by type. Stores, explain and the stage-baseline guard read it. */
+export const COVERAGE_MODE_SET: Readonly<Record<CoverageMode, true>> = {
+  none: true,
+  procedure: true,
+  line: true,
+  fenced: true,
+  "al-runner": true,
+  "client-fenced": true,
+};
 
 /**
  * R586 (C1): WHICH backend this is. Before R586 `!authoritative` meant "al-runner" everywhere
@@ -390,11 +462,37 @@ export type CoverageMode = "none" | "procedure" | "line" | "fenced" | "al-runner
  * al-runner (`"al-runner"`): a stored run or report that names it is refused by name
  * (`v2-retired.ts`).
  */
-export type BackendKind = "bcdev" | "al-runner-v3";
+export type BackendKind = "bcdev" | "al-runner-v3" | "bcdev-client";
 
-/** R586: the backend publishes to a BC server (leases, attestation, quarantine, TestPage scan). */
+/**
+ * PR-479: the one place the `bcdev-client` name is written. Every other file uses this constant or
+ * `isBcdevClient`, so a source test can pin that nothing else names it as a default or a choice.
+ */
+export const BCDEV_CLIENT = "bcdev-client" as const;
+
+/** PR-479: the experimental backend that runs each test codeunit in a `/cs` client session. */
+export function isBcdevClient(kind: BackendKind): boolean {
+  return kind === BCDEV_CLIENT;
+}
+
+/** R586: the HEADLESS bcdev backend only. A client run is `isBcServer` but not `isBcdev`. */
 export function isBcdev(kind: BackendKind): boolean {
   return kind === "bcdev";
+}
+
+/** PR-479: the backend publishes to a BC server (bcdev and bcdev-client): leases, attestation, quarantine. */
+export function isBcServer(kind: BackendKind): boolean {
+  return kind === "bcdev" || kind === BCDEV_CLIENT;
+}
+
+/** PR-479: `isBcdevClient` for a stored backend NAME (a string), as `lethal verify` reads a source run's. */
+export function isBcdevClientName(name: string): boolean {
+  return name === BCDEV_CLIENT;
+}
+
+/** PR-479: `isBcServer` for a stored or reported backend NAME (a string), as readers of a report have. */
+export function isBcServerName(name: string): boolean {
+  return name === "bcdev" || name === BCDEV_CLIENT;
 }
 
 /**
@@ -462,6 +560,12 @@ export interface RunManyOpts {
    * which requires one.
    */
   readonly confirmation?: boolean;
+  /**
+   * PR-606: a warm replay of the reach prune (PR-585 spec §3): a `confirmation` that also asks for each method's line
+   * coverage (`RunMutantManyWithCoverage`, control 1.0.0.34), filtered to the artifact. Sent through the walk's own
+   * fenced path, so a lost answer is reconciled and quarantined as any covering call's is (review B1).
+   */
+  readonly replayCoverage?: true;
 }
 
 export type RunManyEndedBy = "complete" | "failure" | "cap";
@@ -483,6 +587,10 @@ export type RunManyResult =
       readonly durationMs: number;
       /** The op the call ran under, for the store's `op_kind` and the report's `groupedCalls`. */
       readonly fencedOp: { readonly attemptId: string; readonly opSeq: number };
+      /** PR-590/PR-606: the server's own elapsed time for the call (control 1.0.0.34); absent from an older control. */
+      readonly elapsedMs?: number;
+      /** PR-606: with `replayCoverage`, each verdict's line evidence, index for index (`objectKeyOf` keys). */
+      readonly lineEvidence?: readonly Readonly<Record<string, readonly number[]>>[];
     }
   | {
       readonly kind: "call";
@@ -705,6 +813,8 @@ export interface ExecutionBackend {
   readonly refusedCutTail?: boolean | undefined;
   /** PR-256, al-runner-v3 only: `alRunnerV3.stopGroups` is ON. In the fingerprint, the lending build and the report. Absent counts as off. */
   readonly stopGroups?: boolean | undefined;
+  /** PR-402 (R1182), al-runner-v3 only: `alRunnerV3.loginReplay` is ON (`ALRUNNER_LOGIN_REPLAY=1` on mutant daemons). In the fingerprint and the lending build. Absent counts as off. */
+  readonly loginReplay?: boolean | undefined;
   /**
    * R907: one-shot mutant calls pass `--skip-after-timeout` (the build lists it). Absent counts as false.
    */
@@ -769,6 +879,36 @@ export interface ExecutionBackend {
    */
   compilePlainCheck?(dir: string): Promise<void>;
   /**
+   * PR-479, OPTIONAL: refusals a bcdev-client run makes BEFORE any publish (the `/cs` probe and the control
+   * version). Called once by `runSession`, after `status()`. Absent on every other backend.
+   */
+  clientPreflight?(): Promise<void>;
+  /**
+   * PR-479 round 3b, OPTIONAL: one client op, a test codeunit's full declared run in a fresh `/cs` session under
+   * `mutantId` ("" for a baseline or a no-mutant confirmation). Every row check is done inside; a failed one throws a
+   * named `ClientRunFailure`. `baselineWorkDate` is absent on the batch's first op only. The bcdev-client backend
+   * only; `runSession` scores a client run through it alone.
+   */
+  runClientCodeunit?(req: {
+    readonly codeunitId: number;
+    readonly declaredMethods: readonly string[];
+    readonly mutantId: string;
+    readonly baselineWorkDate?: string;
+    /** PR-511: download coverage in this op (its own coverage baseline op only). Needs `coverageIdRanges`. */
+    readonly collectCoverage?: boolean;
+    /** PR-511: the target's and the test app's object id ranges; an unmeasured row type refuses only inside them. */
+    readonly coverageIdRanges?: readonly IdRange[];
+  }): Promise<ClientCodeunitResult>;
+  /**
+   * PR-511 amendment 4 item 2, OPTIONAL: puts the suite's coverage values (CCTrackingType, CCMap, CCTrackAllSessions)
+   * back to what the run's FIRST client op found, through a driver session in `restore` mode (no op bound). Resolves
+   * `"none"` when no client op ever reached the page (nothing was changed), `"restored"` when the values were set and
+   * read back. Throws on a failure; the caller reports it and never lets it replace the run's own outcome. Called at
+   * most once per run, by the orchestrator, after the run's last client op. `skip` (a lost lease or a quarantine): no
+   * server call; drops the saved values and resolves `"skipped"` if there were any to restore, else `"none"`.
+   */
+  restoreClientCoverageSettings?(skip?: boolean): Promise<"restored" | "none" | "skipped">;
+  /**
    * R739, OPTIONAL: where the backend's user-facing notices go during a session. `runSession` and
    * `runNamedMutants` install a function that emits a warning event (`code` is the event's code),
    * and call this with `undefined` at the session's end. Installing a function also resets the
@@ -776,6 +916,11 @@ export interface ExecutionBackend {
    * with no notifier, or one that was never given one, prints to `console.warn`.
    */
   setNotify?(notify?: (code: string, message: string) => void): void;
+  /**
+   * PR-545, OPTIONAL (al-runner-v3): true when `mutantId` ended at its live refusal-close cap, with no kill. The
+   * session's churn guard is not reset by such a finish.
+   */
+  mutantChurnCapped?(mutantId: string): boolean;
   /**
    * R939, OPTIONAL: where the backend reports a serve daemon it closed before the session's end
    * (al-runner-v3 only). Installed and removed with `setNotify`; each call becomes a
@@ -790,6 +935,8 @@ export interface ExecutionBackend {
       /** R1009: a refusal's whole first line, and the refused row's test name. */
       readonly text?: string;
       readonly test?: string;
+      /** PR-545: the mutant a LIVE request ran; absent for any other close. */
+      readonly mutantId?: string;
       /** PR-100: the request kind in flight on the lane when it closed, else `idle`. */
       readonly phase?: "warmup" | "prefetch" | "live" | "baseline" | "idle";
     }) => void,
@@ -904,6 +1051,12 @@ export interface ExecutionBackend {
    * only. None means not installed (a first publish); two means there is no one installed base.
    */
   installedVersions?(appId: string): Promise<readonly string[]>;
+
+  /**
+   * PR-559 (R1280), OPTIONAL: the deployed LethAL Control version (`HarnessInfo.semver`). Present on bcdev only. A
+   * resume binds it with the BC build; absent or a failed read is "unknown", which a resume refuses.
+   */
+  controlVersion?(): Promise<string>;
 
   /**
    * R847, OPTIONAL (needs control app 1.0.0.25 or newer): who owns each object, read by key. Present on bcdev

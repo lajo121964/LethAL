@@ -9,24 +9,82 @@ import { ENTRIES_CHUNK_CAP } from "./al-runner-v3-entries";
 import type { TestMethodRef } from "./backend";
 import type { RunEvent } from "./events";
 import { testKeyOf } from "./selection";
-
-/** A window holds mutants until their estimated covering-test time would pass this. */
-export const WINDOW_TIME_CAP_MS = 600_000;
+import type { TierSlowdownStop } from "./tier-slowdown";
 
 /**
- * PR-99 r6 (§13): the caps of a window under the split prefetch, N lanes: N times the time. Its N lanes share the
- * window, so it still takes about `WINDOW_TIME_CAP_MS` of wall, and the time budget (checked between windows) is
- * still read about that often.
+ * PR-644 (R1315): a window holds mutants until their covering TEST METHODS would pass this (a lane's worth; under the
+ * split, times the lanes). A count, never a clock: the baseline's measured time moved with load (one scope cut 2 to 7
+ * windows; the same 410 mutants were 228,885 test methods in every arm). Amendment 4: 75,000, since a test method's
+ * cost varies 5-10x between scopes (about 6.5 ms on that scope, 35.5-75 ms on c8's full DO). At 12,000 that scope cut
+ * 5 windows where the time cut gave 1, at +10.5% wall. 75,000 gives it 1 window and c8's full DO 4, replayed per batch.
+ * Spec: docs/superpowers/specs/2026-12-03-pr644-load-independent-windows.md.
+ */
+export const WINDOW_METHOD_CAP = 75_000;
+/**
+ * PR-644: the range the test-only knob (`LETHAL_V3_TEST_WINDOW_METHODS`) may set a lane's cap to. Down to 1, so a
+ * gate leg on a small fixture (a few test methods a mutant) can force one mutant a window.
+ */
+export const WINDOW_METHOD_CAP_MIN = 1;
+export const WINDOW_METHOD_CAP_MAX = 100_000;
+
+export interface WindowCaps {
+  /** Test methods a window may hold (one per test ref; a whole-codeunit ref counts its green baseline tests). */
+  readonly methods: number;
+  /** Request entries a window may hold (its codeunits or tests, plus one echo a mutant). */
+  readonly entries: number;
+  /** PR-644 Amendment 1: estimated covering-test time a window may hold; set only by `windowCaps` under a budget. */
+  readonly timeMs?: number;
+}
+
+/**
+ * PR-644 Amendment 1: without the split a window's whole prefetch runs before any of it is scored, and a `--time-budget`
+ * stop leaves the whole window out. So under a budget (and only there) a window also closes at this much of the
+ * estimate, bounding what a stop discards. It moves with load, as all windows did before PR-644.
+ */
+export const WINDOW_TIME_CAP_MS = 600_000;
+
+function laneMethodCap(laneMethods: number): number {
+  if (
+    !Number.isInteger(laneMethods) ||
+    laneMethods < WINDOW_METHOD_CAP_MIN ||
+    laneMethods > WINDOW_METHOD_CAP_MAX
+  )
+    throw new Error(
+      `window caps: a lane's cap must be ${WINDOW_METHOD_CAP_MIN}-${WINDOW_METHOD_CAP_MAX} test methods; got ${laneMethods}`,
+    );
+  return laneMethods;
+}
+
+/**
+ * PR-644: the caps of a window without the split: one lane's test methods, `ENTRIES_CHUNK_CAP` request entries, and
+ * (Amendment 1) `WINDOW_TIME_CAP_MS` of the estimate when the run has a time budget.
+ */
+export function windowCaps(
+  /** PR-644: TEST-ONLY cap (`LETHAL_V3_TEST_WINDOW_METHODS`); undefined: `WINDOW_METHOD_CAP`. */
+  laneMethods: number = WINDOW_METHOD_CAP,
+  budgeted = false,
+): WindowCaps {
+  return {
+    methods: laneMethodCap(laneMethods),
+    entries: ENTRIES_CHUNK_CAP,
+    ...(budgeted ? { timeMs: WINDOW_TIME_CAP_MS } : {}),
+  };
+}
+
+/**
+ * PR-99 r6 (§13): the caps of a window under the split prefetch, N lanes: N times a lane's test methods, so each lane
+ * still gets about a lane's worth.
  * PR-121 (a): no entries cap. Under the split each lane prefetches only its own unit, chunked per request
  * (`groupsThatFit`), so a window's entries size no request; the cap only let one dense scope fill a window alone
  * while the other lanes waited at its barrier (32.5% of lane time on a DO slice).
  */
-export function splitWindowCaps(lanes: number): {
-  readonly timeMs: number;
-  readonly entries: number;
-} {
+export function splitWindowCaps(
+  lanes: number,
+  /** PR-644: TEST-ONLY cap a lane (`LETHAL_V3_TEST_WINDOW_METHODS`); undefined: `WINDOW_METHOD_CAP`. */
+  laneMethods: number = WINDOW_METHOD_CAP,
+): WindowCaps {
   if (!Number.isInteger(lanes) || lanes < 1) throw new Error(`splitWindowCaps: lanes ${lanes}`);
-  return { timeMs: WINDOW_TIME_CAP_MS * lanes, entries: Number.POSITIVE_INFINITY };
+  return { methods: laneMethodCap(laneMethods) * lanes, entries: Number.POSITIVE_INFINITY };
 }
 
 /** The estimate is worth a warning line above this. */
@@ -59,14 +117,32 @@ export function codeunitTotals(baselineDuration: ReadonlyMap<string, number>): M
   return out;
 }
 
-/** One mutant's estimated covering-test time and entry count (its codeunits or tests, plus the echo). */
+/** PR-644: each codeunit's green baseline test count (the keys of the baseline's durations). */
+export function codeunitTestCounts(
+  baselineDuration: ReadonlyMap<string, number>,
+): Map<number, number> {
+  const out = new Map<number, number>();
+  for (const key of baselineDuration.keys()) {
+    const cu = Number(key.slice(0, key.indexOf("::")));
+    out.set(cu, (out.get(cu) ?? 0) + 1);
+  }
+  return out;
+}
+
+/**
+ * One mutant's estimated covering-test time, its request entry count (its codeunits or tests, plus the echo), and
+ * (PR-644) its test methods: one a test ref, a whole-codeunit ref its codeunit's green tests, and never less than 1
+ * a ref (a ref the baseline has no count for still costs 1, so a window always closes).
+ */
 export function mutantCost(
   refs: readonly TestMethodRef[],
   model: CostModel,
   totals: ReadonlyMap<number, number>,
-): { readonly ms: number; readonly entries: number } {
+  counts?: ReadonlyMap<number, number>,
+): { readonly ms: number; readonly entries: number; readonly methods: number } {
   const seen = new Set<string>();
   let ms = 0;
+  let methods = 0;
   for (const r of refs) {
     const whole = model.wholeCodeunit?.(r.codeunitId) === true;
     const key = whole ? `cu:${r.codeunitId}` : testKeyOf(r);
@@ -75,29 +151,31 @@ export function mutantCost(
     ms += whole
       ? (totals.get(r.codeunitId) ?? model.fallbackMs)
       : (model.baselineDuration.get(testKeyOf(r)) ?? model.fallbackMs);
+    methods += whole ? Math.max(1, counts?.get(r.codeunitId) ?? 1) : 1;
   }
-  return { ms, entries: seen.size + 1 };
+  return { ms, entries: seen.size + 1, methods };
 }
 
 /**
  * The batch's mutants cut into windows, in manifest order. A window ends when the next covered
- * mutant would pass the time cap or the entry cap; a mutant over either cap goes alone. An uncovered
- * mutant costs nothing and stays in the window it falls in.
+ * mutant would pass the test-method cap or the entry cap; a mutant over either cap goes alone. An
+ * uncovered mutant costs nothing and stays in the window it falls in.
+ * PR-644 (R1315): cut by test methods, not by the baseline's measured time, so the same coverage cuts the
+ * same windows on any load. The time model still prices the estimate, the budget and the costliest order.
  */
 export function cutWindows(
   mutants: readonly MutantManifestEntry[],
   perMutantTests: ReadonlyMap<string, readonly TestMethodRef[]>,
   model: CostModel,
-  caps: { readonly timeMs: number; readonly entries: number } = {
-    timeMs: WINDOW_TIME_CAP_MS,
-    entries: ENTRIES_CHUNK_CAP,
-  },
+  caps: WindowCaps = windowCaps(),
 ): MutantManifestEntry[][] {
   const totals = codeunitTotals(model.baselineDuration);
+  const counts = codeunitTestCounts(model.baselineDuration);
   const windows: MutantManifestEntry[][] = [];
   let cur: MutantManifestEntry[] = [];
-  let ms = 0;
+  let methods = 0;
   let entries = 0;
+  let ms = 0;
   let curCovered = 0;
   for (const m of mutants) {
     const refs = perMutantTests.get(m.mutantId);
@@ -105,21 +183,45 @@ export function cutWindows(
       cur.push(m);
       continue;
     }
-    const c = mutantCost(refs, model, totals);
-    if (curCovered > 0 && (ms + c.ms > caps.timeMs || entries + c.entries > caps.entries)) {
+    const c = mutantCost(refs, model, totals, counts);
+    if (
+      curCovered > 0 &&
+      (methods + c.methods > caps.methods ||
+        entries + c.entries > caps.entries ||
+        (caps.timeMs !== undefined && ms + c.ms > caps.timeMs))
+    ) {
       windows.push(cur);
       cur = [];
-      ms = 0;
+      methods = 0;
       entries = 0;
+      ms = 0;
       curCovered = 0;
     }
     cur.push(m);
-    ms += c.ms;
+    methods += c.methods;
     entries += c.entries;
+    ms += c.ms;
     curCovered += 1;
   }
   if (cur.length > 0) windows.push(cur);
   return windows;
+}
+
+/** PR-644: the covered mutants' test methods, summed (the figure the window notice prints). */
+export function windowMethodsTotal(
+  mutants: readonly MutantManifestEntry[],
+  perMutantTests: ReadonlyMap<string, readonly TestMethodRef[]>,
+  model: CostModel,
+): number {
+  const totals = codeunitTotals(model.baselineDuration);
+  const counts = codeunitTestCounts(model.baselineDuration);
+  let sum = 0;
+  for (const m of mutants) {
+    const refs = perMutantTests.get(m.mutantId);
+    if (refs !== undefined && refs.length > 0)
+      sum += mutantCost(refs, model, totals, counts).methods;
+  }
+  return sum;
 }
 
 /** The estimate before the mutant phase: covered mutants and their summed covering-test time. */
@@ -172,6 +274,16 @@ export interface DaemonChurnStop {
 export const V3_DAEMON_CHURN_CLOSES = 10;
 
 /**
+ * PR-545 (R1276): this many LIVE refusal closes caused by ONE mutant end that mutant `error`
+ * (`al-runner-v3-mutant-churn-cap`): none of its remaining covering tests is sent. One below the session guard's
+ * count, so one runaway mutant never reaches the guard that stops the whole session.
+ */
+export const V3_MUTANT_REFUSAL_CLOSE_CAP = V3_DAEMON_CHURN_CLOSES - 1;
+
+/** PR-545: the named cause a capped mutant's rows and stored note start with. */
+export const V3_MUTANT_CHURN_CAP_CAUSE = "al-runner-v3-mutant-churn-cap:";
+
+/**
  * PR-250: the churn guard over the session's event stream. `see` returns the stop on the close that
  * reaches `V3_DAEMON_CHURN_CLOSES` on one lane, once; a `mutant-scored` resets every lane. Only closes in
  * the `mutants` phase count (by `phase-entered`; the close's own `phase` says `baseline` for a coverage
@@ -181,14 +293,21 @@ export class DaemonChurnGuard {
   private readonly runs = new Map<number, number>();
   private inMutants = false;
   private tripped = false;
+  /**
+   * PR-545 (amendment 1): `capped` says whether a mutant ended at its live refusal-close cap. Such a finish does
+   * NOT reset the guard, so a run of capped mutants still trips it; a clean finish resets as ever.
+   */
+  constructor(private readonly capped: (mutantId: string) => boolean = () => false) {}
   /** PR-281: a lane finished a mutant (parallel lanes). N = 1 resets through `mutant-scored`. */
-  finished(): void {
+  finished(mutantId?: string): void {
+    if (mutantId !== undefined && this.capped(mutantId)) return;
     this.runs.clear();
   }
   see(e: RunEvent): DaemonChurnStop | undefined {
     if (e.type === "phase-entered") this.inMutants = e.phase === "mutants";
-    else if (e.type === "mutant-scored") this.runs.clear();
-    else if (e.type === "serve-daemon-closed" && this.inMutants && !this.tripped) {
+    else if (e.type === "mutant-scored") {
+      if (!this.capped(e.mutant.mutantId)) this.runs.clear();
+    } else if (e.type === "serve-daemon-closed" && this.inMutants && !this.tripped) {
       const lane = e.lane ?? 0;
       const closes = (this.runs.get(lane) ?? 0) + 1;
       this.runs.set(lane, closes);
@@ -216,9 +335,13 @@ export class TimeBudget {
       }
     | undefined;
   constructor(
-    readonly seconds: number,
+    /** PR-621 (R1299): set again only by `SessionConfig.rescaleTimeBudget` (a nested recheck's scaled budget). */
+    public seconds: number,
     private readonly startMs: number,
-    private readonly now: () => number,
+    /** PR-599: public, so a mutant's call costs are timed on the same (seamed) monotonic clock. */
+    readonly now: () => number,
+    /** PR-725 (R1373): the budget is the recheck's own (`rescaleTimeBudget`), not a user's `--time-budget`. */
+    readonly internal = false,
   ) {}
   /** R955: set by `stop()` (a SIGTERM or SIGINT); the budget is then spent, whatever the clock says. */
   signalled = false;
@@ -244,8 +367,16 @@ export class TimeBudget {
   stopForChurn(info: DaemonChurnStop): void {
     this.churn ??= info;
   }
+  /**
+   * PR-466 (R1228): set by the tier-slowdown stop. Spends the budget like the churn guard and, like it, is NOT a
+   * signal: no quarantine, and a later real signal or quarantine keeps its own meaning.
+   */
+  slowdown: TierSlowdownStop | undefined;
+  stopForTierSlowdown(info: TierSlowdownStop): void {
+    this.slowdown ??= info;
+  }
   remainingMs(): number {
-    if (this.signalled || this.churn !== undefined) return 0;
+    if (this.signalled || this.churn !== undefined || this.slowdown !== undefined) return 0;
     return this.startMs + this.seconds * 1000 - this.now();
   }
   get exhausted(): boolean {

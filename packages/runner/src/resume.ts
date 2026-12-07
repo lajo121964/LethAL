@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { MutantManifestEntry } from "@lethal/schemata";
+import { type MutantManifestEntry, identityTupleOf } from "@lethal/schemata";
 import type { CoverageMode, StopEvidence } from "./backend";
 import type { LineRange } from "./line-filter";
 import {
@@ -13,7 +13,7 @@ import {
   serializeKey,
   twinSiteOf,
 } from "./selection";
-import type { MutantVerdict, MutantVerdictRow, RunnerKind } from "./store";
+import type { MutantVerdict, MutantVerdictRow, RunnerKind, StoredReach } from "./store";
 
 /**
  * R47 — resuming an aborted run.
@@ -135,6 +135,11 @@ export interface CarriedVerdict {
   readonly coveringTests?: readonly string[];
   readonly coverageAttribution?: CoverageAttribution;
   readonly unplaceable?: boolean;
+  /** R1317: the prior row's decided reach and the run that measured it (`MutantVerdictRow.reach`). */
+  readonly reach?: StoredReach;
+  /** PR-456: the batch of the prior run this row came from. A survivor carried across a restart is
+   *  checked against THAT batch's baseline (`assertRestartRowBatch`). */
+  readonly batchIndex?: number;
 }
 
 export interface ResumeIndex {
@@ -165,6 +170,20 @@ export interface ResumeIndex {
    * blocks every mutant behind it. `--retry-stranded` overrides.
    */
   readonly strandedKeys: ReadonlySet<string>;
+  /**
+   * R1227: prior rows recorded inside the run's degraded window (the tier had stopped answering lease
+   * renews) that this session will re-run: they read as `error`. Counted in `nonCarryableRows` too,
+   * and said so in the warning. A stranded row among them is re-run once, not skipped.
+   */
+  readonly degradedWindowRows: number;
+  /**
+   * PR-627 (R1316): EVERY identity key the resumed run recorded a row for, whatever its verdict and even when ambiguous
+   * or not carryable (an `error`, an unreproduced kill), and rule 2's member site of every row that has one. Only to
+   * tell a re-measured mutant from one past the earlier run's frontier on the progress line (`wasRecorded`); never to
+   * carry.
+   */
+  readonly recordedKeys: ReadonlySet<string>;
+  readonly recordedSites: ReadonlySet<string>;
   /**
    * R307 section 3 (fail closed): loose tuples of files this run refused under the header rule. A
    * mutant matching one is not carried (`isCarryDisabled`), but a stranded skip still holds. Set by
@@ -208,6 +227,13 @@ export function buildResumeIndex(
    * re-run instead. Directional, like `stopHungSessions`, and not in the fingerprint.
    */
   killsMustReproduce = false,
+  /**
+   * PR-456: the prior run measured on another database (the server restarted and lost it). Then a
+   * `survived` row carries (after its batch's baseline compared equal); a kill or `timeout-killed` stays
+   * in the index only so its killer can seed R197's ledger, and is re-run; `known-survivor` is not
+   * carried (its history lend is today's `--skip-known-survivors` path).
+   */
+  acrossRestart = false,
 ): ResumeIndex {
   const seen = new Map<string, MutantVerdictRow[]>();
   // R391: the same rows grouped by (file, tuple), for rule 2.
@@ -248,6 +274,7 @@ export function buildResumeIndex(
     !(row.verdict === "timeout-killed" && row.stopEvidence === "v3-cpu-stop");
   const carryableRow = (row: MutantVerdictRow): boolean =>
     CARRYABLE_VERDICTS.has(row.verdict) &&
+    (!acrossRestart || row.verdict !== "known-survivor") &&
     (row.verdict !== "timeout-killed" || stopHungSessions) &&
     !unreproducedKill(row);
 
@@ -256,12 +283,22 @@ export function buildResumeIndex(
   let ambiguousKeys = 0;
   let nonCarryableRows = 0;
   let unreproducedKills = 0;
+  let degradedWindowRows = 0;
   for (const [key, bucket] of seen) {
     // R53: checked BEFORE the ambiguity and carryability rules, and across every row in the bucket.
     // A stranding mutant must be recognised even when its identity key collides with a sibling,
     // because the consequence of missing it is not a lost verdict — it is a resume that hangs on
     // the same mutant forever and can never reach the ones behind it.
-    if (bucket.some((r) => isStrandedNote(r.failureNote))) strandedKeys.add(key);
+    // R1227: a stranded note inside the degraded window was written by a tier that had stopped
+    // answering, so it proves nothing about the mutant: it is re-run once, not skipped. Only a
+    // MEASURED strand: a row that is itself a resume's skip (STRANDED_SKIP_NOTE) carries an earlier
+    // run's measured strand, so it stays a stranded key inside the window too.
+    const inWindowRerun = (r: MutantVerdictRow) =>
+      r.inDegradedWindow === true && r.failureNote !== STRANDED_SKIP_NOTE;
+    if (bucket.some((r) => !inWindowRerun(r) && isStrandedNote(r.failureNote))) {
+      strandedKeys.add(key);
+    }
+    degradedWindowRows += bucket.filter((r) => inWindowRerun(r) && r.verdict === "error").length;
     if (bucket.length > 1) {
       ambiguousKeys += 1;
       continue;
@@ -291,6 +328,13 @@ export function buildResumeIndex(
     nonCarryableRows,
     unreproducedKills,
     strandedKeys,
+    degradedWindowRows,
+    recordedKeys: new Set(seen.keys()),
+    recordedSites: new Set(
+      [...bySite].flatMap(([site, bucket]) =>
+        bucket.flatMap((r) => (r.memberHash !== null ? [memberSiteOf(site, r.memberHash)] : [])),
+      ),
+    ),
   };
 }
 
@@ -299,6 +343,7 @@ function carriedOf(row: MutantVerdictRow): CarriedVerdict {
   return {
     verdict: row.verdict,
     durationMs: row.durationMs,
+    batchIndex: row.batchIndex,
     ...(row.killingTest !== undefined ? { killingTest: row.killingTest } : {}),
     ...(row.failureNote !== undefined ? { failureNote: row.failureNote } : {}),
     ...(row.killingTestFailure !== undefined ? { killingTestFailure: row.killingTestFailure } : {}),
@@ -312,6 +357,7 @@ function carriedOf(row: MutantVerdictRow): CarriedVerdict {
       ? { coverageAttribution: row.coverageAttribution }
       : {}),
     ...(row.unplaceable !== undefined ? { unplaceable: row.unplaceable } : {}),
+    ...(row.reach !== undefined ? { reach: row.reach } : {}),
   };
 }
 
@@ -333,6 +379,29 @@ export function wasStranded(index: ResumeIndex, m: MutantManifestEntry): boolean
  * unchanged enclosing member, else none). Edits outside the member can still carry under rule 2.
  * One exception (R621): a stored `no-coverage` never carries; it is re-derived.
  */
+/**
+ * PR-505: the verdict the resumed run RECORDED for `m`, by key or by rule 2's member site, whatever the carry rules
+ * decide; undefined when it recorded none. Used only to name what a resume re-runs (`resume-recorded-not-carried`),
+ * never to carry.
+ */
+export function recordedVerdictOf(index: ResumeIndex, m: MutantManifestEntry): string | undefined {
+  const byKey = index.carryable.get(serializeKey(identityKeyOf(m)))?.verdict;
+  if (byKey !== undefined) return byKey;
+  if (m.memberHash === undefined) return undefined;
+  return index.carryableBySite.get(
+    memberSiteOf(twinSiteOf(m.file, identityTupleOf(m)), m.memberHash),
+  )?.verdict;
+}
+
+/** PR-627 (R1316): whether the resumed run recorded ANY row for `m`, by key or by rule 2's member site. Never a carry. */
+export function wasRecorded(index: ResumeIndex, m: MutantManifestEntry): boolean {
+  if (index.recordedKeys.has(serializeKey(identityKeyOf(m)))) return true;
+  return (
+    m.memberHash !== undefined &&
+    index.recordedSites.has(memberSiteOf(twinSiteOf(m.file, identityTupleOf(m)), m.memberHash))
+  );
+}
+
 export function carriedVerdictFor(
   index: ResumeIndex,
   m: MutantManifestEntry,
@@ -467,6 +536,8 @@ export interface SessionFingerprintInput {
   readonly v3RefusedCutTail?: true;
   /** PR-256: `alRunnerV3.stopGroups` is on: mutant requests carry per-entry stop groups. Only when on, so no other digest moves. */
   readonly v3StopGroups?: true;
+  /** PR-402: `alRunnerV3.loginReplay` is on. Only when on, so no other digest moves. */
+  readonly v3LoginReplay?: true;
   /** PR-303: `LETHAL_V3_REACH_PRUNE=on`: test codeunits that cannot reach a mutant's site are left out. Only when on, so no other digest moves. */
   readonly v3ReachPrune?: true;
   /**
@@ -474,6 +545,15 @@ export interface SessionFingerprintInput {
    * walk-on (default) digest is the one a run recorded before the knob existed.
    */
   readonly v3CarryWalkOff?: true;
+  /** PR-410: `LETHAL_V3_CARRY_SKIP=off`. Only when OFF, so every default digest is unchanged. */
+  readonly v3CarrySkipOff?: true;
+  /** PR-472: `--no-kill-ledger`. Only when on, so every default digest is unchanged. */
+  readonly killLedgerOff?: true;
+  /** PR-466: `--tier-slowdown-stop`. Only when on, so every default digest is unchanged. */
+  readonly tierSlowdownStop?: true;
+  /** PR-556 (R1279): `--hybrid-from`'s v3 report sha256, audit size and seed (one canonical JSON text). Only when given,
+   *  so every other digest is unchanged: a hybrid run resumes only a run that gated and drew as it will. */
+  readonly hybrid?: string;
   readonly selectorIds: {
     readonly selectorId: number;
     readonly controlId: number;
@@ -567,8 +647,13 @@ export function sessionFingerprint(input: SessionFingerprintInput): string {
     ...(input.v3Companies !== undefined ? { v3Companies: input.v3Companies } : {}), // PR-282
     ...(input.v3RefusedCutTail === true ? { v3RefusedCutTail: true } : {}), // PR-297
     ...(input.v3StopGroups === true ? { v3StopGroups: true } : {}), // PR-256
+    ...(input.v3LoginReplay === true ? { v3LoginReplay: true } : {}), // PR-402
     ...(input.v3ReachPrune === true ? { v3ReachPrune: true } : {}), // PR-303
     ...(input.v3CarryWalkOff === true ? { v3CarryWalkOff: true } : {}), // PR-340
+    ...(input.v3CarrySkipOff === true ? { v3CarrySkipOff: true } : {}), // PR-410
+    ...(input.killLedgerOff === true ? { killLedgerOff: true } : {}), // PR-472
+    ...(input.tierSlowdownStop === true ? { tierSlowdownStop: true } : {}), // PR-466
+    ...(input.hybrid !== undefined ? { hybrid: input.hybrid } : {}), // PR-556
     selectorIds: [
       input.selectorIds.selectorId,
       input.selectorIds.controlId,

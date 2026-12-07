@@ -23,21 +23,28 @@ import {
   BURN_HUGE,
   BURN_RELATIVE_FACTOR,
   BURN_TRIES,
+  EARLIER_KILLER_A,
+  EARLIER_KILLER_B,
   MESSAGE_PREFIX_REASON,
   SERVE_CASES,
   SERVE_TESTS_AL,
+  STOP_EARLIER_KILLER_FACT,
+  STOP_EARLIER_KILLER_REQUESTS,
   STOP_GROUPS_FACT,
   STOP_GROUPS_REQUESTS,
   type StopAnswer,
+  TESTPAGE_OPEN_TEXT,
   type V3ContractResult,
   type V3KeepApp,
   type V3ProbeEnv,
   V3_CAPABILITY_FACTS,
   V3_CARRY_FACT,
+  V3_ENTRY_FACTS,
   V3_KEEP_APP_FAMILIES,
   V3_KEEP_CASES,
   burnerArgv,
   classifySleep,
+  judgeStopEarlierKiller,
   judgeStopGroups,
   leastBusyCore,
   parseAllowedCores,
@@ -678,6 +685,67 @@ function stopGroupsAnswer(req: Record<string, unknown>): CapAnswer {
   return { tests, summary: {} };
 }
 
+/** PR-452: is this serve request the stop-groups-earlier-killer fact's? */
+const isEarlierKillerRequest = (q: Record<string, unknown>): boolean =>
+  Array.isArray(q.sourcePaths) && folderName(String(q.sourcePaths[0])) === STOP_EARLIER_KILLER_FACT;
+
+/**
+ * PR-452: what `current` (edge-e5176a9fd) answered the three requests in the smoke: plain, A fails on its own
+ * Error and B on the open TestPage; stop-grouped, B is skipped naming A; B alone passes.
+ */
+function earlierKillerAnswer(req: Record<string, unknown>): CapAnswer {
+  const e = ((req.entries ?? []) as { id: string; test: string; stopGroup?: string }[])[0];
+  const A = {
+    name: EARLIER_KILLER_A,
+    entry: e?.id,
+    status: "fail",
+    message: "A fails before Close",
+  };
+  if (e?.test === EARLIER_KILLER_B)
+    return { tests: [{ name: EARLIER_KILLER_B, entry: e.id, status: "pass" }], summary: {} };
+  const B =
+    req.stopAfterFirstFailure === true && e?.stopGroup !== undefined
+      ? { status: "error", notRun: true, message: skipText(EARLIER_KILLER_A, e.stopGroup) }
+      : { status: "fail", message: TESTPAGE_OPEN_TEXT };
+  return { tests: [A, { name: EARLIER_KILLER_B, entry: e?.id, ...B }], summary: {} };
+}
+
+/** PR-442: is this serve request the entry facts'? (its apps live under `entry-no-cross`) */
+const isEntryRequest = (q: Record<string, unknown>): boolean =>
+  Array.isArray(q.sourcePaths) && String(q.sourcePaths[0]).includes("entry-no-cross");
+
+/** PR-442: what `current` answers an entry request (probe v2's rows): a clean reader per entry, a carrying control after the writer. */
+function entryAnswer(req: Record<string, unknown>): CapAnswer {
+  const tests: Record<string, unknown>[] = [];
+  for (const e of (req.entries ?? []) as {
+    id: string;
+    test: string;
+    resources: Record<string, string>;
+    excludeTests?: string[];
+  }[]) {
+    const all = ["A_Reader1", "B_Writer", "C_Reader2"];
+    const methods = e.test.endsWith(".")
+      ? all.filter((m) => !(e.excludeTests ?? []).includes(`Codeunit50460.${m}`))
+      : [e.test.split(".")[1] ?? ""];
+    const res = e.resources["active-mutant.txt"] ?? "";
+    let w = false;
+    for (const m of methods) {
+      const name = `Codeunit50460.${m}`;
+      if (m === "B_Writer") {
+        w = true;
+        tests.push({ name, entry: e.id, status: "pass" });
+      } else
+        tests.push({
+          name,
+          entry: e.id,
+          status: "fail",
+          message: `MEASURED lasterr=[] selector=${res} fresh=${res} appSI=${w ? 7 : 0} testSI=${w ? 8 : 0} global=${w ? 9 : 0} lib=${w ? 5 : 0} workdate=${w ? "2031-01-01" : "2026-11-25"} language=${w ? 1030 : 1033} temp=${w ? 1 : 0} static=${w ? 2 : 0} manual=${w ? 1 : 0} rows=0 iso=No seq=No`,
+        });
+    }
+  }
+  return { tests, summary: {} };
+}
+
 /** A fake `alrunner serve`: answers every runTests with `rows`; records each argv and request. */
 function fakeServe(
   rows: Record<string, { status: string; notRun?: boolean; message?: string }> = SERVE_ROWS,
@@ -714,12 +782,20 @@ function fakeServe(
           : undefined;
         if (
           req.command === "runTests" &&
-          (capFact?.startsWith("batch-") === true || capFact === "stop-groups")
+          (capFact?.startsWith("batch-") === true ||
+            capFact === "stop-groups" ||
+            capFact === STOP_EARLIER_KILLER_FACT ||
+            isEntryRequest(req))
         ) {
-          // PR-114a: a capability fact's request (its own scratch folder is named for it). PR-342: and stop-groups'.
-          const def =
-            capFact === "stop-groups" ? stopGroupsAnswer(req) : capabilityAnswer(capFact, req);
-          const ans = o.cap?.(capFact, req, def) ?? def;
+          // PR-114a: a capability fact's request (its own scratch folder is named for it). PR-342: and stop-groups'. PR-442: and the entry facts'. PR-452: and stop-groups-earlier-killer's.
+          const def = isEntryRequest(req)
+            ? entryAnswer(req)
+            : capFact === "stop-groups"
+              ? stopGroupsAnswer(req)
+              : capFact === STOP_EARLIER_KILLER_FACT
+                ? earlierKillerAnswer(req)
+                : capabilityAnswer(capFact ?? "", req);
+          const ans = o.cap?.(capFact ?? "", req, def) ?? def;
           const send = (a: CapAnswer): void => {
             if ("hang" in a) late = a.hang;
             else if ("error" in a) emit(JSON.stringify({ error: a.error }));
@@ -805,7 +881,8 @@ describe("R645: the probe's v3 processes run in its scratch dir, not the caller'
     }
     // PR-114a: serve-keep-reasons' daemon and the capability facts' daemon; PR-340: and the carry fact's own; PR-342: and stop-groups'.
     // PR-363: and one fresh daemon per family app, after serve-keep-reasons' own (now 4 + V3_KEEP_APP_FAMILIES)
-    expect(serveCwds).toHaveLength(4 + V3_KEEP_APP_FAMILIES);
+    // PR-442: and the entry facts' two (login replay off, on); PR-452: and stop-groups-earlier-killer's
+    expect(serveCwds).toHaveLength(7 + V3_KEEP_APP_FAMILIES);
     for (const c of serveCwds) {
       expect(c).toBeDefined();
       expect(c).not.toBe(process.cwd());
@@ -853,6 +930,40 @@ describe("R938: the probe runs under the session's environment", () => {
     const { argvs, serve } = await run();
     expect(argvs.some((a) => a.includes("--environment"))).toBe(false);
     expect(serve.argvs[0]).not.toContain("--environment");
+  });
+});
+
+describe("PR-533: a localDeps family app's daemon takes the probe's package folder", () => {
+  const serveWithDeps = async (keepApps: readonly V3KeepApp[]) => {
+    const serve = fakeServe();
+    await runV3ContractProbe({
+      keepApps,
+      alRunnerPath: "/fake/alrunner",
+      expectedVersion: VERSION,
+      packagesDir: "/fake/deps",
+      bcVersion: BC,
+      alcPath: "/fake/alc",
+      alcIo: fakeAlcIo,
+      tasksetPath: "/usr/bin/taskset",
+      startBurner: () => ({ kill: () => {} }),
+      spawn: fakeV3(),
+      serveSpawn: serve.spawn,
+      libraryAssertApp: LIBRARY_ASSERT,
+    });
+    const withDeps = serve.argvs.filter((a) => {
+      const i = a.indexOf("--package-cache");
+      return i >= 0 && a[i + 1] === "/fake/deps";
+    });
+    return { daemons: serve.argvs.length, withDeps: withDeps.length };
+  };
+  // Red: start every family daemon with `[]` again (drop the `app.localDeps` branch), or with the folder always.
+  test("exactly the marked app's daemon gains --package-cache <packagesDir>; the others keep none", async () => {
+    const plain = await serveWithDeps(KEEP_APPS);
+    const marked = await serveWithDeps(
+      KEEP_APPS.map((a, i) => (i === 1 ? { ...a, localDeps: true as const } : a)),
+    );
+    expect(marked.daemons).toBe(plain.daemons);
+    expect(marked.withDeps).toBe(plain.withDeps + 1);
   });
 });
 
@@ -908,12 +1019,30 @@ describe("R612 serve-keep-reasons: a warn fact that pins V3_SERVE_SAFE_REFUSALS 
     // PR-114a: a second daemon, with the same argv, measures the capability facts; PR-340: a third, the carry fact's own; PR-342: a fourth, stop-groups'.
     const serveArgv = [resolve("/fake/alrunner"), "serve", "--test-timeout", "3"];
     // PR-363: and one more per family app (V3_KEEP_APP_FAMILIES), right after the first
-    expect(s.argvs).toEqual(Array.from({ length: 4 + V3_KEEP_APP_FAMILIES }, () => serveArgv));
+    // PR-442: and the entry facts' two daemons, last, with probe442b's argv (packages folder, BC version, no download)
+    const entryArgv = [
+      resolve("/fake/alrunner"),
+      "serve",
+      "--package-cache",
+      "/fake/deps",
+      "--test-timeout",
+      "3",
+      "--bc-version",
+      BC,
+      "--no-download",
+    ];
+    expect(s.argvs).toEqual([
+      ...Array.from({ length: 5 + V3_KEEP_APP_FAMILIES }, () => serveArgv), // PR-452: + stop-groups-earlier-killer's
+      entryArgv,
+      entryArgv,
+    ]);
     const run = s.requests.filter(
       (q) =>
         q.command === "runTests" &&
         !isCapabilityRequest(q) &&
         !isStopGroupsRequest(q) &&
+        !isEarlierKillerRequest(q) &&
+        !isEntryRequest(q) &&
         !String((q.sourcePaths as string[])[0]).startsWith(`${FAKE_KEEP_DIR}/`),
     );
     expect(run.length).toBe(1);
@@ -980,6 +1109,44 @@ describe("R612 serve-keep-reasons: a warn fact that pins V3_SERVE_SAFE_REFUSALS 
       );
     });
   }
+
+  // PR-635 amendment 3: ADR-083 runs B_BindAgain and writes a raw fail carrying ranAfterRefused. Leg C decodes it as a
+  // live run does (asLiveRow), and `ran-after` keeps it: the case reads kept, never UNKEPT.
+  const bindAgainRanAfter = (failure: string) => {
+    const line = "ran after failed test A_BindThenFail (planted); the missing state may cause this";
+    return {
+      ...SERVE_ROWS,
+      "Codeunit50685.B_BindAgain": {
+        status: "fail",
+        notRun: false,
+        message: `${failure}\n${line}`,
+        ranAfterRefused: line,
+      },
+    };
+  };
+  test("PR-635: the binding cascade as a raw ran-after fail is kept under ran-after, and leg C passes", async () => {
+    const rows = bindAgainRanAfter(
+      "The binding of codeunit 50684 was unsuccessful. The codeunit has already been bound.",
+    );
+    const r = await probe({}, fakeServe(rows as typeof SERVE_ROWS).spawn);
+    const f = r.facts.find((x) => x.fact === "serve-keep-reasons");
+    expect(f?.measured).not.toContain("UNKEPT");
+    expect(f?.measured).toContain("cascade-manual-binding: refusal");
+    expect(classifyLegC(r.facts, V3_DEFECT_FACTS, V3_LEG_C_FACTS).outcome).toBe("pass");
+  });
+
+  // Review (delta): as strict as R1019's entry: another failure after the same ran-after line has MOVED (the daemon
+  // keeps it under `ran-after`, so it is not unkept): diverged, and leg C passes with the moved warning.
+  test("PR-635: a ran-after B_BindAgain with another failure than 'already bound' has moved", async () => {
+    const rows = bindAgainRanAfter("something else");
+    const r = await probe({}, fakeServe(rows as typeof SERVE_ROWS).spawn);
+    const f = r.facts.find((x) => x.fact === "serve-keep-reasons");
+    expect(f?.verdict).toBe("diverged");
+    expect(f?.measured).toContain("cascade-manual-binding: MOVED");
+    const c = classifyLegC(r.facts, V3_DEFECT_FACTS, V3_LEG_C_FACTS);
+    expect(c.outcome).toBe("pass");
+    expect(c.lines.join("\n")).toMatch(/al-runner-v3-serve-keep-reason-moved/);
+  });
 
   test("R1000: edge-847b1fa5a's per-kind cascade texts are kept, and a build that runs those tests (plain pass) matches too", async () => {
     const today = await probe({}, fakeServe(TODAY_ROWS).spawn, true);
@@ -1366,6 +1533,10 @@ describe("§8 the contract probe", () => {
         "batch-lane-strict-reruns",
         // PR-342
         "stop-groups",
+        // PR-452
+        "stop-groups-earlier-killer",
+        // PR-442
+        ...V3_ENTRY_FACTS,
       ].sort(),
     );
   });
@@ -1402,6 +1573,8 @@ describe("PR-114a: the eight capability facts", () => {
       ...V3_CAPABILITY_FACTS,
       V3_CARRY_FACT,
       STOP_GROUPS_FACT,
+      STOP_EARLIER_KILLER_FACT,
+      ...V3_ENTRY_FACTS,
     ]);
     expect(v3ContractRefusals(r)).toEqual([]);
     expect(classifyLegC(r.facts, V3_DEFECT_FACTS, V3_LEG_C_FACTS).outcome).toBe("pass");
@@ -1559,9 +1732,15 @@ describe("PR-114a: the eight capability facts", () => {
       return { ...h, write: (l: string) => h.write(l.replaceAll("/", "\\\\")) };
     };
     const r = await probe({}, win);
-    for (const n of [...V3_CAPABILITY_FACTS, V3_CARRY_FACT, STOP_GROUPS_FACT])
+    for (const n of [
+      ...V3_CAPABILITY_FACTS,
+      V3_CARRY_FACT,
+      STOP_GROUPS_FACT,
+      STOP_EARLIER_KILLER_FACT,
+      ...V3_ENTRY_FACTS,
+    ])
       expect(r.facts.find((x) => x.fact === n)?.verdict, n).toBe("matches");
-    expect(r.facts.length).toBe(38);
+    expect(r.facts.length).toBe(53);
     expect(classifyLegC(r.facts, V3_DEFECT_FACTS, V3_LEG_C_FACTS).outcome).toBe("pass");
   });
 
@@ -1577,7 +1756,7 @@ describe("PR-114a: the eight capability facts", () => {
     // the next fact, and every other, reads as if nothing had happened: a fresh daemon after the timeout
     for (const n of V3_CAPABILITY_FACTS.filter((x) => x !== "batch-no-cross-singleinstance"))
       expect(f(n)?.verdict, n).toBe("matches");
-    expect(serve.argvs.length).toBe(5 + V3_KEEP_APP_FAMILIES); // serve-keep-reasons, then PR-363's family daemons, the capability daemon, its replacement, the carry fact's daemon, stop-groups'
+    expect(serve.argvs.length).toBe(8 + V3_KEEP_APP_FAMILIES); // serve-keep-reasons, then PR-363's family daemons, the capability daemon, its replacement, the carry fact's daemon, stop-groups', stop-groups-earlier-killer's (PR-452), the two entry daemons (PR-442)
   });
 
   test("batch-onrun-excluded-no-carry: diverged when the excluded OnRun writer's row reaches the batch", async () => {
@@ -1662,6 +1841,34 @@ describe("PR-114a: the eight capability facts", () => {
     expect(failsAgain.f(F)?.verdict).toBe("diverged");
   });
 
+  // PR-403 (pre-commitment docs/superpowers/specs/2026-11-24-pr403-strict-order-sequential-walk.md): upstream's ADR-070 step 3
+  // (6a31851380, f479ec6c13, d328ade49f) replaced the lane re-run with a sequential walk. Edge e5176a9fd reads exactly two rows:
+  // the writer, then the reader once, both pass. That shape matches too; the re-run still matches; anything else diverges.
+  describe("batch-lane-strict-reruns after ADR-070 step 3 (PR-403)", () => {
+    const F = "batch-lane-strict-reruns";
+    const W = (s = "pass", msg?: string) => ({ ...capRow(50772, "StoresFive", s, msg) });
+    const R = (s = "pass", msg?: string) => ({ ...capRow(50773, "NeedsFive", s, msg) });
+    const withRows = (rows: Record<string, unknown>[]) =>
+      readOf((n, _q, d) => (n === F && "tests" in d ? { ...d, tests: rows } : d));
+
+    test("the sequential walk (writer pass, then the reader once, pass) reads matches", async () => {
+      expect((await withRows([W(), R()])).f(F)?.verdict).toBe("matches");
+    });
+    test("the old re-run (reader fails 'store is 0', then passes) still reads matches", async () => {
+      expect((await readOf()).f(F)?.verdict).toBe("matches");
+    });
+    test.each([
+      ["the reader fails once with no re-run", [W(), R("fail", "store is 0")]],
+      ["the reader before the writer", [R(), W()]],
+      ["a third row after the walk", [W(), R(), W()]],
+      ["the writer fails, the reader passes", [W("fail", "x"), R()]],
+      ["the reader alone", [R()]],
+      ["the reader twice, both pass (no writer)", [R(), R()]],
+    ])("neither shape: %s reads diverged", async (_name, rows) => {
+      expect((await withRows(rows as Record<string, unknown>[])).f(F)?.verdict).toBe("diverged");
+    });
+  });
+
   test("the requests: LethAL's batch body (isolation test, coverage, per-test coverage); one folder per fact; only the strict fact sends strictOrder", async () => {
     const { serve } = await readOf();
     const cap = serve.requests.filter((q) => q.command === "runTests" && isCapabilityRequest(q));
@@ -1698,20 +1905,30 @@ describe("PR-114a: the eight capability facts", () => {
   test("the invented AL: ids in 50700-50789, ten per fact, none in the main probe's 50600-50699, and no DotNet", async () => {
     const seen = new Map<string, string>();
     let stopAl: string | undefined;
+    let ekAl: string | undefined;
     const { r } = await readOf((name, q, def) => {
       const dir = (q.sourcePaths as string[])[0] ?? "";
       if (name === "stop-groups" && stopAl === undefined)
         stopAl = readFileSync(join(dir, "src", "Stop.Codeunit.al"), "utf8");
-      else if (!seen.has(name))
+      else if (name === STOP_EARLIER_KILLER_FACT && ekAl === undefined)
+        ekAl = readFileSync(join(dir, "src", "Stop.Codeunit.al"), "utf8");
+      else if (name !== STOP_EARLIER_KILLER_FACT && name !== "stop-groups" && !seen.has(name))
         seen.set(name, readFileSync(join(dir, "src", "Batch.Codeunit.al"), "utf8"));
       return def;
     });
-    expect(r.facts.length).toBe(38);
+    expect(r.facts.length).toBe(53);
     expect([...seen.keys()].sort()).toEqual([...V3_CAPABILITY_FACTS, V3_CARRY_FACT].sort());
     // PR-342: stop-groups' own AL, ids 50781-50785 (its own scratch folder, so the carry fact's 50780s do not meet it).
     const stopIds = [...(stopAl ?? "").matchAll(/^codeunit (\d+) /gm)].map((m) => Number(m[1]));
     expect(stopIds).toEqual([50781, 50782, 50783, 50784, 50785]);
     expect(stopAl).not.toMatch(/DotNet/);
+    // PR-452: stop-groups-earlier-killer's own block, 50790-50792 (table, page, codeunit), outside 50700-50789.
+    const ekIds = [...(ekAl ?? "").matchAll(/^(?:table|page|codeunit) (\d+) /gm)].map((m) =>
+      Number(m[1]),
+    );
+    expect(ekIds).toEqual([50790, 50791, 50792]);
+    expect(ekAl).toMatch(/^ {4}var\n {8}Card: TestPage "Earlier Killer Card";/m);
+    expect(ekAl).not.toMatch(/DotNet/);
     for (const [name, al] of seen) {
       const ids = [...al.matchAll(/^(?:table|codeunit) (\d+) /gm)].map((m) => Number(m[1]));
       expect(ids.length, name).toBeGreaterThan(2);
@@ -2279,7 +2496,7 @@ describe("§8 the contract probe, continued", () => {
       kind: "contract",
       verdict: "matches",
     });
-    expect(r.facts.length).toBe(38);
+    expect(r.facts.length).toBe(53);
     expect(classifyLegC(r.facts, V3_DEFECT_FACTS, V3_LEG_C_FACTS).outcome).toBe("pass");
   });
 
@@ -2340,6 +2557,24 @@ describe("§8 the contract probe, continued", () => {
   test("R637 r8 (g, review M3): a duplicate ChecksClean row diverges", async () => {
     const plainFail = row(50652, "ChecksClean", "fail", { message: "dirty" });
     expect(await depOf(7, [CUT_TIMEOUT, CUT_NOT_TRUSTED, plainFail])).toBe("diverged");
+  });
+
+  // PR-635 spec §2: ADR-083's shape, a raw fail carrying ranAfterRefused, which the decoder makes a withheld kill.
+  const ADR083_LINE =
+    "ran after refused test HangsDirty (Test exceeded 3s timeout.); the missing state may cause this";
+  const adr083 = (line: string) => ({
+    ...row(50652, "ChecksClean", "fail", { message: `dirty\n${line}` }),
+    ranAfterRefused: line,
+  });
+
+  test("PR-635 (h): ADR-083's shape at exit 1 matches", async () => {
+    expect(await depOf(1, [CUT_TIMEOUT, adr083(ADR083_LINE)])).toBe("matches");
+  });
+
+  test("PR-635 (i): ADR-083's shape at exit 7, or naming another test, diverges", async () => {
+    expect(await depOf(7, [CUT_TIMEOUT, adr083(ADR083_LINE)])).toBe("diverged");
+    const other = ADR083_LINE.replace("HangsDirty", "Other");
+    expect(await depOf(1, [CUT_TIMEOUT, adr083(other)])).toBe("diverged");
   });
 
   test("R637 r8 (review M2): the measured text shows HangsDirty first, then ChecksClean", async () => {
@@ -2485,6 +2720,25 @@ describe("R639 (pre-commitment r9): leg C's BC readings", () => {
     );
   });
 
+  test("PR-635 amendment 2: refusal-cascade reads gone on ADR-083's ran-after fail, keyed on the field", async () => {
+    const line = "ran after refused test HttpGetPublic (r); the missing state may cause this";
+    const ran = (failure: string, l = line) => ({
+      ...row(50654, "LaterFails", "fail", { message: `${failure}\n${l}` }),
+      ranAfterRefused: l,
+    });
+    expect(verdictOf(await at50654(1, [PUBLIC_REFUSED, ran("later")]), "refusal-cascade")).toBe(
+      "gone",
+    );
+    expect(verdictOf(await at50654(1, [PUBLIC_REFUSED, ran("later!")]), "refusal-cascade")).toBe(
+      "diverged",
+    );
+    // Review (delta): the line must name HttpGetPublic as the refused head.
+    const other = "ran after failed test Other (r); the missing state may cause this";
+    expect(
+      verdictOf(await at50654(1, [PUBLIC_REFUSED, ran("later", other)]), "refusal-cascade"),
+    ).toBe("diverged");
+  });
+
   // R-917: rows keep al-runner's stackTrace since R925; a row fact's measured text must not carry it,
   // or every pinned text (status and message only) stops matching and leg C holds a build that did not move.
   test("a row fact's measured text leaves out the row's stackTrace", async () => {
@@ -2590,7 +2844,8 @@ describe("R639 (pre-commitment r9): leg C's BC readings", () => {
     );
   });
 
-  test("P10 (R590, r13; PR-114a; PR-340; PR-342): 38 facts, 9 defect, 18 contract, 1 warn, 10 capability-kind (8 + the carry fact + stop-groups); the old counts 37, 36 and 28 are gate-fail", async () => {
+  // Red (PR-452): drop the `stopEarlierKillerFact` push in runV3ContractProbe, or set V3_LEG_C_FACTS back to 52.
+  test("P10 (R590, r13; PR-114a; PR-340; PR-342; PR-442; PR-452): 53 facts, 9 defect, 18 contract, 1 warn, 25 capability-kind (8 + the carry fact + stop-groups + stop-groups-earlier-killer + 14 entry facts); the old counts 52, 38, 37, 36 and 28 are gate-fail", async () => {
     const r = await probe();
     const kinds = (k: string) => r.facts.filter((f) => f.kind === k).length;
     expect([
@@ -2599,8 +2854,10 @@ describe("R639 (pre-commitment r9): leg C's BC readings", () => {
       kinds("contract"),
       kinds("warn"),
       kinds("capability"),
-    ]).toEqual([38, 9, 18, 1, 10]);
-    expect(V3_LEG_C_FACTS).toBe(38);
+    ]).toEqual([53, 9, 18, 1, 25]);
+    expect(V3_LEG_C_FACTS).toBe(53);
+    expect(classifyLegC(r.facts, V3_DEFECT_FACTS, 52).outcome).toBe("gate-fail");
+    expect(classifyLegC(r.facts, V3_DEFECT_FACTS, 38).outcome).toBe("gate-fail");
     expect(classifyLegC(r.facts, V3_DEFECT_FACTS, 37).outcome).toBe("gate-fail");
     expect(classifyLegC(r.facts, V3_DEFECT_FACTS, 36).outcome).toBe("gate-fail");
     expect(classifyLegC(r.facts, V3_DEFECT_FACTS, 28).outcome).toBe("gate-fail");
@@ -3181,6 +3438,64 @@ describe("PR-340: the carry fact batch-sequential-carry", () => {
     return { spawn, envs, serve };
   };
 
+  // PR-442: the entry facts' six requests are pinned whole: probe442b's three bodies, on the replay-off daemon, then again on the replay-on one.
+  test("PR-442: the entry facts send exactly six requests (T-flag, T-plain, C-method, twice), no coverage, replay off then on", async () => {
+    const serve = fakeServe();
+    const seen: { replay: string | undefined; body: Record<string, unknown> }[] = [];
+    const spawn: ServerSpawnFn = (argv, opts) => {
+      const h = serve.spawn(argv, opts);
+      const replay = mergeChildEnv(opts?.env ?? {}).ALRUNNER_LOGIN_REPLAY;
+      return {
+        ...h,
+        write: (l: string) => {
+          const q = JSON.parse(l) as Record<string, unknown>;
+          if (isEntryRequest(q)) seen.push({ replay, body: q });
+          h.write(l);
+        },
+      };
+    };
+    await probe({}, spawn);
+    const R = "active-mutant.txt";
+    const CU = "Codeunit50460";
+    const cut = [`${CU}.B_Writer`, `${CU}.C_Reader2`];
+    const tEntries = [
+      { id: "e1", resources: { [R]: "MUT-A" }, test: `${CU}.` },
+      { id: "e2", resources: { [R]: "MUT-B" }, test: `${CU}.`, excludeTests: cut },
+    ];
+    const roots = (b: Record<string, unknown>) => ({
+      ...b,
+      sourcePaths: (b.sourcePaths as string[]).map((p) => folderName(p)),
+    });
+    const flag = {
+      command: "runTests",
+      sourcePaths: ["app", "tests"],
+      testIsolation: "test",
+      runSelectedOnly: true,
+      entries: tEntries,
+    };
+    const plain = {
+      command: "runTests",
+      sourcePaths: ["app", "tests"],
+      testIsolation: "test",
+      entries: tEntries,
+    };
+    const method = {
+      command: "runTests",
+      sourcePaths: ["app", "tests"],
+      testIsolation: "codeunit",
+      runSelectedOnly: true,
+      entries: [
+        { id: "e0", resources: { [R]: "MUT-Z" }, test: `${CU}.` },
+        { id: "e1", resources: { [R]: "MUT-A" }, test: `${CU}.B_Writer` },
+        { id: "e2", resources: { [R]: "MUT-B" }, test: `${CU}.A_Reader1` },
+      ],
+    };
+    expect(seen.map((x) => roots(x.body))).toEqual([flag, plain, method, flag, plain, method]);
+    for (const x of seen)
+      expect(Object.keys(x.body).filter((k) => k.startsWith("coverage"))).toEqual([]);
+    expect(seen.map((x) => x.replay)).toEqual(["0", "0", "0", "1", "1", "1"]);
+  });
+
   // Test 8, leg C half. Red (a): drop `serverEnv` from the carry spec in BATCH_FACTS, so its server
   // does not get the variable. Red (b): put AL_STRICT_SEQUENTIAL into `v3ChildEnv`, so every server does.
   test("only the carry fact's OWN server gets AL_STRICT_SEQUENTIAL=1; serve-keep-reasons' and the eight facts' servers do not", async () => {
@@ -3196,7 +3511,13 @@ describe("PR-340: the carry fact batch-sequential-carry", () => {
         expect(r.facts.find((f) => f.fact === V3_CARRY_FACT)?.verdict).toBe("matches");
         // serve-keep-reasons, the eight facts', the carry fact's, then (PR-342) stop-groups'.
         // PR-363: serve-keep-reasons' own and its V3_KEEP_APP_FAMILIES family daemons come first, all without the variable.
-        expect(envs).toHaveLength(3 + 1 + V3_KEEP_APP_FAMILIES);
+        // PR-452: then stop-groups-earlier-killer's (stop-groups' env, no variable).
+        // PR-442: then the two entry daemons (mutant-daemon env: AL_STRICT_SEQUENTIAL=1; login replay off, then on).
+        expect(envs).toHaveLength(6 + 1 + V3_KEEP_APP_FAMILIES);
+        expect(envs.slice(-2).map((e) => mergeChildEnv(e ?? {}).ALRUNNER_LOGIN_REPLAY)).toEqual([
+          "0",
+          "1",
+        ]);
         expect(
           envs.map((e) => mergeChildEnv(e ?? {}).AL_STRICT_SEQUENTIAL),
           `ambient ${ambient}`,
@@ -3205,6 +3526,9 @@ describe("PR-340: the carry fact batch-sequential-carry", () => {
           undefined,
           "1",
           undefined,
+          undefined,
+          "1",
+          "1",
         ]);
       }
     } finally {
@@ -3501,6 +3825,190 @@ describe("PR-342: the stop-groups capability fact (PR-256's alRunnerV3.stopGroup
   });
 });
 
+describe("PR-452: the stop-groups-earlier-killer fact (PR-256 amendments 6-7; gate-only)", () => {
+  /** The three answers as `current` gave them in the smoke, from the fake daemon's model. */
+  const asBuilt = (): { plain: StopAnswer; stop: StopAnswer; alone: StopAnswer } => {
+    const of = (q: Record<string, unknown>): StopAnswer => ({
+      rows: (earlierKillerAnswer(q) as { tests: Record<string, unknown>[] }).tests.map((t) => ({
+        name: String(t.name),
+        status: String(t.status),
+        notRun: t.notRun === true,
+        message: typeof t.message === "string" ? t.message : undefined,
+      })),
+    });
+    return {
+      plain: of(STOP_EARLIER_KILLER_REQUESTS.plain),
+      stop: of(STOP_EARLIER_KILLER_REQUESTS.stop),
+      alone: of(STOP_EARLIER_KILLER_REQUESTS.alone),
+    };
+  };
+  const set = (
+    a: StopAnswer,
+    name: string,
+    r: { status: string; notRun?: boolean; message?: string },
+  ): StopAnswer => ({
+    rows: ("rows" in a ? a.rows : []).map((x) =>
+      x.name === name
+        ? { name, status: r.status, notRun: r.notRun === true, message: r.message }
+        : x,
+    ),
+  });
+
+  // Red: return "diverged" unconditionally, or compare B's plain message to another text.
+  test("all three as measured on current: matches, the rows recorded", () => {
+    const j = judgeStopEarlierKiller(asBuilt());
+    expect(j.verdict).toBe("matches");
+    expect(j.measured).toContain(`${EARLIER_KILLER_B}=fail(${TESTPAGE_OPEN_TEXT})`);
+    expect(j.measured).toContain(`alone: ${EARLIER_KILLER_B}=pass`);
+  });
+
+  // Red: drop the `message === TESTPAGE_OPEN_TEXT` check (or B's plain-fail check) in (a).
+  test("(a) altered alone: B passes in the plain request, or fails with another text, or A passes: diverged", () => {
+    const a = asBuilt();
+    for (const plain of [
+      set(a.plain, EARLIER_KILLER_B, { status: "pass" }),
+      set(a.plain, EARLIER_KILLER_B, { status: "fail", message: "B: Code is " }),
+      set(a.plain, EARLIER_KILLER_B, {
+        status: "error",
+        notRun: true,
+        message: TESTPAGE_OPEN_TEXT,
+      }),
+      set(a.plain, EARLIER_KILLER_A, { status: "pass" }),
+    ])
+      expect(judgeStopEarlierKiller({ ...a, plain }).verdict).toBe("diverged");
+  });
+
+  // Red: drop the `skipNaming(..., EARLIER_KILLER_A)` check in (b).
+  test("(b) altered alone: B runs (the cascade) in the stop request, or the skip names another test: diverged", () => {
+    const a = asBuilt();
+    for (const stop of [
+      set(a.stop, EARLIER_KILLER_B, { status: "fail", message: TESTPAGE_OPEN_TEXT }),
+      set(a.stop, EARLIER_KILLER_B, {
+        status: "error",
+        notRun: true,
+        message: skipText("Codeunit50792.Other", "g"),
+      }),
+      set(a.stop, EARLIER_KILLER_A, { status: "pass" }),
+    ])
+      expect(judgeStopEarlierKiller({ ...a, stop }).verdict).toBe("diverged");
+  });
+
+  // Red: drop the alone checks (row count, B pass) in (c).
+  test("(c) altered alone: B fails alone, or the alone request runs A too: diverged", () => {
+    const a = asBuilt();
+    const twoRows: StopAnswer = {
+      rows: [
+        { name: EARLIER_KILLER_A, status: "fail", notRun: false, message: "A fails before Close" },
+        ...("rows" in a.alone ? a.alone.rows : []),
+      ],
+    };
+    for (const alone of [
+      set(a.alone, EARLIER_KILLER_B, { status: "fail", message: TESTPAGE_OPEN_TEXT }),
+      set(a.alone, EARLIER_KILLER_B, { status: "error", notRun: true, message: "NotRun: x" }),
+      twoRows,
+    ])
+      expect(judgeStopEarlierKiller({ ...a, alone }).verdict).toBe("diverged");
+  });
+
+  // Red: read a refusal as "unmeasurable" (or as rows) in the judge.
+  test("a request the build refuses is diverged; no answer to any request is unmeasurable", () => {
+    const a = asBuilt();
+    const refused: StopAnswer = { refused: "unknown field `stopGroup` in an entry of `entries`" };
+    for (const k of ["plain", "stop", "alone"] as const) {
+      expect(judgeStopEarlierKiller({ ...a, [k]: refused }).verdict, k).toBe("diverged");
+      expect(judgeStopEarlierKiller({ ...a, [k]: { failed: "deadline" } }).verdict, k).toBe(
+        "unmeasurable",
+      );
+    }
+  });
+
+  // Red: send the three requests on separate daemons, or change a request's shape or order.
+  test("the probe sends the three requests to ONE daemon, in order, with the pinned shapes, and reads matches", async () => {
+    const serve = fakeServe();
+    const daemonOf: number[] = [];
+    const spawn: ServerSpawnFn = (argv, opts) => {
+      const h = serve.spawn(argv, opts);
+      const n = serve.argvs.length;
+      return {
+        ...h,
+        write: (l: string) => {
+          if (isEarlierKillerRequest(JSON.parse(l) as Record<string, unknown>)) daemonOf.push(n);
+          h.write(l);
+        },
+      };
+    };
+    const r = await probe({}, spawn);
+    expect(r.facts.find((x) => x.fact === STOP_EARLIER_KILLER_FACT)).toMatchObject({
+      kind: "capability",
+      verdict: "matches",
+    });
+    const sent = serve.requests.filter(isEarlierKillerRequest);
+    expect(sent.map(({ sourcePaths: _, ...q }) => q)).toEqual([
+      { command: "runTests", testIsolation: "test", ...STOP_EARLIER_KILLER_REQUESTS.plain },
+      { command: "runTests", testIsolation: "test", ...STOP_EARLIER_KILLER_REQUESTS.stop },
+      { command: "runTests", testIsolation: "test", ...STOP_EARLIER_KILLER_REQUESTS.alone },
+    ]);
+    expect(daemonOf.length).toBe(3);
+    expect(new Set(daemonOf).size).toBe(1);
+    expect(STOP_EARLIER_KILLER_REQUESTS.alone.entries[0].test).toBe(EARLIER_KILLER_B);
+  });
+
+  // Red: drop the STOP_EARLIER_KILLER_FACT branch in classifyLegC (its diverged becomes gate-fail).
+  test("leg C: diverged is a warning line only (pass); unmeasurable is infra-fail; matches adds no line", async () => {
+    const serve = fakeServe(SERVE_ROWS, {
+      cap: (fact, q, def) =>
+        fact === STOP_EARLIER_KILLER_FACT && q.runSelectedOnly === true
+          ? {
+              tests: [{ name: EARLIER_KILLER_B, status: "fail", message: TESTPAGE_OPEN_TEXT }],
+              summary: {},
+            }
+          : def,
+    });
+    const r = await probe({}, serve.spawn);
+    expect(r.facts.find((x) => x.fact === STOP_EARLIER_KILLER_FACT)?.verdict).toBe("diverged");
+    const c = classifyLegC(
+      r.facts,
+      V3_DEFECT_FACTS,
+      V3_LEG_C_FACTS,
+      V3_WARN_FACTS,
+      undefined,
+      V3_CAPABILITY_FACTS,
+    );
+    expect(c.outcome).toBe("pass");
+    expect(
+      c.lines.filter((l) =>
+        l.startsWith(
+          "al-runner-v3-stop-groups-earlier-killer-moved: stop-groups-earlier-killer: diverged",
+        ),
+      ).length,
+    ).toBe(1);
+    const one = (verdict: string) => [{ fact: STOP_EARLIER_KILLER_FACT, verdict, measured: "m" }];
+    expect(classifyLegC(one("matches"), [], 1)).toEqual({ outcome: "pass", lines: [] });
+    expect(classifyLegC(one("unmeasurable"), [], 1).outcome).toBe("infra-fail");
+    expect(classifyLegC(one("diverged"), [], 1).outcome).toBe("pass");
+  });
+
+  // Red: push stopEarlierKillerFact outside the `gateOnlyTrusted === undefined` guard.
+  test("a session (gate-only) never measures stop-groups-earlier-killer", async () => {
+    const s = fakeServe();
+    const r = await runV3ContractProbe({
+      alRunnerPath: "/fake/alrunner",
+      expectedVersion: VERSION,
+      packagesDir: "/fake/deps",
+      bcVersion: BC,
+      alcPath: "/fake/alc",
+      alcIo: fakeAlcIo,
+      tasksetPath: "/usr/bin/taskset",
+      startBurner: () => ({ kill: () => {} }),
+      spawn: fakeV3(),
+      serveSpawn: s.spawn,
+      gateOnlyTrusted: "the gated build's leg C at 5eb544ef",
+    });
+    expect(r.facts.some((x) => x.fact === STOP_EARLIER_KILLER_FACT)).toBe(false);
+    expect(s.requests.some(isEarlierKillerRequest)).toBe(false);
+  });
+});
+
 describe("PR-363: serve-keep-reasons' per-family apps, each on its own fresh daemon, judged on its own rows", () => {
   const keepFact = (r: V3ContractResult) => r.facts.find((x) => x.fact === "serve-keep-reasons");
   const OTHER = { name: "Codeunit51002.Other", status: "error", notRun: true } as const;
@@ -3572,12 +4080,19 @@ describe("PR-363: serve-keep-reasons' per-family apps, each on its own fresh dae
       expect(f?.verdict).toBe("unmeasurable");
       expect(f?.measured).toContain("the family apps are missing");
       expect(f?.measured).toContain(
-        apps === undefined ? "none given" : `9 of ${V3_KEEP_APP_FAMILIES}`,
+        apps === undefined
+          ? "none given"
+          : `${V3_KEEP_APP_FAMILIES - 1} of ${V3_KEEP_APP_FAMILIES}`,
       );
       // never the old request alone: serve-keep-reasons ran no request at all
       expect(
         s.requests.some(
-          (q) => q.command === "runTests" && !isCapabilityRequest(q) && !isStopGroupsRequest(q),
+          (q) =>
+            q.command === "runTests" &&
+            !isCapabilityRequest(q) &&
+            !isStopGroupsRequest(q) &&
+            !isEarlierKillerRequest(q) &&
+            !isEntryRequest(q),
         ),
       ).toBe(false);
     }
@@ -3686,6 +4201,7 @@ describe("PR-363: serve-keep-reasons' per-family apps, each on its own fresh dae
     const { r } = await raw(short);
     const f = keepFact(r);
     expect(f?.verdict).toBe("unmeasurable");
-    expect(f?.measured).toContain(`10 of 10 families, 10 of ${V3_KEEP_CASES} cases`);
+    const n = V3_KEEP_APP_FAMILIES; // the short manifest: n families, one case each
+    expect(f?.measured).toContain(`${n} of ${n} families, ${n} of ${V3_KEEP_CASES} cases`);
   });
 });

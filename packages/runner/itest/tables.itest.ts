@@ -24,9 +24,9 @@
  * server. See fixtures/README.md for the expected shape.
  */
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { existsSync, writeFileSync } from "node:fs";
+import { mkdir, readFile, readdir } from "node:fs/promises";
+import { basename, delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { MutantManifest, MutantManifestEntry } from "@lethal/schemata";
 import type { ActivationConfig } from "../src/activation";
@@ -43,7 +43,12 @@ import { ContainerDeployer, defaultAlToolPaths, defaultDeployerIo } from "../src
 import { type SessionReport, mutantRef } from "../src/report";
 import { RunMutantTransport } from "../src/run-mutant-transport";
 import { ResultsStore } from "../src/store";
-import { BaselineRecordedError, assertGateBaseline, preflightGateBaseline } from "./baseline-guard";
+import {
+  BaselineRecordedError,
+  assertGateBaseline,
+  preflightGateBaseline,
+  recordRequested,
+} from "./baseline-guard";
 import {
   assertLaunchMatchesConfig,
   itestConfigName,
@@ -52,8 +57,19 @@ import {
   printItestTarget,
   readFixtureConfig,
 } from "./config-path";
+import { holdFixtureStore, openFixtureStore } from "./fixture-store";
 import { TABLES_FIGURES } from "./gate-expected";
 import { emitFailed, emitPassed, emitSkipped } from "./gate-receipt";
+import {
+  finishGateRoot,
+  gateRoot,
+  keepStoreCopy,
+  legRecorder,
+  liveSkips,
+  readSavedLeg,
+  replayRootsOf,
+  savedRunId,
+} from "./gate-scratch";
 import {
   checkGateWarnings,
   collectWarnings,
@@ -74,7 +90,15 @@ import {
   assertReachEvidence,
 } from "./reach-evidence";
 
-if (!process.env.LETHAL_ITEST_TABLES) {
+/**
+ * Replay (R1372): `LETHAL_ITEST_TABLES_REPLAY=<rootA>:<rootB>` (the two roots a failed run kept) runs every OFFLINE
+ * check on what the legs saved, the kept store copy and the deployed manifests under each root, through the same
+ * `gateChecks` sequence as a live run. The live reach control is skipped by name, and the replay ends PARTIAL, never
+ * a pass. No server, no receipt, and it refuses record mode.
+ */
+const REPLAY = process.env.LETHAL_ITEST_TABLES_REPLAY;
+
+if (!process.env.LETHAL_ITEST_TABLES && REPLAY === undefined) {
   console.log(
     "skipped (set LETHAL_ITEST_TABLES=1 and populate the gitignored " +
       "fixtures/sandbox-data/lethal.config.local.json to run against a live dev server)",
@@ -761,15 +785,54 @@ async function readOptionalLaunchConfig(): Promise<LaunchLocalConfig["configurat
   return parsed.configurations[0] ?? {};
 }
 
-interface RunOnceResult {
+/** What a leg's offline checks read (R1372): the same live and in replay. */
+interface LegChecks {
   readonly report: SessionReport;
-  readonly odataCfg: ActivationConfig;
+  /** The leg's root: its `instrumented/` holds the manifests the run deployed. */
+  readonly scratchRoot: string;
   /** R206: `ResultsStore.sessionIdLiveness` for this run, read before the store closes. */
   readonly sessionLiveness: ReturnType<ResultsStore["sessionIdLiveness"]>;
   /** GH-24: every `test_results` row of a `Data Reach Ops` mutant, in run order. */
   readonly reachControlRuns: readonly ReachControlRun[];
   /** R582: `killReproductionFailures` for this run, read before the store closes. */
   readonly repro: readonly string[];
+}
+
+interface RunOnceResult extends LegChecks {
+  readonly odataCfg: ActivationConfig;
+}
+
+const OWN_RUN_FILE = "own-run.json";
+const STORE_COPY = "store-copy.sqlite";
+
+/**
+ * A leg's offline reads on what it SAVED (R1372): live right after the session (the fixture's store), or in replay
+ * (the kept store copy). `runIdOf` is read after the warnings check, as before R1372.
+ */
+async function readLeg(
+  scratchRoot: string,
+  leg: "first" | "second",
+  store: ResultsStore,
+  runIdOf: () => number,
+): Promise<LegChecks> {
+  const { report, warnings } = await readSavedLeg(join(scratchRoot, "leg"), `tables/${leg}`);
+  checkGateWarnings("tables", leg, warnings);
+  const runId = runIdOf();
+  const sessionLiveness = store.sessionIdLiveness(runId);
+  // GH-24: the report keeps only the tests that REACHED, so the order both control tests ran in,
+  // and whether they shared one grouped call, is read from the store's rows (insertion order is
+  // run order).
+  const reachControlRuns = store.db
+    .query(
+      "SELECT mu.mutant_code AS mutantCode, mu.batch_index AS batchIndex, tr.method AS method, " +
+        "tr.outcome AS outcome, tr.op_kind AS opKind, tr.session_id AS sessionId " +
+        "FROM test_results tr JOIN mutants mu ON mu.id = tr.mutant_row_id " +
+        "WHERE tr.run_id = ? AND mu.codeunit_name = 'Data Reach Ops' ORDER BY tr.id",
+    )
+    .all(runId) as ReachControlRun[];
+  // R582: the fixture's store is persistent, so the run id scopes the killer rows.
+  const repro = killReproductionFailures("tables", report, store, runId);
+  return { report, scratchRoot, sessionLiveness, reachControlRuns, repro };
 }
 
 async function runOnce(scratchRoot: string, leg: "first" | "second"): Promise<RunOnceResult> {
@@ -853,11 +916,15 @@ async function runOnce(scratchRoot: string, leg: "first" | "second"): Promise<Ru
       new RunMutantTransport(odataCfg, targetAppId, artifactId, undefined, { controlState }),
   );
 
-  const store = new ResultsStore(join(PROJECT_DIR, "lethal.sqlite"));
+  // R1241: the fixture's store is SHARED by every gate in this worktree: hold it, and read only this session's run.
+  const fixture = openFixtureStore(join(PROJECT_DIR, "lethal.sqlite"));
+  const store = fixture.store;
+  // R1370: what the leg checks lands in its root, so a failed run keeps it (read by hand).
+  const rec = await legRecorder(join(scratchRoot, "leg"));
   try {
     const warnings = collectWarnings();
     const report = await runSession({
-      emit: [warnings.subscriber],
+      emit: [warnings.subscriber, rec.subscriber],
       backend,
       store,
       projectDir: PROJECT_DIR,
@@ -877,29 +944,22 @@ async function runOnce(scratchRoot: string, leg: "first" | "second"): Promise<Ru
       // failure landing in the real ~/.lethal store poisons every later gate run until an
       // operator deletes it by hand (observed live). Same reasoning as bcdev.itest.ts.
       quarantineDir: join(scratchRoot, "quarantine"),
-    }).catch((e: unknown) => {
+    }).catch(async (e: unknown) => {
+      await rec.saveWarnings(warnings).catch(() => {}); // the session's error wins
       settleThrown("tables", leg, warnings);
       throw e;
     });
-    checkGateWarnings("tables", leg, warnings);
-    const runId = (store.db.query("SELECT MAX(id) AS id FROM runs").get() as { id: number }).id;
-    const sessionLiveness = store.sessionIdLiveness(runId);
-    // GH-24: the report keeps only the tests that REACHED, so the order both control tests ran in,
-    // and whether they shared one grouped call, is read from the store's rows (insertion order is
-    // run order) before it closes.
-    const reachControlRuns = store.db
-      .query(
-        "SELECT mu.mutant_code AS mutantCode, mu.batch_index AS batchIndex, tr.method AS method, " +
-          "tr.outcome AS outcome, tr.op_kind AS opKind, tr.session_id AS sessionId " +
-          "FROM test_results tr JOIN mutants mu ON mu.id = tr.mutant_row_id " +
-          "WHERE tr.run_id = ? AND mu.codeunit_name = 'Data Reach Ops' ORDER BY tr.id",
-      )
-      .all(runId) as ReachControlRun[];
-    // R582: the fixture's store is persistent, so the run id scopes the killer rows.
-    const repro = killReproductionFailures("tables", report, store, runId);
-    return { report, odataCfg, sessionLiveness, reachControlRuns, repro };
+    await rec.saveReport(report);
+    await rec.saveWarnings(warnings);
+    const checks = await readLeg(scratchRoot, leg, store, () => {
+      const runId = fixture.ownRunId();
+      writeFileSync(join(scratchRoot, "leg", OWN_RUN_FILE), `${JSON.stringify({ runId })}\n`);
+      return runId;
+    });
+    return { ...checks, odataCfg };
   } finally {
-    store.close();
+    rec.close();
+    fixture.close();
     // Without this the spawned bc-dev MCP child keeps the event loop alive and this script never
     // exits, even on a fully successful run.
     await backend.close();
@@ -1824,8 +1884,109 @@ function assertFilterLiteralEvidence(report: SessionReport): void {
   }
 }
 
+/**
+ * The gate's checks, in order (R1372): ONE sequence for a live run and a replay. `leg` runs (live) or reads back
+ * (replay) a leg; `liveChecks` is the GH-24 reach control live (it probes the server), and names it as skipped in
+ * replay. `tests/r1372-replay-order.test.ts` pins this order.
+ */
+async function gateChecks<L extends LegChecks>(
+  leg: (which: "first" | "second") => Promise<L>,
+  liveChecks: (first: L, second: L) => Promise<void>,
+): Promise<void> {
+  const first = await leg("first");
+  // PR-209: print the figures asserted later, BEFORE any assertion, so one record run shows them all. Print only.
+  console.log(
+    `  tables figures (first): groupedCalls=${first.report.groupedCalls} warmKills=${first.report.warmKills} killPositions=${JSON.stringify(
+      first.report.mutants
+        .filter((m) => m.verdict === "killed" && (m.killPosition ?? 1) > 1)
+        .map((m) => ({
+          mutantCode: m.mutantCode,
+          killingTest: m.killingTest,
+          killPosition: m.killPosition,
+        })),
+    )}`,
+  );
+  assertVerdictTable(first.report);
+  assertSessionLiveness(first.report, first.sessionLiveness, 0);
+  // The trigger claim itself, read off the manifests the run actually deployed (the scratch
+  // dir is still on disk here — it is removed in the `finally` below).
+  await assertTriggerKillAndSurvive(
+    first.report,
+    await readDeployedManifests(join(first.scratchRoot, "instrumented")),
+  );
+  // R136: the four durable text-based assertions the collapsed baseline key cannot express.
+  assertTrioTextEvidence(first.report);
+  // R134: the six flip-filter-literal arms, their texts, and the pairing with each span's
+  // void-method-call: the wave's discrimination claim, which no baseline row can express.
+  assertFilterLiteralEvidence(first.report);
+  // R254: the reportextension arm against its pre-committed oracle, BEFORE the baseline, so a
+  // record run that disagrees never writes tables.baseline.json.
+  assertArmOracle(first.report);
+  // Per-mutant regression guard against the committed baseline, keyed on semantic identity
+  // (astHash/codeunitName/operatorName/operatorMajor) rather than mutant code — so it survives
+  // renumbering that the EXPECTED.verdicts map above deliberately does not.
+  await assertGateBaseline(first.report, BASELINE_PATH, "tables itest");
+  assert.deepEqual(first.repro, [], first.repro.join("; "));
+
+  const second = await leg("second");
+  assertVerdictTable(second.report);
+  assert.deepEqual(second.repro, [], second.repro.join("; "));
+  await assertTriggerKillAndSurvive(
+    second.report,
+    await readDeployedManifests(join(second.scratchRoot, "instrumented")),
+  );
+  assertTrioTextEvidence(second.report);
+  assertFilterLiteralEvidence(second.report);
+  assertArmOracle(second.report);
+
+  await liveChecks(first, second);
+
+  const shape = (r: SessionReport) =>
+    [...r.mutants]
+      .map((m) => ({ mutantCode: m.mutantCode, verdict: m.verdict, killingTest: m.killingTest }))
+      .sort((a, b) => a.mutantCode.localeCompare(b.mutantCode));
+  assert.deepEqual(
+    shape(first.report),
+    shape(second.report),
+    "two consecutive runs must be 100% verdict-identical (determinism exit criterion) — R9: " +
+      "cross-run nondeterminism here must surface as an explicit determinism failure, not a " +
+      "confusing per-mutant baseline mismatch",
+  );
+}
+
+/** R1372: the offline checks on two kept roots and their store copy. No server, no receipt. */
+async function replay(value: string): Promise<void> {
+  const [rootA, rootB] = replayRootsOf(value, 2, "tables");
+  if (rootA === undefined || rootB === undefined) throw new Error("tables replay: two roots");
+  const storePath = join(rootA, STORE_COPY);
+  if (!existsSync(storePath))
+    throw new Error(`tables replay: ${storePath} is missing; the failed run kept no store copy`);
+  const store = new ResultsStore(storePath);
+  const skips = liveSkips("tables");
+  try {
+    await gateChecks(
+      async (which) => {
+        const root = which === "first" ? rootA : rootB;
+        // Read only when readLeg asks, after its warnings check: a run that failed there wrote no own-run.json.
+        return readLeg(root, which, store, () => savedRunId(join(root, "leg")));
+      },
+      async () =>
+        skips.skip(
+          "the GH-24 reach control (runReachBaselineProbes: registered artifact, RunMutant under a probe lease; then assertReachControl for both legs)",
+        ),
+    );
+  } finally {
+    store.close();
+  }
+  skips.done([rootA, rootB]);
+}
+
 async function main(): Promise<void> {
   preflightObserve();
+  if (REPLAY !== undefined && recordRequested(BASELINE_PATH))
+    throw new Error(
+      "tables replay: a replay never records a baseline; unset LETHAL_ITEST_RECORD_BASELINE",
+    );
   preflightGateBaseline(BASELINE_PATH, "tables itest");
   // PROJECT_DIR, not `<PROJECT_DIR>/src` — `runSession` generates from `cfg.projectDir`, so
   // scanning anything else would let this header describe a different file set than the run
@@ -1841,76 +2002,33 @@ async function main(): Promise<void> {
   // R9: runs the session TWICE and asserts verdict-identity, matching itest:bcdev/itest:alrunner
   // — a single run left cross-run nondeterminism here indistinguishable from a confusing
   // per-mutant baseline mismatch instead of an explicit determinism failure.
-  const scratchA = await mkdtemp(join(tmpdir(), "lethal-itest-tables-a-"));
-  const scratchB = await mkdtemp(join(tmpdir(), "lethal-itest-tables-b-"));
+  // R1241: hold the fixture's shared store for BOTH legs, before either deploys.
+  if (REPLAY !== undefined) return replay(REPLAY);
+  const hold = holdFixtureStore(join(PROJECT_DIR, "lethal.sqlite"));
+  const scratchA = await gateRoot("itest-tables-a");
+  const scratchB = await gateRoot("itest-tables-b");
+  let passed = false;
   try {
-    const first = await runOnce(scratchA, "first");
-    // PR-209: print the figures asserted later, BEFORE any assertion, so one record run shows them all. Print only.
-    console.log(
-      `  tables figures (first): groupedCalls=${first.report.groupedCalls} warmKills=${first.report.warmKills} killPositions=${JSON.stringify(
-        first.report.mutants
-          .filter((m) => m.verdict === "killed" && (m.killPosition ?? 1) > 1)
-          .map((m) => ({
-            mutantCode: m.mutantCode,
-            killingTest: m.killingTest,
-            killPosition: m.killPosition,
-          })),
-      )}`,
+    await gateChecks(
+      (which) => runOnce(which === "first" ? scratchA : scratchB, which),
+      // GH-24 Task 6: the live reach control, pre-committed in
+      // docs/superpowers/specs/2026-09-25-gh24-reach-control-precommitment.md. The baseline probes run
+      // after both sessions, against the artifact the second one left published.
+      async (first, second) => {
+        const reachBaseline = await runReachBaselineProbes(second.odataCfg);
+        assertReachControl(first.report, first.reachControlRuns, reachBaseline);
+        assertReachControl(second.report, second.reachControlRuns, reachBaseline);
+      },
     );
-    assertVerdictTable(first.report);
-    assertSessionLiveness(first.report, first.sessionLiveness, 0);
-    // The trigger claim itself, read off the manifests the run actually deployed (the scratch
-    // dir is still on disk here — it is removed in the `finally` below).
-    await assertTriggerKillAndSurvive(
-      first.report,
-      await readDeployedManifests(join(scratchA, "instrumented")),
-    );
-    // R136: the four durable text-based assertions the collapsed baseline key cannot express.
-    assertTrioTextEvidence(first.report);
-    // R134: the six flip-filter-literal arms, their texts, and the pairing with each span's
-    // void-method-call: the wave's discrimination claim, which no baseline row can express.
-    assertFilterLiteralEvidence(first.report);
-    // R254: the reportextension arm against its pre-committed oracle, BEFORE the baseline, so a
-    // record run that disagrees never writes tables.baseline.json.
-    assertArmOracle(first.report);
-    // Per-mutant regression guard against the committed baseline, keyed on semantic identity
-    // (astHash/codeunitName/operatorName/operatorMajor) rather than mutant code — so it survives
-    // renumbering that the EXPECTED.verdicts map above deliberately does not.
-    await assertGateBaseline(first.report, BASELINE_PATH, "tables itest");
-    assert.deepEqual(first.repro, [], first.repro.join("; "));
-
-    const second = await runOnce(scratchB, "second");
-    assertVerdictTable(second.report);
-    assert.deepEqual(second.repro, [], second.repro.join("; "));
-    await assertTriggerKillAndSurvive(
-      second.report,
-      await readDeployedManifests(join(scratchB, "instrumented")),
-    );
-    assertTrioTextEvidence(second.report);
-    assertFilterLiteralEvidence(second.report);
-    assertArmOracle(second.report);
-
-    // GH-24 Task 6: the live reach control, pre-committed in
-    // docs/superpowers/specs/2026-09-25-gh24-reach-control-precommitment.md. The baseline probes run
-    // after both sessions, against the artifact the second one left published.
-    const reachBaseline = await runReachBaselineProbes(second.odataCfg);
-    assertReachControl(first.report, first.reachControlRuns, reachBaseline);
-    assertReachControl(second.report, second.reachControlRuns, reachBaseline);
-
-    const shape = (r: SessionReport) =>
-      [...r.mutants]
-        .map((m) => ({ mutantCode: m.mutantCode, verdict: m.verdict, killingTest: m.killingTest }))
-        .sort((a, b) => a.mutantCode.localeCompare(b.mutantCode));
-    assert.deepEqual(
-      shape(first.report),
-      shape(second.report),
-      "two consecutive runs must be 100% verdict-identical (determinism exit criterion) — R9: " +
-        "cross-run nondeterminism here must surface as an explicit determinism failure, not a " +
-        "confusing per-mutant baseline mismatch",
-    );
+    passed = true;
   } finally {
-    await rm(scratchA, { recursive: true, force: true });
-    await rm(scratchB, { recursive: true, force: true });
+    // R1370: a failed run keeps a copy of the shared store (both legs' runs), taken while this gate still holds it.
+    if (!passed)
+      keepStoreCopy(join(PROJECT_DIR, "lethal.sqlite"), join(scratchA, STORE_COPY), "tables");
+    hold.release();
+    const replayCmd = `LETHAL_ITEST_TABLES_REPLAY=${scratchA}${delimiter}${scratchB} bun run itest:tables`;
+    await finishGateRoot(scratchA, passed, "tables", replayCmd);
+    await finishGateRoot(scratchB, passed, "tables", replayCmd);
   }
 
   console.log(gateEndLine("tables"));
@@ -1923,6 +2041,7 @@ main().catch(async (err: unknown) => {
   // R332: print the reason before any await, so an operator sees it on the console even when
   // the following receipt write is slow or the process is killed before it finishes.
   console.error(formatFailure(err));
+  if (REPLAY !== undefined) process.exit(1); // a replay writes no receipt
   await emitFailed("tables", err instanceof Error ? err.message : String(err));
   process.exit(err instanceof BaselineRecordedError ? 3 : nonPassExit(err, 1));
 });

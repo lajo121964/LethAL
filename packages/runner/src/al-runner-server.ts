@@ -150,6 +150,8 @@ export interface ServerTestLine {
   /** R612: v3's `notRun`, carried only when a boolean (v2's wire never sends it). A present
    *  non-boolean throws in `runTests`: the protocol moved. */
   readonly notRun?: boolean;
+  /** PR-635: v3's raw `ranAfterRefused` (ADR-083), unchecked; leg C judges it through `ranAfterRefusedRow`. */
+  readonly ranAfterRefused?: unknown;
 }
 
 /** One statement's coverage, as `perTestCoverage` reports it. */
@@ -298,8 +300,43 @@ const STDERR_KEEP_BYTES = 64 * 1024;
 /** How long `close()` waits for the shutdown acknowledgement before killing the process. */
 const SHUTDOWN_REPLY_WAIT_MS = 500;
 
+/**
+ * R1233 (PR-470, al-runner #9232): after the shutdown reply, how long `close()` lets the daemon exit on
+ * its own before SIGTERM. serve writes its workspace cache (#8446) after it answers, and a SIGTERM right
+ * after the reply drops that write. Measured on DO (the largest workspace run here; PR-470's probe): 26
+ * closes, every one exited by itself 2-859 ms after its reply (median 258). About 6 times the worst.
+ */
+export const SHUTDOWN_EXIT_WAIT_MS = 5_000;
+
+/** Rows a running request streams: one read at `close()` belongs to that request, not to the shutdown. */
+const REQUEST_ROW_TYPES: ReadonlySet<string> = new Set(["test", "entrySummary", "summary"]);
+
+/**
+ * R1233 (build review): whether what `close()` read after writing `shutdown` is the daemon leaving: its
+ * stdout ended, or a JSON line that is not a running request's row (al-runner answers
+ * `{"status":"shutting down"}`). A late row of a request still running, or a line that is not JSON, is
+ * not: that daemon is busy, will not exit within the bound, and is signalled at once, as before.
+ */
+export function isShutdownAnswer(outcome: ReadLineOutcome): boolean {
+  if (outcome.kind === "eof") return true;
+  if (outcome.kind !== "line") return false;
+  try {
+    const msg = JSON.parse(outcome.line) as unknown;
+    if (typeof msg !== "object" || msg === null || Array.isArray(msg)) return false;
+    const type = (msg as { type?: unknown }).type;
+    return !(typeof type === "string" && REQUEST_ROW_TYPES.has(type));
+  } catch {
+    return false;
+  }
+}
+
 export class AlRunnerServer {
   private proc: ServerProcessHandle | undefined;
+  /**
+   * PR-680 (review S1): how many `runEntries` requests this process was sent (the mutant requests, the carry walk, the
+   * coverage and echo windows, the batch path, the warm-ups). The echo-drop depth cap reads it, less the warm-ups.
+   */
+  entriesRequests = 0;
   /** R952: the running child's pid (undefined before `start` or in a fake without one). */
   get pid(): number | undefined {
     return this.proc?.pid;
@@ -321,6 +358,8 @@ export class AlRunnerServer {
   /** R807: refuse a summary that reports a seed other than the pinned one. O1's sensitivity daemon
    *  (variable absent) turns this off; nothing else does. */
   enforceRunSeed = true;
+  /** R1233: see `SHUTDOWN_EXIT_WAIT_MS`. Only a test lowers it. */
+  shutdownExitWaitMs = SHUTDOWN_EXIT_WAIT_MS;
   /** R807: the seed and its source the last summary reported; absent when it reported none. */
   lastRunSeed: { readonly seed: unknown; readonly seedSource: unknown } | undefined;
 
@@ -531,6 +570,7 @@ export class AlRunnerServer {
           ...(typeof msg.clock === "string" ? { clock: msg.clock } : {}),
           ...(typeof msg.message === "string" ? { message: msg.message } : {}),
           ...(typeof msg.notRun === "boolean" ? { notRun: msg.notRun } : {}),
+          ...(msg.ranAfterRefused !== undefined ? { ranAfterRefused: msg.ranAfterRefused } : {}),
         });
         continue;
       }
@@ -564,6 +604,7 @@ export class AlRunnerServer {
      */
     stopAtTimeout = false,
   ): Promise<EntriesAnswer> {
+    this.entriesRequests += 1; // PR-680: every request this daemon is sent, whoever sends it (counted in ONE place)
     const proc = this.proc;
     const stdout = this.stdout;
     if (proc === undefined || stdout === undefined) {
@@ -624,6 +665,7 @@ export class AlRunnerServer {
   async close(): Promise<void> {
     const proc = this.proc;
     if (proc === undefined) return;
+    let answered = false;
     try {
       proc.write(`${JSON.stringify({ command: "shutdown" })}\n`);
       // SHORT, and the shortness is the point. The schema says the server writes its response and
@@ -631,20 +673,47 @@ export class AlRunnerServer {
       // below rather than waited on. A generous wait here would stall every teardown, including
       // the teardown on an error path where the daemon is by definition not answering, on the way
       // to reporting the real failure.
-      await this.stdout?.next(SHUTDOWN_REPLY_WAIT_MS);
+      const outcome = await this.stdout?.next(SHUTDOWN_REPLY_WAIT_MS);
+      answered = outcome !== undefined && isShutdownAnswer(outcome);
     } catch {
       // Already gone. Killing below is still correct.
     }
-    await this.terminate();
+    // R1233 (al-runner #9232): a daemon that answered is leaving; let it finish its workspace-cache
+    // write and exit by itself, bounded. Only one still running past the bound is signalled.
+    const exited = answered && (await this.exitWithin(proc, this.shutdownExitWaitMs));
+    await this.terminate(exited);
   }
 
-  /** Kills the process (and with it al-runner's .NET sidecar) and reaps it; `close()`'s tail, and R895's cut. */
-  private async terminate(): Promise<void> {
+  /** R1233: true when `proc` exits within `ms`; false at the bound, or when it cannot be awaited. */
+  private async exitWithin(proc: ServerProcessHandle, ms: number): Promise<boolean> {
+    if (proc.wait === undefined) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        // a rejected wait leaves the process's state unknown: signal it, as before
+        proc
+          .wait()
+          .then(
+            () => true,
+            () => false,
+          ),
+        new Promise<boolean>((r) => {
+          timer = setTimeout(() => r(false), ms);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /** Kills the process (and with it al-runner's .NET sidecar) and reaps it; `close()`'s tail, and R895's cut.
+   *  R1233: `exited` (the process already exited by itself) skips the signal; the reap and drain still run. */
+  private async terminate(exited = false): Promise<void> {
     const proc = this.proc;
     if (proc === undefined) return;
     this.stdout?.cancel();
     try {
-      proc.kill();
+      if (!exited) proc.kill();
     } catch {
       // Already exited.
     }
@@ -827,6 +896,13 @@ const PR56_SLOTS: Readonly<Record<string, string>> = {
   // Spec (with amendment 1): docs/superpowers/specs/2026-11-18-pr139-x3-restarts-precommitment.md.
   NULS: String.raw`(?:\x00{3}|\x00{4,6}|\x00{7}|\x00{9}|\x00{10}|\x00{11}|\x00{12}|\x00{13}|\x00{14}|\x00{16}|\x00{21}|\x00{25}|\x00{27}|\x00{30}|\x00{37}|\x00{40})`,
   INTTEXT: "(?:=18|1=18)",
+  // PR-431 (R1214): the values edge's setrange-other-type-convert texts carry are test data, some random per run, so each
+  // row takes a bounded class instead of names: a Code of up to 15 (DO's longest is 10, plus about half), and a Text of up
+  // to 20 capitals (DO's random strings are exactly 20) or the two measured filter texts.
+  CONVCODE: "[A-Z0-9]{1,15}",
+  CONVTEXT: "(?:=18|1=18|[A-Z]{0,20})",
+  // PR-431: the table a #8801 restamped-row text names (DO met four BaseApp tables; leg C's are invented).
+  ROWVERTABLE: "[A-Z][A-Za-z0-9 .-]{1,40}",
   // PR-93: the two writer states t10/t11 met for WritePropertyName, both measured.
   ARRAYSTATE: "(?:ArrayStart|Array)",
   // PR-74 review H1: SaveAs only. RunRequestPage was measured after a Commit(), never inside an open write
@@ -856,6 +932,10 @@ const PR56_SLOTS: Readonly<Record<string, string>> = {
   // PR-354 (spec 2026-11-22-pr354-saveas-layout-keep.md): the four inner errors c2 and t1 met in a SaveAs of report
   // "Standard Statement", each by name (BaseApp texts). Only the payment reference varies, and only as 15 digits.
   SAVEASSTMTERR: String.raw`(?:Start Date must have a value\.|End Date must have a value\.|Start date must be earlier than End date\.|The payment reference must be unique\. Payment reference \d{15} already exists\.)`,
+  // PR-533: an AL object name inside double quotes (AL caps it at 30; no quote, no line break).
+  OBJNAME: '[^"\\r\\n]{1,30}',
+  // PR-533: a report column name (DO's is 24 characters; the longest plus the house margin, an identifier class).
+  COLUMN: "[A-Za-z][A-Za-z0-9_]{0,59}",
 };
 /** PR-56: an anchored entry from a text (after "NotRun: out-of-scope: ") with `%SLOT%` placeholders. */
 const pr56Entry = (template: string): RegExp =>
@@ -1135,7 +1215,8 @@ const PR56_KEPT: ReadonlyArray<readonly [string, string]> = [
   // PR-54's strict census with every distinct text a refuser (`--refusers 7`, `/coord/handoff/PR-93/census2/`).
   // Not kept: Report.RunRequestPage (measured after a Commit() only; inside a write transaction v3 does not refuse,
   // so that form cannot be measured: PR-74 review H1 stands), the SaveAs-with-layout errors and the placeholder Pdf
-  // read (no invented cell can produce them). Pinned by `al-runner-serve-pr93.test.ts`.
+  // read (no invented cell can produce them). Pinned by `al-runner-serve-pr93.test.ts`. (PR-411 later keeps DO's exact
+  // RunRequestPage line and the placeholder Pdf reads by name, below, after its own kept-vs-fresh DO checks.)
   ["keyref-method-never-assigned", "KeyRef.%KEYREFM% on a KeyRef that was never assigned"], // PR-54 class "KeyRef.* on a KeyRef that was never assigned"
   ["setfilter-unexpected-gt-date-range", "SetFilter: unexpected `>` in filter `<-1M>..<CM>`"], // PR-54 class "SetFilter"
   [
@@ -1173,7 +1254,8 @@ const PR56_KEPT: ReadonlyArray<readonly [string, string]> = [
   // invented cell produces them), and the list-without-the-new-row-line text (no cell produced it). The
   // setfilter and JSON writer texts are widened in their own entries above (BIGCODE, JSONPATH); the Evaluate NUL
   // runs get their own entry below.
-  // Pinned by `al-runner-serve-pr105.test.ts`.
+  // Pinned by `al-runner-serve-pr105.test.ts`. (PR-411 later keeps DO's exact RunRequestPage line and the placeholder Pdf
+  // reads by name, below.)
   [
     "fieldref-calcfield-not-flowfield",
     "FieldRef.CalcField of a field that is not a FlowField (not pinned)",
@@ -1197,6 +1279,8 @@ const PR56_KEPT: ReadonlyArray<readonly [string, string]> = [
   // Not kept: Report.RunRequestPage (DO reaches it with no request-page handler, on a BaseApp report, inside an
   // open write transaction, and nothing measured what report code runs before the refusal: spec r2 H1/H2), the
   // SaveAs-with-layout errors and the placeholder Pdf read (they need BaseApp's own reports). Pinned by `al-runner-serve-pr133.test.ts`.
+  // (Measured on DO directly later: PR-354 keeps the SaveAs-with-layout texts, PR-411 DO's exact RunRequestPage line and the
+  // placeholder Pdf reads, by name.)
   // PR-159 (spec 2026-11-18-pr159-y1-sibling-keeps-precommitment.md): 12345 joins 123 by name (slot %GETTABLEINT%).
   ["recordref-gettable-integer-123", "RecordRef.GetTable of Integer %GETTABLEINT%"],
   // PR-191 (spec 2026-11-19-pr191-y2-xml-keeps-precommitment.md, with amendment 1): the five XML texts DO's y2 window closed
@@ -1262,6 +1346,82 @@ const PR56_KEPT: ReadonlyArray<readonly [string, string]> = [
     "relation-field-no-sales-invoice-header-dimension-set-id",
     "the value of field 'RelationFieldNo' of platform table 'Field' is not known for field 'Dimension Set ID' of table 'Sales Invoice Header', a TableRelation without a field of a shape not measured: no corpus test pins it (docs/probes-needed.md)",
   ],
+  // PR-431 (spec 2026-11-25-pr431-r1214-edge-keep-families.md v2, R1214): edge e5176a9fd's two daemon-closing families
+  // on full DO (c5: 24 closes, never at baseline). They REPLACE PR-408's and PR-419's exact rows (GL00000000, '=18', '1=18';
+  // their kept-vs-fresh checks: /coord/handoff/PR-408/kc/, /coord/handoff/PR-419/kc/), which the slots cover: one home per
+  // text. Each row kept by its own kept-vs-fresh DO check (/coord/handoff/PR-431/keepcheck/: across requests on ONE daemon
+  // against a fresh daemon per request, AND within a request [the refusing entry, the same codeunit under NONE]; every row
+  // equal by name; the row's own text seen under a refusing mutant; the planted-difference self-test caught). The
+  // restamped-row notes live in the session, which every codeunit run builds anew from the install baseline, so they cannot
+  // cross runs. Leg C: family `edge-refusals`. Pinned by `pr431-edge-keep-families.test.ts`.
+  [
+    "setrange-code-to-biginteger",
+    "SetRange or SetFilter of Code '%CONVCODE%' into a BigInteger field in a shape no cell measures (assumption setrange-other-type-convert)",
+  ],
+  [
+    "setrange-text-to-integer",
+    "SetRange or SetFilter of Text '%CONVTEXT%' into a Integer field in a shape no cell measures (assumption setrange-other-type-convert)",
+  ],
+  [
+    "rowversion-restamped-read",
+    "SystemRowVersion of a row of %ROWVERTABLE% that the open transaction inserted before a row version sent ahead of it: BC gives the row its row version when it sends it, this runtime the Insert's",
+  ],
+  [
+    "rowversion-restamped-find",
+    "a find filtered or sorted on SystemRowVersion of a table (%ROWVERTABLE%) with rows the open transaction inserted before a row version sent ahead of them: BC gives them their row version when it sends them, this runtime the Insert's",
+  ],
+  // PR-411 (spec 2026-11-24-pr411-r1205-keep-families.md v2 + amendment 1, R1205): three refusal families c4 (main-bf3a3e863,
+  // full DO) still closed daemons on, each met only under a mutant, never at baseline. One EXACT row per captured line (c4's
+  // `serve-daemon-closed` text, byte for byte); no slot, so another report, language number or tail still closes. Each kept
+  // by its own kept-vs-fresh DO check (/coord/handoff/PR-411/keepcheck/: across requests on ONE daemon against a fresh daemon
+  // per request, AND within a request [the refusing entry, the same codeunit under NONE]; every row equal by name; the
+  // family's line seen under every refusing mutant; the planted-difference self-test caught). Not kept: F1a, the SaveAs as
+  // Pdf text, which carries upstream corpus paths with line numbers. Pinned by `pr411-keep-families.test.ts`.
+  // F1b: 35 requests equal, 20 family lines (mutants M13190, M18195, M18293 in five test codeunits). The `'%PDF-'` in the text
+  // is literal: `pr56Entry` splits only on a closed `%NAME%`.
+  [
+    "placeholder-pdf-read-standard-statement",
+    "a read of the content of a placeholder Pdf of report Standard Statement (the runtime writes a placeholder, not BC's rendering: only that the output exists and is not empty, and that a PDF starts with the bytes '%PDF-' matches BC; a test that reads the content tests the layout renderer)",
+  ],
+  [
+    "placeholder-pdf-read-standard-sales-invoice",
+    "a read of the content of a placeholder Pdf of report Standard Sales - Invoice (the runtime writes a placeholder, not BC's rendering: only that the output exists and is not empty, and that a PDF starts with the bytes '%PDF-' matches BC; a test that reads the content tests the layout renderer)",
+  ],
+  // F2: 25 requests equal, 16 family lines (8 of the 10 mutants F2's census found, on test codeunit 68973). GlobalLanguage
+  // 1044 does not cross: the codeunit's language-sensitive tests, run in the request after a refusal and in the same request
+  // after it, equal fresh. PR-53 measured the same for its SetFilter row.
+  [
+    "evaluate-boolean-global-language-1044",
+    "the error of Evaluate into a Boolean under GlobalLanguage 1044 (not measured)",
+  ],
+  // F3: 16 requests equal, 14 family lines (M17956, M17958, M17960, M17962, M17977 in test codeunit 68965). A text apart from
+  // PR-74's `%REPORTM%` row, which stays SaveAs only. Under four of the five mutants a later test of the codeunit is withheld
+  // ("an earlier test of this codeunit was refused while it ran"); the `cascade` entry already keeps that row.
+  [
+    "run-request-page-parameters-no-xml-declaration",
+    "a parameters string without the XML declaration in this form, given to Report.RunRequestPage (which character BC's filter error names is not pinned)",
+  ],
+  // PR-533 (spec 2026-11-29-pr533-c6-keep-families.md, amendments 1 and 2): three families DO's c6 (edge-e5176a9fd) still
+  // closed daemons on, each met in c6 only under a mutant, never at baseline (the SaveAs-as-Pdf text, met at baseline too,
+  // is R1271). Another project can meet them at baseline (the missing-object text covers any missing object); there the
+  // baseline batch decoder and the odd-row check read them as kept, as for every other kept row. Each kept by its leg C cell (family `c6-refusals`), a CLEAN
+  // census class and its kept-vs-fresh DO check (/coord/handoff/PR-533/keepcheck/). Pinned by `pr533-c6-keep-families.test.ts`.
+  // The by-id refusal is raised before any subscriber runs; bindings do not cross requests (PR-14).
+  [
+    "event-bound-by-id-getprintername",
+    'event getprintername: codeunit "%OBJNAME%".%IDENT% subscribes to its publisher by the id 2000000005; that BC binds it as it binds the name is measured for other publisher kinds and events only (al-runner issue 8470)',
+  ],
+  // Raised as an error whose text is unpinned when the run reads no emit version (upstream #9714): the request's
+  // transaction is rolled back; the text carries no state and covers any missing object from any caller.
+  [
+    "missing-object-error-text",
+    "The test result of an error whose text is not pinned (probe wanted: the missing-object text: it ends with the emit version of the run's BC build, which is not known (the run has no BC build to read it from), docs/probes-needed.md)",
+  ],
+  // Raised after the column's source expression ran (session state only). The text names no report.
+  [
+    "report-column-includecaption",
+    "report column %COLUMN%: IncludeCaption on a column that is not one field (not pinned)",
+  ],
 ];
 export const V3_SERVE_SAFE_REFUSALS: Readonly<Record<string, RegExp>> = {
   ...Object.fromEntries(PR56_KEPT.map(([name, text]) => [name, pr56Entry(text)])),
@@ -1270,6 +1430,18 @@ export const V3_SERVE_SAFE_REFUSALS: Readonly<Record<string, RegExp>> = {
     /^NotRun: out-of-scope: Commit inside a test under TestIsolation = Function(?:: what the runner keeps is not pinned| is not supported yet: no corpus test pins whether BC keeps the committed rows for the next test \(corpus issue 645\)\. Run this codeunit with TestIsolation = Codeunit \(al-runner: --isolation codeunit, the default\))$/,
   cascade: new RegExp(
     String.raw`^NotRun: out-of-scope: an earlier test of this codeunit was refused while it ran \(${SAFE_TAIL}.*$`,
+  ),
+  /**
+   * PR-635 amendment 3: ADR-083's ran-after row, as the decoder rewrites it (`ranAfterRefusedRow`). Measured clean on
+   * 10dd50ecb (`/coord/handoff/PR-635/keep-probe/`): after a binding cascade and after a kept HTTP refusal followed by
+   * a row insert and a bind, the next entry and the next request saw no binding and no row, in both orders; the
+   * positive control saw a binding carried inside its codeunit. Name and reason are free text (SAFE_TAIL), contained as
+   * in `cascade`: the head ran in the same request, so its own row is judged here too. Install/OnRun lines do not match.
+   */
+  // Review (Opus, delta): no SECOND refusal marker anywhere after the first: a fail that holds one closes the daemon
+  // as a plain row (R672/R675), so its rewrite must not be kept either.
+  "ran-after": new RegExp(
+    String.raw`^NotRun: out-of-scope: (?!.*NotRun: out-of-scope:)ran after (?:refused|failed) test [^ (\r\n]+ \(${SAFE_TAIL}.*$`,
   ),
   "onrun-failed": new RegExp(
     String.raw`^NotRun: out-of-scope: OnRun failed \(runner behaviour not pinned\): ${SAFE_TAIL}.*$`,
@@ -1329,9 +1501,15 @@ export const V3_SERVE_SAFE_REFUSALS: Readonly<Record<string, RegExp>> = {
    * Both new texts re-measured clean on 847b1fa5a with R-955's kit (`/coord/handoff/R-989/restart/`):
    * per kind 20 refusals on one kept daemon, 27 readers equal to the control, 20 fresh daemons one
    * answer equal to it, the pid unchanged, no panic text.
+   * PR-515 (pre-commitment master b838b1715): matched by its stable prefix through "is not measured", then ONE
+   * parenthesised note (no parenthesis or line break inside) that ends the text. alrunner rewords the note (#9572:
+   * "(only a new NumberSequence.Insert and the shapes of assumption runner-function-storage are)") and will not keep a
+   * wording: it is a diagnostic. The kinds and the name rules stay exact; an appended text still closes. Amendment 1
+   * (c52818855): the note is a free-text tail, so it takes R612's SAFE_TAIL (no timeout or panic word) and no line break.
    */
-  "cascade-existing-state":
-    /^NotRun: out-of-scope: an earlier test of this codeunit, [^,\n]+, changed (?:an isolated storage key or a number sequence that existed before it: what the rollback of TestIsolation = Function leaves of it is not measured \(only a new key's IsolatedStorage\.Set and a new NumberSequence\.Insert are\)|number sequence '[^'\n]+' that existed before it: what the rollback of TestIsolation = Function leaves of it is not measured \(only a new NumberSequence\.Insert is\)|isolated storage key '[^'\n]+' that existed before it: what the rollback of TestIsolation = Function leaves of it is not measured \(only a new key's IsolatedStorage\.Set is\))$/,
+  "cascade-existing-state": new RegExp(
+    String.raw`^NotRun: out-of-scope: an earlier test of this codeunit, [^,\n]+, changed (?:an isolated storage key or a number sequence|number sequence '[^'\n]+'|isolated storage key '[^'\n]+') that existed before it: what the rollback of TestIsolation = Function leaves of it is not measured \(${SAFE_TAIL}[^()\r\n  ]+\)$`,
+  ),
   /**
    * R998 (coord R-998): the families behind 19 of DO's 35 daemon closes in R-984's window t1. Each
    * text measured clean with R-967's kit on edge-a184cfc79 (`/coord/handoff/R-998/probe/`): one
@@ -1509,9 +1687,12 @@ export const KNOWN_NEAR_MISS_VARIANTS: readonly {
   readonly why: string;
 }[] = [
   {
-    entry: "report-parameters-no-xml-declaration",
+    // PR-411: DO's exact RunRequestPage line is now kept by its own row, which is the nearest entry of any other form of
+    // it; such a form stays a known variant (a plain line), as PR-244 pre-committed for this text. Edge (delta review): a
+    // form that also holds the word `SaveAs` ties PR-74's row, which wins the tie and has no known variant, so it warns.
+    entry: "run-request-page-parameters-no-xml-declaration",
     contains: "given to Report.RunRequestPage",
-    why: "an unmeasured report method of a kept class",
+    why: "an unmeasured form of a kept RunRequestPage line",
   },
   {
     entry: "cascade-manual-binding",

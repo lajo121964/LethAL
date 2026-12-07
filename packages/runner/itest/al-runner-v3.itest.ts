@@ -15,6 +15,8 @@
  * Environment:
  * - `LETHAL_ALRUNNER_V3_PATH`: the binary (default `/work/tools/al-runner-v3/current/al-runner`).
  * - `LETHAL_ALRUNNER_V3_CANDIDATE=1`: the update gate's ungated candidate (relaxes the `.gated` check).
+ * - `LETHAL_ALRUNNER_V3_GATED_FROM`: for a plain copy of a gated build (no `.gated` beside it), the build
+ *   folder it was copied from; that folder's `.gated` is read in place when the bytes match (R1360).
  * - `LETHAL_ALRUNNER_V3_CACHE`: `ALRUNNER_CACHE` (default `/work/tools/al-runtime-rs/cache`, the
  *   cache every R586 measurement used, so the gate runs on the artifacts the pre-commitment
  *   measured; lane ruling 2026-10-21. `/work/tools/al-runner-v3/cache` is unused).
@@ -60,20 +62,26 @@ import {
   AlRunnerV3UnprovenBatchError,
   SERVE_TEST_ISOLATION,
   V3_REFUSED_NEARBY_TAG,
+  V3_REFUSED_READER_TAG,
   V3_STATE_NOTE_TAG,
+  sidecarBesideBinary,
 } from "../src/al-runner-v3-backend";
 import { MEMORY_HEADROOM_GB_DEFAULT, baselineSampleIds } from "../src/al-runner-v3-baseline-check";
 import { AL_RUNNER_V3_NOT_AUTHORITATIVE } from "../src/al-runner-v3-config";
 import {
+  STOP_EARLIER_KILLER_FACT,
   STOP_GROUPS_FACT,
   type V3KeepApp,
   V3_CAPABILITY_FACTS,
   V3_CARRY_FACT,
+  V3_ENTRY_FACTS,
   runV3ContractProbe,
   v3DefectWarnings,
 } from "../src/al-runner-v3-contract";
+import { RESOURCES_HASH_MISMATCH } from "../src/al-runner-v3-entries";
 import {
   AL_RUNNER_V3_DEFAULT_PATH,
+  AL_RUNNER_V3_ROOT,
   AlRunnerV3UngatedBuildError,
   checkGated,
   resolveV3Binary,
@@ -97,7 +105,7 @@ import {
 } from "../src/al-runner-v3-seed";
 import { SLEEP_NOTE_TAG } from "../src/al-runner-v3-sleep";
 import { AlcCompileError, ArtifactCompiler, defaultArtifactIo } from "../src/artifact";
-import { type RunCliConfig, buildBackend, v3RecheckOf } from "../src/cli";
+import { type RunCliConfig, buildBackend, v3RecheckOf, v3ShapedRecheckOf } from "../src/cli";
 import type { EventSubscriber } from "../src/events";
 import { formatFailure } from "../src/format-failure";
 import {
@@ -159,11 +167,14 @@ import {
   O1_PLAN,
   O1_SEED_CODEUNIT,
   O1_SEED_TEST,
+  SR_FILES,
+  SR_IDS,
   type TcSession,
   type V3RowFacts,
   V3_DBI_LEG,
   V3_DBM_LEG,
   V3_DB_LEG,
+  V3_ED_LEG,
   V3_ISO_LEG,
   V3_K_CANDIDATE_SKIP,
   V3_K_LEG,
@@ -173,6 +184,7 @@ import {
   V3_O1_LEG,
   V3_RC_LEG,
   V3_S1E_LEG,
+  V3_SR_LEG,
   V3_TC_LEG,
   V3_WR_KILLERS,
   V3_WR_STATE_NOTES,
@@ -188,6 +200,7 @@ import {
   judgeOrderProbe,
   judgeRecheckBaseline,
   judgeRecheckLeg,
+  judgeShapedLeg,
   judgeStateNotes,
   judgeTailcutLeg,
   judgeWrArms,
@@ -197,6 +210,7 @@ import {
   o1CommitRuns,
   o1LoginWorkDate,
   o1PartnerLogin,
+  srSourcesSha256,
   v3DefaultLegs,
   v3ItestFailures,
   v3KOnCandidate,
@@ -243,6 +257,7 @@ import {
 import { writeReportThenCheck } from "./leg-report";
 import { compareMutants, keyOf, normalizeForComparison } from "./mutant-equality";
 import { assertSymbolBuild, printSymbolTable } from "./symbol-fixture";
+import { adoptPlan, planPlainCopy } from "./v3-plain-copy";
 import {
   ARMS_REFUSAL,
   WRAPPED_PROJECT_DIR,
@@ -276,8 +291,11 @@ const WRAPPED_BASELINE_PATH = join(HERE, "al-runner-v3.wrapped.baseline.json");
 const RECHECK_BASELINE_PATH = join(HERE, "al-runner-v3.recheck.baseline.json");
 // PR-347: leg TC (the refused-cut tail), TC-on's table, recorded once under R332 by the owner of the live gate.
 const TAILCUT_BASELINE_PATH = join(HERE, "al-runner-v3.tailcut.baseline.json");
-// R814: resolved once, so `current` moving during a gate cannot swap the binary under it.
-const BIN = resolveV3Binary(process.env.LETHAL_ALRUNNER_V3_PATH ?? AL_RUNNER_V3_DEFAULT_PATH);
+const SHAPED_BASELINE_PATH = join(HERE, "al-runner-v3.shaped.baseline.json");
+// R814: resolved once, so `current` moving during a gate cannot swap the binary under it. R1369: `main` replaces it,
+// before any leg, by its own plain copy when the build has a dotnet-sidecar/ beside it (`planPlainCopy`).
+const BIN_CONFIGURED = process.env.LETHAL_ALRUNNER_V3_PATH ?? AL_RUNNER_V3_DEFAULT_PATH;
+let BIN = resolveV3Binary(BIN_CONFIGURED);
 const CANDIDATE = process.env.LETHAL_ALRUNNER_V3_CANDIDATE === "1";
 /** R586c: run K on a candidate build too (the CLI-built backend gets the test-only seam). */
 const K_ON_CANDIDATE = v3KOnCandidate(process.env);
@@ -489,6 +507,13 @@ async function session(
       } else checkGateWarnings("al-runner-v3", leg, gateWarnings);
     },
   });
+  // PR-679 (pre-commitment item 4): the new refusal code is pre-committed at 0 on every leg, ED included, so no
+  // leg can take one in quietly; nor any of its counters.
+  const es = backend.entriesStats();
+  must(
+    !JSON.stringify(r).includes(RESOURCES_HASH_MISMATCH) && es.resourcesHashMismatches === 0,
+    `${leg}: ${es.resourcesHashMismatches} ${RESOURCES_HASH_MISMATCH} group(s), pre-committed 0 (PR-679)`,
+  );
   if (CONTROL_DIR !== undefined) {
     const control = join(CONTROL_DIR, `${leg}.report.json`);
     must(
@@ -497,6 +522,16 @@ async function session(
     );
     await assertPerMutant(r, control, `${leg} vs the edge one-shot control`);
   }
+  // PR-570 (R1285, review S2): pre-committed that no gate fixture has the refused-reader sequence, so no row of any leg
+  // carries the note. A row that does is a moved note set: pre-commit it per leg, never relax this.
+  const readers = r.mutants.filter((m) => (m.failureNote ?? "").includes(V3_REFUSED_READER_TAG));
+  must(
+    readers.length === 0,
+    `${leg}: ${readers.length} row(s) carry ${V3_REFUSED_READER_TAG} (${readers
+      .slice(0, 5)
+      .map((m) => `${m.batchIndex}/${m.mutantCode}`)
+      .join(", ")}); PR-570 pre-committed none on any leg`,
+  );
   return r;
 }
 
@@ -625,6 +660,9 @@ let legCBatchFacts: Record<string, string> | undefined;
 /** PR-117: set only when DBM passed with its batched pre-committed figure (2 requests). */
 let dbmBatched = false;
 
+/** PR-679: set only when leg ED measured the drop and every check passed (never on "not applicable"). */
+let edMeasured = false;
+
 /** Returns the warn lines (R612 `serve-keep-reasons`) of a passing leg, for the receipt. */
 async function legC(scratch: string): Promise<readonly string[]> {
   // R667 (r12): `message-has-no-type-prefix`'s Assert half needs Microsoft's Library Assert, which
@@ -636,9 +674,35 @@ async function legC(scratch: string): Promise<readonly string[]> {
   const [libraryAssert] = assertApps;
   // PR-363: the per-family keep apps, built by `scripts/pr363-legc-keep-apps.ts` (run as a script: packages/ cannot import scripts/).
   const keepDir = join(scratch, "pr363-keep-apps");
-  execFileSync("bun", [join(REPO, "scripts", "pr363-legc-keep-apps.ts"), "--out", keepDir], {
-    encoding: "utf8",
-  });
+  const msDeps = await microsoftDeps(scratch);
+  // PR-516 (R1251): every keep app is first compiled with BC's alc, so a cell only al-runner accepted fails here by
+  // name, not as `unmeasurable` the day al-runner catches up. The probing path holds Newtonsoft.Json (t10's dotnet).
+  // ponytail: the container's service-tier copy, as refusal-family.ts's zip-blob family uses; a config field when a second box runs the gate.
+  try {
+    execFileSync(
+      "bun",
+      [
+        join(REPO, "scripts", "pr363-legc-keep-apps.ts"),
+        "--out",
+        keepDir,
+        "--alc",
+        ALC,
+        "--symbols",
+        msDeps,
+        "--probing",
+        "/coord/cache/bc28-service-windows",
+      ],
+      { encoding: "utf8" },
+    );
+  } catch (err) {
+    // A refused keep app is LethAL's own defect, whatever the build: a gate-fail by name, never an infra retry.
+    const text = String((err as { stderr?: unknown }).stderr ?? err);
+    const refused = /pr363-legc-keep-apps: \d+ keep app\(s\) are AL that BC's alc refuses.*/.exec(
+      text,
+    )?.[0];
+    if (refused !== undefined) throw new LegFailure(`C: ${refused}`);
+    throw err;
+  }
   const keepApps = JSON.parse(
     await readFile(join(keepDir, "manifest.json"), "utf8"),
   ) as V3KeepApp[];
@@ -646,7 +710,7 @@ async function legC(scratch: string): Promise<readonly string[]> {
     keepApps,
     alRunnerPath: BIN,
     expectedVersion: (execFileSync(BIN, ["--version"], { encoding: "utf8" }) as string).trim(),
-    packagesDir: await microsoftDeps(scratch),
+    packagesDir: msDeps,
     bcVersion: SANDBOX_BC,
     alcPath: ALC,
     cacheDir: CACHE,
@@ -671,7 +735,11 @@ async function legC(scratch: string): Promise<readonly string[]> {
         (f) =>
           (V3_CAPABILITY_FACTS as readonly string[]).includes(f.fact) ||
           f.fact === V3_CARRY_FACT ||
-          f.fact === STOP_GROUPS_FACT,
+          f.fact === STOP_GROUPS_FACT ||
+          // PR-452: and stop-groups-earlier-killer, which amendment 7's series reads from the record (form (a)).
+          f.fact === STOP_EARLIER_KILLER_FACT ||
+          // PR-442: and the 14 entry-no-cross facts, which C1 and the echo drop read from the record.
+          (V3_ENTRY_FACTS as readonly string[]).includes(f.fact),
       )
       .map((f) => [f.fact, f.verdict]),
   );
@@ -719,6 +787,158 @@ const S1E_PINS = {
 } as const;
 
 /**
+ * PR-644 (pre-commitment item 2, docs/superpowers/specs/2026-12-03-pr644-load-independent-windows.md): "a window
+ * never changes a verdict", measured. S1E's session again with the TEST-ONLY cap at 1 test method a lane, which
+ * forces one covered mutant a window: at workers 1 (the N = 1 prefetch path) and at workers 2 (the split). Each must
+ * cut 3 or more windows and equal S1E's unforced report per mutant (verdict, killingTest, text). Own scratch each, so
+ * its own warning key (`S1E-W1`, `S1E-W2`).
+ */
+async function s1eWindowInvariance(scratch: string, unforced: SessionReport): Promise<void> {
+  const oracle = join(scratch, "s1e-unforced.report.json");
+  await writeFile(oracle, `${JSON.stringify(unforced, null, 2)}\n`);
+  for (const workers of [1, 2] as const) {
+    const leg = `${V3_S1E_LEG}-W${workers}`;
+    const dir = join(scratch, leg);
+    await mkdir(dir, { recursive: true });
+    const b = new AlRunnerV3Backend(
+      backendCfg({
+        instrumentedDir: join(dir, "backend"),
+        testDir: fixture("sandbox-tests"),
+        packagesDir: join(fixture("sandbox-tests"), ".alpackages"),
+        bcVersion: SANDBOX_BC,
+        selectorObjectId: 79199,
+        transport: "serve-entries",
+        testWindowMethods: 1,
+      }),
+    );
+    // Smoke run 2026-12-03: under the gate's 3 GiB heavy slot the lane gate's "declared peak" rule held lane 1
+    // (LethAL's own 4 GiB alone is over it), a host-dependent warning. As in leg DB, the memory the lane gate reads
+    // is fixed (a 32 GiB limit, 1 GiB used, an 8 GiB declared peak), so both lanes start on every host; the gate's
+    // rules themselves are unit-tested.
+    if (workers === 2) {
+      b.seams.memoryReader = () => ({
+        usedBytes: 2 ** 30,
+        maxBytes: 32 * 2 ** 30,
+        source: "/sys/fs/cgroup/memory.max",
+      });
+      b.seams.classFilePath = () => "s1e-w2-fixed";
+      b.seams.readTextFile = () => "other 0 8";
+    }
+    let splitWindows: number | undefined;
+    let lanesMessage: string | undefined;
+    const r = await session(
+      dir,
+      b,
+      {
+        projectDir: fixture("sandbox-app"),
+        testDir: fixture("sandbox-tests"),
+        selectorIds: { selectorId: 79199, controlId: 79198, tableId: 79197 },
+        workers,
+      },
+      (e) => {
+        if (e.type !== "warning" || e.code !== "al-runner-v3-lanes-started") return;
+        lanesMessage ??= e.message;
+        const m = /; (\d+) window\(s\) in this call's split/.exec(e.message);
+        if (m?.[1] !== undefined) splitWindows = (splitWindows ?? 0) + Number(m[1]);
+      },
+    );
+    if (workers === 2) assertLanesStarted(lanesMessage, 2);
+    const windows = workers === 1 ? b.unitTimings().windows.length : splitWindows;
+    console.log(
+      `  ${leg}: ${windows ?? "no"} window(s) at workers ${workers}, cap 1 test method a lane`,
+    );
+    must(
+      windows !== undefined && windows >= 3,
+      `${leg}: ${windows ?? "no"} windows, pre-committed 3 or more (PR-644)`,
+    );
+    assertCounts(r, leg, 3, 17, 6, 26);
+    await assertPerMutant(r, oracle, `${leg} vs unforced S1E`);
+  }
+}
+
+/** PR-679: S1E's report (a file, for `assertPerMutant`) and counters, for leg ED; set only by a passing S1E. */
+let s1eForEd:
+  | { readonly oracle: string; readonly stats: ReturnType<AlRunnerV3Backend["entriesStats"]> }
+  | undefined;
+/** PR-679: S1E read "not applicable" (a build with no serve-entries path); ED is then not applicable either. */
+let s1eNoServe = false;
+
+/**
+ * PR-679 (R1327 step 2), leg ED, pre-committed in docs/superpowers/specs/2026-12-05-pr679-echo-drop.md: S1E's session
+ * with condition 1 forced (`echoDropRecord`), so the group echoes are dropped and every group is judged by
+ * `resourcesHash`. In the same run as S1E: per mutant equal to S1E (verdict, killingTest, text), no group echo sent,
+ * `entriesSent` exactly S1E's less S1E's group echoes, no hash refusal, no hashless entry, no fallback, no echo kept on
+ * an unmeasured path, every other serve counter equal to S1E's, and S1E's warning set (`[]`).
+ */
+async function legED(scratch: string): Promise<void> {
+  const base = s1eForEd;
+  if (s1eNoServe) {
+    console.log("  ED: not applicable: this build has no serve-entries path");
+    return;
+  }
+  if (base === undefined)
+    throw new LegFailure("ED: S1E did not pass in this run, and ED is judged against it");
+  const b = new AlRunnerV3Backend(
+    backendCfg({
+      instrumentedDir: join(scratch, "backend"),
+      testDir: fixture("sandbox-tests"),
+      packagesDir: join(fixture("sandbox-tests"), ".alpackages"),
+      bcVersion: SANDBOX_BC,
+      selectorObjectId: 79199,
+      transport: "serve-entries",
+      echoDrop: "auto",
+    }),
+  );
+  b.seams.echoDropRecord = true;
+  // PR-688 (R1351): sandbox-app makes no .NET call, so no reader depends on al-runner's embedded helper; ED measures the
+  // drop's own path, which production now never takes (every session keeps its echoes).
+  b.seams.noEmbeddedHelper = true;
+  const r = await session(scratch, b, {
+    projectDir: fixture("sandbox-app"),
+    testDir: fixture("sandbox-tests"),
+    selectorIds: { selectorId: 79199, controlId: 79198, tableId: 79197 },
+  });
+  assertCounts(r, V3_ED_LEG, 3, 17, 6, 26);
+  await assertPerMutant(r, base.oracle, "ED vs S1E");
+  const s = b.entriesStats();
+  const e = base.stats;
+  console.log(
+    `  ED: serve counters ${JSON.stringify({ entriesSent: s.entriesSent, echoesSent: s.echoesSent, s1eEntriesSent: e.entriesSent, s1eEchoesSent: e.echoesSent })}`,
+  );
+  must(e.echoesSent > 0, `ED: S1E sent ${e.echoesSent} group echoes, so ED measures nothing`);
+  must(s.echoesSent === 0, `ED: ${s.echoesSent} group echoes sent, pre-committed 0`);
+  must(
+    s.entriesSent === e.entriesSent - e.echoesSent,
+    `ED: entriesSent ${s.entriesSent}, pre-committed S1E's ${e.entriesSent} less its ${e.echoesSent} group echoes`,
+  );
+  for (const k of [
+    "resourcesHashMismatches",
+    "hashlessNotRun",
+    "echoFallbacksCut",
+    "echoFallbacksBatch",
+    "echoFallbacksKept",
+    "echoKeptStop",
+    "echoKeptKeptRefusal",
+    "echoKeptSidecar",
+    "echoKeptDepth",
+    "echoMismatches",
+  ] as const)
+    must(s[k] === 0, `ED: ${k} ${s[k]}, pre-committed 0`);
+  for (const k of [
+    "pairRequests",
+    "liveRequests",
+    "boundChecks",
+    "warmups",
+    "pairBatchRequests",
+    "pairBatchStored",
+    "pairBatchServed",
+    "pairBatchRefused",
+  ] as const)
+    must(s[k] === e[k], `ED: ${k} ${s[k]}, pre-committed S1E's ${e[k]}`);
+  edMeasured = true; // PR-679: only here, after every check; a "not applicable" ED never sets it
+}
+
+/**
  * S1 one-shot (`entries` off), S1E (same project and assertions under serve-entries), or DB (R948:
  * S1E with `daemonBaseline` and the memory guard at its default headroom: the same per-mutant table
  * and serve counters, plus the daemon baseline used and cross-checked).
@@ -764,6 +984,7 @@ async function legS1(
     // A build with no serve path refuses `entries` by name: not applicable, as N1E reads it.
     if (serve && !isGateWarningsError(e) && isNoServeRefusal(version, String(e))) {
       console.log(`  ${leg}: not applicable: this build has no serve-entries path`);
+      if (leg === V3_S1E_LEG) s1eNoServe = true; // PR-679: and so is ED
       return;
     }
     throw e;
@@ -815,6 +1036,17 @@ async function legS1(
       (k, g, v) => `${leg}: ${k} ${g}, pre-committed ${v} (R761, R778)`,
     );
     must(s.echoMismatches === 0, `${leg}: ${s.echoMismatches} echo mismatches, pre-committed 0`);
+  }
+  if (leg === V3_S1E_LEG) {
+    // PR-679: leg ED is judged against this report and these counters, from the same run.
+    const oracle = join(scratch, "s1e-for-ed.report.json");
+    await writeFile(oracle, `${JSON.stringify(r, null, 2)}\n`);
+    s1eForEd = { oracle, stats: b.entriesStats() };
+    // PR-644 item 3: the unforced leg cuts one window at workers 1 (75,000 test methods a lane).
+    const w = b.unitTimings().windows.length;
+    console.log(`  ${leg}: ${w} window(s) at workers 1`);
+    must(w === 1, `${leg}: ${w} windows at workers 1, pre-committed 1 (PR-644)`);
+    await s1eWindowInvariance(scratch, r);
   }
   if (leg === "DB") {
     // R948: the daemon baseline was USED, not dropped, and its cross-check ran and agreed.
@@ -905,6 +1137,84 @@ async function legDBI(scratch: string, version: string): Promise<void> {
     "DBI: no daemon answer was taken and none was skipped by name",
   );
   must(b.baselineDaemon, "DBI: the backend does not report a daemon baseline");
+  await legDBIW(scratch);
+}
+
+/**
+ * PR-707 (R1190, spec r3 outcome 3): DBI-W, run inside leg DBI after it passes. `sandbox-optin` and `-tests` (4 test
+ * codeunits of one test each, so 4 groups: sandbox-tests' one codeunit would never reach a second daemon) under
+ * `--isolate-tests` with the daemon baseline, twice: at workers 1 (one daemon) and at workers 2 (the per-test fill
+ * spread over two lanes' daemons). Self-relative, as DBM: per mutant the two agree; the fill answered on 1 and on 2
+ * daemons; the daemon-baseline facts agree less the counted-apart lane samples. The lane gates read fixed memory (a
+ * 32 GiB limit, 1 GiB used, a 64 GiB declared peak), so lane 1 is admitted on every host; the admission rules are
+ * unit-tested. Own scratch per session, so its own warning key (`dbiw-1`, `dbiw-2`).
+ */
+async function legDBIW(scratch: string): Promise<void> {
+  const deps = await microsoftDeps(scratch);
+  const run = async (workers: 1 | 2) => {
+    const dir = join(scratch, `dbiw-${workers}`);
+    await mkdir(dir, { recursive: true });
+    const b = new AlRunnerV3Backend(
+      backendCfg({
+        instrumentedDir: join(dir, "backend"),
+        testDir: fixture("sandbox-optin-tests"),
+        packagesDir: deps,
+        bcVersion: SANDBOX_BC,
+        selectorObjectId: DBM_IDS.selectorId,
+        transport: "serve-entries",
+        isolateTests: true,
+        daemonBaseline: true,
+        memoryHeadroomGb: MEMORY_HEADROOM_GB_DEFAULT,
+      }),
+    );
+    b.seams.memoryReader = () => ({
+      usedBytes: 2 ** 30,
+      maxBytes: 32 * 2 ** 30,
+      source: "/sys/fs/cgroup/memory.max",
+    });
+    b.seams.classFilePath = () => "dbi-w-fixed";
+    b.seams.readTextFile = () => "other 0 64";
+    const r = await session(dir, b, {
+      projectDir: fixture("sandbox-optin"),
+      testDir: fixture("sandbox-optin-tests"),
+      selectorIds: DBM_IDS,
+      workers,
+    });
+    const d = b.daemonBaselineReport();
+    console.log(`  DBI-W (workers ${workers}): daemon baseline ${JSON.stringify(d)}`);
+    must(
+      d.dropped === undefined,
+      `DBI-W ${workers}: the daemon baseline was dropped: ${d.dropped}`,
+    );
+    must(
+      d.perTestDaemons === workers,
+      `DBI-W ${workers}: ${d.perTestDaemons} daemon(s) answered the fill, pre-committed ${workers}`,
+    );
+    return { r, d };
+  };
+  const one = await run(1);
+  const two = await run(2);
+  must(one.d.perTestRequests === 4, `DBI-W: ${one.d.perTestRequests} per-test requests, not 4`);
+  must(one.d.served > 0, "DBI-W: the one-daemon fill served no daemon answer");
+  const oracle = join(scratch, "dbiw-1.report.json");
+  await writeFile(oracle, `${JSON.stringify(one.r, null, 2)}\n`);
+  await assertPerMutant(two.r, oracle, "DBI-W: workers 2 vs workers 1");
+  const same = (what: string, a: unknown, want: unknown) =>
+    must(
+      JSON.stringify(a) === JSON.stringify(want),
+      `DBI-W: ${what} ${JSON.stringify(a)} at workers 2, ${JSON.stringify(want)} at workers 1`,
+    );
+  const d = two.d;
+  const dd = one.d;
+  same("perTestRequests", d.perTestRequests, dd.perTestRequests);
+  same("sampledPerTest", d.sampledPerTest, dd.sampledPerTest);
+  same("compared less lane samples", d.compared - d.laneSampleCompares, dd.compared);
+  // A lane sample's answer is its fresh process's, so it is not a served daemon answer.
+  same("served plus lane samples", d.served + d.laneSampleCompares, dd.served);
+  same("skippedTooSlow", d.skippedTooSlow, dd.skippedTooSlow);
+  same("skippedError", d.skippedError, dd.skippedError);
+  same("skippedOther", d.skippedOther, dd.skippedOther);
+  same("sampledSkipped", d.sampledSkipped, dd.sampledSkipped);
 }
 
 /**
@@ -1697,7 +2007,7 @@ async function legO1(scratch: string, version: string): Promise<void> {
     const partner = o1PartnerLogin(set.name, activePin);
     if (partner !== undefined)
       console.log(
-        `  O1: ${set.name} set: partner-login row inserts judged as ${partner.pinned !== undefined ? `refused (pin ${activePin?.id}, ${activePin?.o1?.partnerLoginRefusal?.issue})` : "pass, or held when refused by exactly the f9116dc96 text (no pin field)"}`,
+        `  O1: ${set.name} set: partner-login row inserts judged as ${partner.pinned !== undefined ? `refused (pin ${activePin?.id}, ${activePin?.o1?.partnerLoginRefusal?.issue})` : "pass (or refused by the pin's text; no pin field: anything but pass is a gate-fail)"}`,
       );
     const j = judgeOrderProbe(done, [...dates], login, runs, partner);
     console.log(`  O1: ${set.name} set: ${j.outcome} (${done.length} requests, one daemon)`);
@@ -1970,6 +2280,81 @@ async function legRC(scratch: string): Promise<SessionReport> {
 }
 
 /**
+ * SR (PR-537, R1269 (b)): the shaped-survivor recheck, pre-committed in
+ * `docs/superpowers/specs/2026-11-29-pr537-shaped-survivor-recheck.md` (amendment 1). The leg WRITES the invented
+ * Initialize pair (`SR_FILES`) into its scratch folder, so no `fixtures/` project and no symbol tar is involved. The
+ * main pass runs under `"isolation": "auto"` on serve, one worker; the recheck is `v3ShapedRecheckOf`, the same code the
+ * CLI uses, with a nested backend under method isolation. The table (`judgeShapedLeg`, with the sources' sha256) is
+ * checked FIRST, by name, before the own-baseline compare.
+ */
+async function legSR(scratch: string): Promise<SessionReport> {
+  for (const [path, text] of Object.entries(SR_FILES)) {
+    await mkdir(join(scratch, path, ".."), { recursive: true });
+    await writeFile(join(scratch, path), text);
+  }
+  const projectDir = join(scratch, "target");
+  const testDir = join(scratch, "tests");
+  const ids = SR_IDS;
+  const packagesDir = await microsoftDeps(scratch);
+  const make = (isolation: "auto" | "method", dir: string) =>
+    new AlRunnerV3Backend(
+      backendCfg({
+        instrumentedDir: dir,
+        testDir,
+        packagesDir,
+        bcVersion: SANDBOX_BC,
+        selectorObjectId: ids.selectorId,
+        sourceProjectDir: projectDir,
+        transport: "serve-entries",
+        isolation,
+      }),
+    );
+  const mainConfig = {
+    projectDir,
+    testDir,
+    selectorIds: ids,
+    workers: 1,
+  } as unknown as SessionConfig;
+  const shapedRecheck = await v3ShapedRecheckOf({
+    parsed: { backendKind: "al-runner-v3", testDir } as RunCliConfig,
+    effectiveConfig: {
+      alRunnerV3: {
+        path: BIN,
+        packagesDir,
+        bcVersion: SANDBOX_BC,
+        isolation: "auto",
+        recheckBudgetSeconds: 1800,
+      },
+    } as never,
+    mainConfig,
+    build: async (_config, dir) => make("method", dir),
+    runSession,
+    newStore: () => new ResultsStore(join(scratch, "shaped-recheck.sqlite")),
+    scratchRoot: scratch,
+  });
+  if (shapedRecheck === undefined || shapedRecheck.shaped.size === 0)
+    throw new LegFailure(
+      "SR: the shaped-survivor recheck was not built, or found no shaped codeunit, from its config",
+    );
+  const b = make("auto", join(scratch, "backend"));
+  const r = await session(scratch, b, {
+    projectDir,
+    testDir,
+    selectorIds: ids,
+    workers: 1,
+    shapedRecheck,
+  });
+  const fails = judgeShapedLeg(r, srSourcesSha256());
+  for (const f of fails) console.log(`    - ${f}`);
+  const [first] = fails;
+  if (first !== undefined) throw new LegFailure(first);
+  console.log(
+    `  SR: ${r.mutants.filter((m) => m.shapedRecheck !== undefined).length} of ${r.mutants.length} shaped survivors killed under method by the recheck (${(r.shapedRecheck?.elapsedMs ?? 0) / 1000} s), as pre-committed`,
+  );
+  return r;
+}
+
+/**
  * PR-347, leg TC: `sandbox-tailcut` on serve-entries, three sessions on the same build (spec
  * `docs/superpowers/specs/2026-11-23-pr347-refused-cut-tail-default.md`): off (`refusedCutTail: false`), on (the key
  * absent: the default) and alone (`isolateTests`). Each has its own scratch directory, so GATE_WARNINGS keys on
@@ -2202,6 +2587,7 @@ async function legK(scratch: string): Promise<void> {
           downloadDemoData: false,
           dotnetSidecar: false, // R886: and with no sidecar, as backendCfg above
           isolation: "test", // R890
+          echoDrop: "off", // PR-679: with the group echoes, as backendCfg above
         },
       },
       join(scratch, "cli-scratch"),
@@ -3061,6 +3447,18 @@ async function main(): Promise<void> {
     process.env.LETHAL_V3_GATE_RECEIPT,
   );
   if (observeRefused !== undefined) throw new Error(observeRefused);
+  // PR-685 (R1017): the gate measures a binary with no dotnet-sidecar/ beside it, which al-runner would load whatever the
+  // config says. R1369: a gated build under the root (`current`) is gated through the itest's own plain copy, by
+  // R1360's route; anything else with a sidecar beside it is refused by name, with the command to run, before any leg.
+  const plan = planPlainCopy({
+    bin: BIN,
+    pathSet: process.env.LETHAL_ALRUNNER_V3_PATH !== undefined,
+    sidecarBeside: sidecarBesideBinary(BIN_CONFIGURED, BIN),
+    root: AL_RUNNER_V3_ROOT,
+  });
+  // R1369: the binary every leg runs (the copy, on a copy plan) and both variables, set before any leg; a refusal
+  // throws here. `adoptPlan` is unit-tested, and this line is the one place BIN takes its value from it.
+  BIN = adoptPlan(plan, process.env).bin;
   // PR-88: the pins switch is validated and refused beside a receipt before any leg runs.
   const pinsRefused = observePinsWithReceiptRefusal();
   if (pinsRefused !== undefined) throw new Error(pinsRefused);
@@ -3082,6 +3480,9 @@ async function main(): Promise<void> {
   // PR-347: leg TC refuses at start while its baseline is missing (R332).
   if (LEGS.includes(V3_TC_LEG))
     preflightGateBaseline(TAILCUT_BASELINE_PATH, "al-runner-v3 itest leg TC");
+  // PR-537: leg SR refuses at start while its baseline is missing (R332).
+  if (LEGS.includes(V3_SR_LEG))
+    preflightGateBaseline(SHAPED_BASELINE_PATH, "al-runner-v3 itest leg SR");
   // R918: MOE and WRE compare with the same two files, so they refuse at start without them too.
   if (LEGS.includes("MOE"))
     preflightGateBaseline(MULTIOBJECT_BASELINE_PATH, "al-runner-v3 itest leg MOE");
@@ -3127,6 +3528,7 @@ async function main(): Promise<void> {
     ["WR", WRAPPED_BASELINE_PATH],
     [V3_RC_LEG, RECHECK_BASELINE_PATH],
     [V3_TC_LEG, TAILCUT_BASELINE_PATH],
+    [V3_SR_LEG, SHAPED_BASELINE_PATH],
   ]);
   const recordPaths = LEGS.flatMap((l) => {
     const p = recordBaselines.get(l);
@@ -3169,6 +3571,7 @@ async function main(): Promise<void> {
         if (leg === "C") lines.push(...(await legC(scratch)).map((l) => `C: ${l}`));
         else if (leg === "S1") await legS1(scratch);
         else if (leg === V3_S1E_LEG) await legS1(scratch, V3_S1E_LEG, version);
+        else if (leg === V3_ED_LEG) await legED(scratch);
         else if (leg === V3_DB_LEG) await legS1(scratch, V3_DB_LEG, version);
         else if (leg === V3_DBI_LEG) await legDBI(scratch, version);
         else if (leg === V3_DBM_LEG) await legDBM(scratch, version);
@@ -3271,6 +3674,22 @@ async function main(): Promise<void> {
           } catch (e) {
             if (e instanceof BaselineRecordedError) throw e;
             throw new LegFailure(`TC: ${e instanceof Error ? e.message : String(e)}`);
+          }
+        } else if (leg === V3_SR_LEG) {
+          // PR-537: the pre-committed table (and the generated sources' sha256) ran inside the leg; then the own-baseline
+          // compare, which a record run writes (R332).
+          const r = await legSR(scratch);
+          try {
+            await assertGateBaseline(
+              r,
+              SHAPED_BASELINE_PATH,
+              "al-runner-v3 itest leg SR",
+              process.env,
+              pinnedRecord(),
+            );
+          } catch (e) {
+            if (e instanceof BaselineRecordedError) throw e;
+            throw new LegFailure(`SR: ${e instanceof Error ? e.message : String(e)}`);
           }
         } else if (leg === "MOE") {
           // R918: the serve legs, compared with the ONE-SHOT legs' frozen baselines and never
@@ -3393,6 +3812,7 @@ async function main(): Promise<void> {
       ...(legCWarnFacts !== undefined ? { warnFacts: legCWarnFacts } : {}),
       ...(legCBatchFacts !== undefined ? { batchFacts: legCBatchFacts } : {}),
       ...(dbmBatched ? { dbmBatched: true } : {}),
+      ...(edMeasured ? { edMeasured: true } : {}),
       ...(PIN !== undefined ? { pinApplied: PIN.id, pinDigest: v3ReadingsDigest(PIN) } : {}),
       oracleBcBuild: ORACLE_BC_BUILD,
       writtenAt: new Date().toISOString(),

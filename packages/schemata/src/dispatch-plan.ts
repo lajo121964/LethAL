@@ -199,6 +199,47 @@ const DIRECTIVE_ONLY: ReadonlySet<string> = new Set([
 export interface ReachSite {
   readonly stmt: number;
   readonly prevEnd: number;
+  /**
+   * PR-586 (R1290): the source offset of the statement whose line BC records when the reach statement runs, for the
+   * manifest's `bcReachLine` (`bcEvidenceNodeOf`). `null`: undecided (a kind BC's recording was not measured for, an
+   * empty `repeat` body, or a directive first). Preproc's probe: /coord/handoff/PR-578/probe/probe-result.md.
+   */
+  readonly bcStmt: number | null;
+}
+
+/**
+ * PR-586 (R1290): the statement kinds preproc's probes MEASURED, as a mutant's REACH statement, BC to record on their own
+ * line when they run (every warm-reaching test hit it cold): an assignment (also over several lines), `if` (then, else,
+ * block, `else if` chains, a condition over several lines), `case`, `while`, `for` (PR-578's probe). PR-588 adds, from
+ * PR-587's probe on bc2 (/coord/handoff/PR-587/run-bc2*\/analysis.txt; R1290): a call as a statement, plain or method
+ * (`call_expression`, M0096-M0097, M0099-M0101, M0110-M0112), `foreach` (M0122; run-bc2-v3's M0178, with an empty
+ * list: its number names another mutant in run-bc2) and `exit`
+ * (M0092, M0098, M0104, M0115, M0138, M0145, M0146). Any other kind is undecided (`with`, `asserterror`, anything
+ * unprobed): never "trust reachLine" for a kind nobody measured (P1 lost 11 mutants that way).
+ */
+export const BC_RECORDED_STATEMENT_KINDS: ReadonlySet<string> = new Set([
+  "assignment_statement",
+  "if_statement",
+  "case_statement",
+  "while_statement",
+  "for_statement",
+  "call_expression",
+  "foreach_statement",
+  "exit_statement",
+]);
+
+/**
+ * PR-586 (R1290): the node whose line BC records when `node` runs, or `null` (undecided). A measured kind is itself.
+ * A `repeat` records no line of its own, but its body always runs once, so it is its body's first statement
+ * (`firstStatementOf`: through `begin ... end`, comments and lone `;` skipped, `undefined` for an empty body or a
+ * directive first), taken by the same rule again (a nested `repeat` recurses into its own body).
+ */
+export function bcEvidenceNodeOf(node: ALSyntaxNode): ALSyntaxNode | null {
+  if (node.rawKind === "repeat_statement") {
+    const first = firstStatementOf(node);
+    return first === undefined ? null : bcEvidenceNodeOf(first);
+  }
+  return BC_RECORDED_STATEMENT_KINDS.has(node.rawKind) ? node : null;
 }
 
 /** R926. `undefined` when the object sits in or after a `#if` wrapper (its frame is not decided here). */
@@ -214,7 +255,7 @@ export function reachSiteOf(node: ALSyntaxNode): ReachSite | undefined {
     if (NOT_AN_OBJECT.has(sibling.rawKind) || DIRECTIVE_ONLY.has(sibling.rawKind)) continue;
     prevEnd = sibling.endIndex - 1;
   }
-  return { stmt: node.startIndex, prevEnd };
+  return { stmt: node.startIndex, prevEnd, bcStmt: bcEvidenceNodeOf(node)?.startIndex ?? null };
 }
 
 /** R-307 O5. One component's frozen plan: the root's span (never the node) and its members. */

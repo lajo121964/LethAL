@@ -13,7 +13,15 @@ export const reachPruneMessage = (batch: number, entries: number, survived: numb
   `[lethal] reach pruning (PR-303), batch ${batch}: ${entries} mutant entries left out, ${survived} mutant(s) recorded pruned-survived without running`;
 const REACH_PRUNE_COUNTS = /: (\d+) mutant entries left out, (\d+) mutant\(s\) recorded/;
 
-const PHASE_ORDER = ["generate", "deploy", "baseline", "mutants", "teardown", "recheck"] as const;
+const PHASE_ORDER = [
+  "generate",
+  "deploy",
+  "baseline",
+  "mutants",
+  "teardown",
+  "recheck",
+  "shaped-recheck",
+] as const;
 const KINDS = [
   ["baseline", "baseline"],
   ["warmup", "warm-up"],
@@ -173,8 +181,12 @@ export function createTimingFold(opts: { readonly now?: () => number } = {}): Ti
           bump(oneShots, e.reason, e.wallMs);
           break;
         case "serve-daemon-closed": {
+          // PR-410 build review FIX: only a refusal close is labelled by its family. A carry walk's unkept-row close
+          // now carries a family too (event only), and its restart line must not move.
           const label =
-            e.family !== undefined ? `${e.reason}/${e.family.slice(0, FAMILY_CUT)}` : e.reason;
+            e.family !== undefined && e.reason === "refusal"
+              ? `${e.reason}/${e.family.slice(0, FAMILY_CUT)}`
+              : e.reason;
           const key =
             e.phase !== undefined && e.phase !== "idle" ? `${label} in ${e.phase}` : label;
           restarts.set(key, (restarts.get(key) ?? 0) + 1);

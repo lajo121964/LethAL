@@ -3,10 +3,18 @@ import { appendFileSync } from "node:fs";
 import type { ActivationConfig, FetchFn } from "./activation";
 import type { StopEvidence, StopState, TestMethodRef, TestOutcome, TestVerdict } from "./backend";
 import { bcFetch, bounded } from "./bc-fetch";
+import {
+  type ActivateForClientAnswer,
+  type DeactivateForClientAnswer,
+  type ReadClientAttestationAnswer,
+  parseActivateForClient,
+  parseDeactivateForClient,
+  parseReadClientAttestation,
+} from "./client-transport";
 import { monoNow as clockMono } from "./clock";
 import { describeThrown } from "./describe-error";
 import { UnfilteredExtensionsQueryError } from "./harness";
-import { assertAttemptId, parseOperationStatus } from "./lease";
+import { assertAttemptId, isRunOpKind, parseOperationStatus } from "./lease";
 import type { LeaseTuple, OperationStatus } from "./lease";
 import { GROUP_SUITE_UNRESOLVED_HEAD, runMutantLineCountMessage } from "./stale-test-app";
 
@@ -287,6 +295,8 @@ interface RunMutantManyAnswer {
   /** R206 §2.1: see `RunMutantResult`. */
   readonly testRunsBefore?: unknown;
   readonly sessionId?: unknown;
+  /** PR-590 (control app 1.0.0.34; 1.0.0.33 built it but its answer dropped it). */
+  readonly elapsedMs?: unknown;
 }
 
 interface GroupEntry {
@@ -302,6 +312,9 @@ interface GroupEntry {
   readonly workDate: unknown;
   /** GH-24: per-entry reach attestation — see `TestVerdict.reachedActive`. */
   readonly observedActive: unknown;
+  /** PR-590: `RunMutantManyWithCoverage` only — this method's rows, and whether its sentinel was hit. */
+  readonly coverage: unknown;
+  readonly coverageSentinel: unknown;
 }
 
 /** Parsed `LethALControl_RunMutant` result (the JSON string inside OData's scalar `value`). */
@@ -425,6 +438,13 @@ export interface RunMutantManyRequest {
   readonly stopHungSessions: boolean;
   /** How often the watchdog reads `GetOperationStatus` while the request is open. */
   readonly watchdogPollMs?: number;
+  /**
+   * PR-590 (control app 1.0.0.34, PR-585 spec §5): present = the call goes to `RunMutantManyWithCoverage` and every
+   * entry must carry its own coverage rows and a hit sentinel; absent = `RunMutantMany`, exactly as before. The
+   * artifact's own id ranges, as `RunMutantRequest.coverageObjectIdFilter`; an empty one is a caller-contract
+   * violation (R58: unfiltered coverage does not answer in time).
+   */
+  readonly coverageObjectIdFilter?: string;
 }
 
 export type GroupEndedBy = "complete" | "failure" | "cap";
@@ -444,6 +464,10 @@ export type RunMutantManyResult =
       readonly ranCount: number;
       readonly verdicts: readonly TestVerdict[];
       readonly durationMs: number;
+      /** PR-590 (control app 1.0.0.34): the server's own elapsed time for the call; absent from an older control. */
+      readonly elapsedMs?: number;
+      /** PR-590: one row set per verdict, in order; present exactly when the request asked for coverage. */
+      readonly coverage?: readonly (readonly FencedCoverageRow[])[];
     }
   | {
       /**
@@ -484,14 +508,19 @@ const RESULT_FAILURE = 1;
  * whole line map exists to prevent. An EMPTY array is valid and means what it says: this test
  * executed nothing that BC recorded with a hit.
  */
-function parseCoverageRows(raw: unknown): readonly FencedCoverageRow[] {
+function parseCoverageRows(
+  raw: unknown,
+  action = "RunMutantWithCoverage",
+): readonly FencedCoverageRow[] {
   if (!Array.isArray(raw)) {
     const got = raw === undefined ? "absent" : JSON.stringify(raw).slice(0, 200);
     const why =
-      "the control app must be 1.0.0.9 or newer (MIN_CONTROL_VERSION), and a baseline " +
-      "measured without coverage would silently report every mutant as no-coverage";
+      action === "RunMutantWithCoverage"
+        ? "the control app must be 1.0.0.9 or newer (MIN_CONTROL_VERSION), and a baseline " +
+          "measured without coverage would silently report every mutant as no-coverage"
+        : "per-method coverage needs control app 1.0.0.34, and a method with no rows must never read as one that reached nothing";
     throw new FencedCoverageError(
-      `RunMutantWithCoverage status=ran but \`coverage\` is ${got}, expected an array — ${why}`,
+      `${action} status=ran but \`coverage\` is ${got}, expected an array — ${why}`,
     );
   }
   const rows: FencedCoverageRow[] = [];
@@ -506,7 +535,7 @@ function parseCoverageRows(raw: unknown): readonly FencedCoverageRow[] {
     ) {
       const expected = "expected {objectType, objectId, lineNo, hits} all numeric";
       throw new FencedCoverageError(
-        `RunMutantWithCoverage coverage row ${i} is malformed: ${JSON.stringify(r).slice(0, 200)} — ${expected}`,
+        `${action} coverage row ${i} is malformed: ${JSON.stringify(r).slice(0, 200)} — ${expected}`,
       );
     }
     rows.push({ objectType, objectId, lineNo, hits });
@@ -1000,6 +1029,79 @@ export class RunMutantTransport {
     };
   }
 
+  private clientFence(attemptId: string, lease: LeaseTuple & { readonly opSeq: number }) {
+    assertAttemptId(attemptId);
+    return {
+      epoch: lease.epoch,
+      token: lease.token,
+      generation: lease.serverGeneration,
+      attemptId,
+      opSeq: lease.opSeq,
+    };
+  }
+
+  /**
+   * PR-479: `ActivateForClient` for this artifact's target. Fenced; `mutantId` "" is a baseline or a no-mutant
+   * confirmation. A refusal is an ANSWER (`claimed: false`); a throw means the answer is unknown.
+   */
+  async activateForClient(req: {
+    readonly attemptId: string;
+    readonly lease: LeaseTuple & { readonly opSeq: number };
+    readonly mutantId: string;
+    readonly runBoundMs: number;
+    readonly timeoutMs: number;
+  }): Promise<ActivateForClientAnswer> {
+    return parseActivateForClient(
+      await this.postAction(
+        "ActivateForClient",
+        {
+          ...this.clientFence(req.attemptId, req.lease),
+          targetAppId: this.targetAppId,
+          artifactId: this.artifactId,
+          mutantId: req.mutantId,
+          runBoundMs: req.runBoundMs,
+        },
+        req.timeoutMs,
+      ),
+    );
+  }
+
+  /** PR-479: `DeactivateForClient` (fenced). Before End it must answer `client-session-alive` with the bound id. */
+  async deactivateForClient(req: {
+    readonly attemptId: string;
+    readonly lease: LeaseTuple & { readonly opSeq: number };
+    readonly timeoutMs: number;
+  }): Promise<DeactivateForClientAnswer> {
+    return parseDeactivateForClient(
+      await this.postAction(
+        "DeactivateForClient",
+        this.clientFence(req.attemptId, req.lease),
+        req.timeoutMs,
+      ),
+    );
+  }
+
+  /** PR-479: `ReadClientAttestation` (fenced, read-only): ONE page of this op's rows (1.0.0.32, amendment 8). */
+  async readClientAttestation(req: {
+    readonly attemptId: string;
+    readonly lease: LeaseTuple & { readonly opSeq: number };
+    readonly fromIndex: number;
+    readonly maxRows: number;
+    readonly timeoutMs: number;
+  }): Promise<ReadClientAttestationAnswer> {
+    return parseReadClientAttestation(
+      await this.postAction(
+        "ReadClientAttestation",
+        {
+          ...this.clientFence(req.attemptId, req.lease),
+          fromIndex: req.fromIndex,
+          maxRows: req.maxRows,
+        },
+        req.timeoutMs,
+      ),
+    );
+  }
+
   /** One POST to a control-app action whose `value` is a JSON object; throws on any non-2xx. */
   private async postAction(
     action: string,
@@ -1014,6 +1116,9 @@ export class RunMutantTransport {
     const controller = new AbortController();
     const timer =
       timeoutMs === undefined ? undefined : setTimeout(() => controller.abort(), timeoutMs);
+    // R1244: what had arrived when a bound fired, so a body cut short says so (a proxy that stalls a chunked answer).
+    let gotHeaders: Response | undefined;
+    let received = 0;
     try {
       const res = await this.fetchFn(url, {
         method: "POST",
@@ -1024,10 +1129,19 @@ export class RunMutantTransport {
         body: JSON.stringify(body),
         ...(timeoutMs !== undefined ? { signal: controller.signal } : {}),
       });
+      gotHeaders = res;
       if (!res.ok) {
         throw new Error(`${action} failed: HTTP ${res.status} ${await res.text().catch(() => "")}`);
       }
-      const outer: unknown = await res.json();
+      const bytes: Uint8Array[] = [];
+      const reader = res.body?.getReader();
+      for (;;) {
+        const chunk = reader === undefined ? { done: true as const } : await reader.read();
+        if (chunk.done) break;
+        bytes.push(chunk.value);
+        received += chunk.value.byteLength;
+      }
+      const outer: unknown = JSON.parse(Buffer.concat(bytes).toString("utf8"));
       const value = (outer as { value?: unknown }).value;
       if (typeof value !== "string") {
         throw new Error(`${action} returned no string \`value\`: ${JSON.stringify(outer)}`);
@@ -1037,6 +1151,22 @@ export class RunMutantTransport {
         throw new Error(`${action} \`value\` is not a JSON object: ${value}`);
       }
       return parsed as Record<string, unknown>;
+    } catch (err) {
+      // PR-479 leg 4: our own timer's abort surfaced as a bare "AbortError", which names neither the action nor the bound.
+      if (controller.signal.aborted) {
+        const where =
+          gotHeaders === undefined
+            ? "no response headers arrived"
+            : `the answer stopped after ${received} body byte(s) (${
+                gotHeaders.headers.get("transfer-encoding") === "chunked"
+                  ? "chunked"
+                  : `content-length ${gotHeaders.headers.get("content-length") ?? "not given"}`
+              }): response truncated`;
+        throw new Error(
+          `${action} gave no answer within ${timeoutMs} ms; ${where} (${String(err)})`,
+        );
+      }
+      throw err;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
@@ -1172,6 +1302,11 @@ export class RunMutantTransport {
     if (methods.length === 0) {
       throw new Error("RunMutantMany: a call with no methods is a caller-contract violation");
     }
+    if (req.coverageObjectIdFilter !== undefined && req.coverageObjectIdFilter.trim() === "") {
+      throw new Error(
+        "RunMutantManyWithCoverage: an empty coverageObjectIdFilter is a caller-contract violation (R58: unfiltered coverage does not answer in time)",
+      );
+    }
     const tracePath = this.tracePath;
     if (tracePath !== undefined) {
       // R289: refuse an unwritable trace before anything is dispatched, not halfway through.
@@ -1206,7 +1341,9 @@ export class RunMutantTransport {
 
     const params = new URLSearchParams({ company: this.cfg.company });
     if (this.cfg.tenant !== undefined) params.set("tenant", this.cfg.tenant);
-    const url = `${this.cfg.baseUrl}/ODataV4/LethALControl_RunMutantMany?${params.toString()}`;
+    const action =
+      req.coverageObjectIdFilter === undefined ? "RunMutantMany" : "RunMutantManyWithCoverage";
+    const url = `${this.cfg.baseUrl}/ODataV4/LethALControl_${action}?${params.toString()}`;
     let authHeader: string;
     let bodyJson: string;
     try {
@@ -1231,6 +1368,9 @@ export class RunMutantTransport {
         leaseToken: lease.token,
         serverGeneration: lease.serverGeneration,
         opSeq: lease.opSeq,
+        ...(req.coverageObjectIdFilter !== undefined
+          ? { coverageObjectIdFilter: req.coverageObjectIdFilter }
+          : {}),
       });
     } catch (err) {
       return call({
@@ -1333,7 +1473,7 @@ export class RunMutantTransport {
         if (settled) return;
         const row = status.opProgress;
         const ours =
-          status.opKind === "run" &&
+          isRunOpKind(status.opKind) &&
           status.opAttemptId === attemptId &&
           status.opSeq === lease.opSeq &&
           row !== undefined &&
@@ -1551,8 +1691,7 @@ export class RunMutantTransport {
       };
       return routeMissing
         ? call(verdict, {
-            abortSession:
-              "control-app-route-missing: LethALControl_RunMutantMany answered 404 after the version gate passed; the deployed control app is not the one the gate saw",
+            abortSession: `control-app-route-missing: LethALControl_${action} answered 404 after the version gate passed; the deployed control app is not the one the gate saw`,
           })
         : call(verdict);
     }
@@ -1759,6 +1898,8 @@ export class RunMutantTransport {
     }
     const verdicts: TestVerdict[] = [];
     const seenLineNos = new Set<number>();
+    const wantCoverage = ctx.req.coverageObjectIdFilter !== undefined;
+    const coverage: (readonly FencedCoverageRow[])[] = [];
     for (let i = 0; i < entries.length; i++) {
       const raw = entries[i] as Partial<GroupEntry> | undefined;
       const want = methods[i];
@@ -1824,6 +1965,19 @@ export class RunMutantTransport {
       } else if (v.outcome !== "pass") {
         return malformed(`endedBy ${endedBy} but entry ${i + 1} did not pass`);
       }
+      // PR-590 (PR-585 spec §5, S5): a requested coverage block that is absent, malformed or lacks its sentinel is
+      // refused by name, so a method with no recording can never read as "ran none of the target".
+      if (wantCoverage) {
+        if (raw.coverageSentinel !== true)
+          return malformed(
+            `entry ${i + 1}: coverage-sentinel-missing (coverageSentinel is ${JSON.stringify(raw.coverageSentinel)}); this method's coverage was not recorded, so its rows prove nothing`,
+          );
+        try {
+          coverage.push(parseCoverageRows(raw.coverage, "RunMutantManyWithCoverage"));
+        } catch (err) {
+          return malformed(`entry ${i + 1}: ${describeThrown(err)}`);
+        }
+      }
       // R963: `raw.durationMs` is THIS entry's own server-reported time (the call's wall is the
       // result's `durationMs`), so it is the test's own time, as `BcDevBackend.run` sets for one call.
       verdicts.push({
@@ -1834,7 +1988,21 @@ export class RunMutantTransport {
         workDate: entryDate,
       });
     }
-    return { kind: "verdicts", endedBy, ranCount, verdicts, durationMs };
+    // PR-590: a coverage call needs control 1.0.0.34, which always stamps `elapsedMs` (1.0.0.33 dropped it on the way out).
+    const elapsedMs = typeof result.elapsedMs === "number" ? result.elapsedMs : undefined;
+    if (wantCoverage && elapsedMs === undefined)
+      return malformed(
+        "RunMutantManyWithCoverage answered without elapsedMs (control app 1.0.0.34)",
+      );
+    return {
+      kind: "verdicts",
+      endedBy,
+      ranCount,
+      verdicts,
+      durationMs,
+      ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+      ...(wantCoverage ? { coverage } : {}),
+    };
   }
 
   /**

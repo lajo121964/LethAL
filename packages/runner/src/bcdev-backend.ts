@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { appendFile, cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { MutantManifest } from "@lethal/schemata";
@@ -27,6 +27,7 @@ import type {
   CoverageMap,
   CoverageMode,
   ExecutionBackend,
+  FencedCoverageEvidence,
   NamingGap,
   PackageUnread,
   PublishedPackageRead,
@@ -36,7 +37,49 @@ import type {
   TestMethodRef,
   TestVerdict,
 } from "./backend";
+import { BCDEV_CLIENT } from "./backend";
+import { isClientFencedMode } from "./backend";
 import { BcAnswerUnreadError, BcRedirectRefusedError, bcFetch, withDeadline } from "./bc-fetch";
+import {
+  type LineEvidence,
+  type ReplayCallAnswer,
+  assertReplayControlVersion,
+  replayAnswerOf,
+} from "./bc-warm-evidence";
+import {
+  ClientCoverageError,
+  type IdRange,
+  parseClientCoverageChunks,
+  withPageObjects,
+} from "./client-coverage";
+import {
+  type ClientCoverageSettings,
+  type ClientDriverLauncher,
+  ClientDriverProtocolError,
+  type ClientDriverStep,
+  coverageSettingsFound,
+  ranCoverage,
+  resolveClientDriverArgv,
+  settingsFoundIn,
+  startClientDriver,
+} from "./client-driver";
+import {
+  BcdevClientMethodRunError,
+  ClientCoverageModeRefusedError,
+  ClientModeRefusedError,
+  ClientSetupRefusedError,
+  type ClientSessionProbe,
+  assertClientControlVersion,
+  probeClientSession,
+} from "./client-mode";
+import {
+  type ClientCodeunitResult,
+  ClientRunFailure,
+  checkClientRun,
+  classifyClientFailure,
+  parsePageResults,
+  readAllAttestationPages,
+} from "./client-run";
 import { monoNow } from "./clock";
 import { decidePublishOutcome } from "./deployment-verifier";
 import type { DeploymentVerifier } from "./deployment-verifier";
@@ -68,6 +111,7 @@ import type { LeaseFence } from "./orchestrator";
 import type { AppPublisher } from "./publisher";
 import { quarantineResourceKey } from "./resource-key";
 import { drainPending, newControlState, takeLateRefusal } from "./run-mutant-transport";
+import { objectKeyOf } from "./selection";
 import type {
   ControlState,
   FencedCoverageRow,
@@ -171,7 +215,7 @@ export interface BcDevConfig {
    * `docs/superpowers/specs/2026-07-28-fenced-coverage-design.md` — PASSED 2026-07-28, including
    * the 77-mutant discrimination (R63).
    */
-  readonly coverageMode?: "procedure" | "none" | "fenced";
+  readonly coverageMode?: "procedure" | "none" | "fenced" | "client-fenced";
   /**
    * Explicit dev-endpoint port, passed through verbatim to bc-dev-mcp as `port`. Required whenever
    * the server has no port of its own AND the environment does not listen on bc-dev-mcp's OnPrem
@@ -183,7 +227,32 @@ export interface BcDevConfig {
    * `c.port ?? (u.port ? Number(u.port) : DEFAULT_DEV_PORT)`).
    */
   readonly port?: number;
+  /**
+   * PR-479: build the EXPERIMENTAL bcdev-client backend (a `/cs` client session per test codeunit, coverage off). Set
+   * only by the CLI's wiring, after `--experimental-client-mode`. Round 1 has no driver: run and runMany throw.
+   */
+  readonly clientMode?: boolean;
+  /** PR-479: the web client's base URL (config `bcdev.webClientBaseUrl`); `<it>/cs` is probed before any publish. */
+  readonly webClientBaseUrl?: string;
+  /** PR-479: test seam for the `/cs` probe: the HTTP status of a GET. Default: `fetch`. */
+  readonly clientSessionProbe?: ClientSessionProbe;
+  /** PR-479: the sidecar's path (config `bcdev.clientDriverPath`). Round 3's run path reads it. */
+  readonly clientDriverPath?: string;
+  /** PR-479: test seam: starts a client driver. Default: `startClientDriver`. */
+  readonly clientDriverLauncher?: ClientDriverLauncher;
+  /** PR-479: the lethal config FILE the driver reads its login from (a path, never the login). */
+  readonly clientConfigPath?: string;
 }
+
+/**
+ * PR-479 review S4: how long the control app lets a client op stay bound: 600 s, under its cap (`MaxRunBoundMs` in
+ * ControlState, 600 s until 1.0.0.32 and 960 s since PR-590's 1.0.0.33; a client op always sends this 600 s). The driver gets ONE total deadline for the op, from the bind to `ran`, of this bound minus 60 s, so the
+ * driver's deadline always fires before the control's.
+ */
+const CLIENT_RUN_BOUND_MS = 600_000;
+const CLIENT_DRIVER_TEST_SECONDS = (CLIENT_RUN_BOUND_MS - 60_000) / 1000;
+const CLIENT_ACTIVATE_TIMEOUT_MS = 60_000;
+const CLIENT_CALL_TIMEOUT_MS = 30_000;
 
 /**
  * The mode a session takes when config does not say. `"fenced"` since the R58 rollout (spec
@@ -503,6 +572,11 @@ export class BcDevMcpBackend implements ExecutionBackend {
       this.refusalsWarned.clear();
       this.leftoverWarned = false;
       this.danglingWarned = false;
+      // PR-511 round 3b: a backend may serve a second run (a reused instance, as the line above says); the client
+      // state of the run before must not leak: the next run's first op is its own "first", with its own starting values.
+      this.clientFirstOpLaunched = false;
+      this.clientOpMayBeRunning = false;
+      this.clientStartSettings = undefined;
     }
   }
   /** R552: this backend's package-cache copy, built on the first compile and removed by `close()`. */
@@ -552,6 +626,23 @@ export class BcDevMcpBackend implements ExecutionBackend {
       controlState: ControlState,
     ) => RunMutantTransport,
   ) {
+    // PR-511: "client-fenced" is the bcdev-client backend's coverage mode and no other's; on that backend only it
+    // and "none" (or absent) are valid. Refused by name here, so no caller can build a mixed backend.
+    if (isClientFencedMode(cfg.coverageMode) && cfg.clientMode !== true) {
+      throw new ClientCoverageModeRefusedError(
+        `coverageMode "client-fenced" is valid only with --backend bcdev-client; this is the headless bcdev backend`,
+      );
+    }
+    if (
+      cfg.clientMode === true &&
+      cfg.coverageMode !== undefined &&
+      cfg.coverageMode !== "none" &&
+      !isClientFencedMode(cfg.coverageMode)
+    ) {
+      throw new ClientCoverageModeRefusedError(
+        `coverageMode "${cfg.coverageMode}" is refused on the bcdev-client backend; use "client-fenced" for coverage, or "none" (or leave it out) for none`,
+      );
+    }
     this.workDates = new WorkDateGuard(cfg.coverageMode !== "procedure");
   }
 
@@ -590,12 +681,62 @@ export class BcDevMcpBackend implements ExecutionBackend {
   capabilities(): BackendCapabilities {
     return {
       // R586 (C1) and R553: identity, not inferred from `authoritative`.
-      kind: "bcdev",
-      coverage: this.cfg.coverageMode ?? DEFAULT_COVERAGE_MODE,
+      kind: this.cfg.clientMode === true ? BCDEV_CLIENT : "bcdev",
+      // PR-479: a client run stores coverage mode "none" (coverage off) unless the config says "client-fenced"
+      // (PR-511, opt-in). The constructor refused every other mode on this backend.
+      coverage:
+        this.cfg.clientMode === true
+          ? isClientFencedMode(this.cfg.coverageMode)
+            ? "client-fenced"
+            : "none"
+          : (this.cfg.coverageMode ?? DEFAULT_COVERAGE_MODE),
       deploy: "publish",
       isolation: "session",
       authoritative: true,
     };
+  }
+
+  /**
+   * PR-479: before ANY publish, a bcdev-client run probes `<webClientBaseUrl>/cs` and needs LethAL Control
+   * `CLIENT_MIN_CONTROL_VERSION`. Headless: nothing to check.
+   */
+  async clientPreflight(): Promise<void> {
+    if (this.cfg.clientMode !== true) return;
+    await probeClientSession(this.cfg.webClientBaseUrl, this.cfg.clientSessionProbe);
+    assertClientControlVersion(await this.verifierFor().fetchControlVersion());
+    // N6: what a client run needs and would otherwise find out after a publish.
+    const { clientConfigPath, company } = this.cfg;
+    if (clientConfigPath === undefined || clientConfigPath === "") {
+      throw new ClientSetupRefusedError(
+        "client-config-path-missing",
+        "the driver reads its login from the config file, and no config file path (clientConfigPath) was given",
+      );
+    }
+    if (company === undefined || company === "") {
+      throw new ClientSetupRefusedError(
+        "client-company-missing",
+        "the config's bcdev section has no company",
+      );
+    }
+    // A test launcher replaces the sidecar; otherwise it must be built (ClientDriverNotBuiltError names the fix).
+    if (this.cfg.clientDriverLauncher === undefined) {
+      resolveClientDriverArgv(this.cfg.clientDriverPath);
+    }
+    let bcdev: unknown;
+    try {
+      bcdev = (JSON.parse(readFileSync(clientConfigPath, "utf8")) as { bcdev?: unknown }).bcdev;
+    } catch (err) {
+      throw new ClientSetupRefusedError(
+        "client-config-path-missing",
+        `the config file ${clientConfigPath} cannot be read (${describeThrown(err)})`,
+      );
+    }
+    if (typeof bcdev === "object" && bcdev !== null && "credentialsEnv" in bcdev) {
+      throw new ClientSetupRefusedError(
+        "client-credentials-env",
+        'the driver reads the login from the config file, which names "bcdev.credentialsEnv" instead; put username and password in the file',
+      );
+    }
   }
 
   /**
@@ -711,6 +852,11 @@ export class BcDevMcpBackend implements ExecutionBackend {
   /** R847: `ExecutionBackend.installedVersions`, through the deployment's harness verifier. */
   async installedVersions(appId: string): Promise<readonly string[]> {
     return this.verifierFor().fetchInstalledVersions(appId);
+  }
+
+  /** PR-559 (R1280): `ExecutionBackend.controlVersion`, the deployed control app's `semver` (R109's read). */
+  async controlVersion(): Promise<string> {
+    return this.verifierFor().fetchControlVersion();
   }
 
   /** R847: `ExecutionBackend.objectOwners`. */
@@ -978,6 +1124,12 @@ export class BcDevMcpBackend implements ExecutionBackend {
     return this.packageCacheCopy;
   }
 
+  /** The line map and object filter are built for `fenced` and, PR-511 (amendment 3 item 10), for `client-fenced`. */
+  private buildsLineMap(): boolean {
+    const mode = this.cfg.coverageMode ?? DEFAULT_COVERAGE_MODE;
+    return mode === "fenced" || isClientFencedMode(mode);
+  }
+
   // Must happen before publish(): resolves this batch's coverage methodIds ahead of any run()
   // call, from the exact artifact that produced them. R58: same timing and the same two inputs
   // as the hub's own indexes, the artifact that was just compiled, and the source it was compiled
@@ -1001,7 +1153,7 @@ export class BcDevMcpBackend implements ExecutionBackend {
     this.isolatedIds = new Set((manifest.isolatedOut ?? []).map((m) => m.mutantId));
     this.methodIndex = await AppMethodIndex.fromAppFile(appPath);
     const keys = manifestObjectKeys(manifest.mutants);
-    if ((this.cfg.coverageMode ?? DEFAULT_COVERAGE_MODE) === "fenced") {
+    if (this.buildsLineMap()) {
       this.lineMap = await buildLineMap(
         instrumentedDir,
         this.methodIndex.declaredObjects(),
@@ -1025,7 +1177,7 @@ export class BcDevMcpBackend implements ExecutionBackend {
     this.deployedIds = undefined; // `lethal verify` resolves its ids against the stored manifest
     this.isolatedIds = undefined;
     this.methodIndex = AppMethodIndex.fromAppBytes(artifact.appBytes);
-    if ((this.cfg.coverageMode ?? DEFAULT_COVERAGE_MODE) === "fenced") {
+    if (this.buildsLineMap()) {
       this.lineMap = await lineMapFromSources(
         artifact.alSources,
         this.methodIndex.declaredObjects(),
@@ -1338,7 +1490,10 @@ export class BcDevMcpBackend implements ExecutionBackend {
   /** R734 A1: refuse a mutant the deployed manifest does not hold (one removed after it broke the
    *  compile). `activate` stays bookkeeping that never throws; the refusal fires before any send. */
   private assertPendingDeployed(): void {
-    const id = this.pendingMutantId;
+    this.assertDeployed(this.pendingMutantId);
+  }
+
+  private assertDeployed(id: string | null): void {
     if (id === null || id === "" || this.deployedIds === undefined) return;
     const unknown = this.deployedIds.size > 0 && !this.deployedIds.has(id);
     if (unknown || this.isolatedIds?.has(id) === true) {
@@ -1390,6 +1545,7 @@ export class BcDevMcpBackend implements ExecutionBackend {
    * session it exists to stop using, and every gate would still have passed.
    */
   async run(ref: TestMethodRef, opts: RunOpts): Promise<TestVerdict> {
+    if (this.cfg.clientMode === true) throw new BcdevClientMethodRunError("run");
     if (opts.alone === true) throw new BcDevAloneUnsupportedError(ref);
     const v =
       opts.coverage === "procedure" || opts.coverage === "line"
@@ -1413,6 +1569,7 @@ export class BcDevMcpBackend implements ExecutionBackend {
    * transport does the rest.
    */
   async runMany(opts: RunManyOpts): Promise<RunManyResult> {
+    if (this.cfg.clientMode === true) throw new BcdevClientMethodRunError("runMany");
     const transport = this.runMutantTransport;
     if (!transport) {
       throw new Error(
@@ -1440,6 +1597,27 @@ export class BcDevMcpBackend implements ExecutionBackend {
         "BcDevMcpBackend: runMany() is for a MUTANT run; no mutant is pending, and a baseline keeps the single-method call because coverage is per test",
       );
     }
+    // PR-606: a warm replay (PR-590's checks, moved here so the replay goes through the walk's fenced path, review B1).
+    let filter: string | undefined;
+    if (opts.replayCoverage === true) {
+      if (opts.confirmation !== true)
+        throw new Error(
+          "BcDevMcpBackend: runMany({ replayCoverage }) runs unmutated: confirmation: true",
+        );
+      if (this.workDates.inBaselinePhase())
+        throw new Error(
+          "BcDevMcpBackend: a warm replay inside the baseline bracket — a replay runs after the batch's baseline (R1131)",
+        );
+      filter = this.coverageObjectIdFilter;
+      if (filter === undefined)
+        throw new Error(
+          "BcDevMcpBackend: a warm replay needs the artifact's coverage object-id filter (R58)",
+        );
+      if (!this.replayControlChecked) {
+        assertReplayControlVersion(await this.controlVersion());
+        this.replayControlChecked = true;
+      }
+    }
     this.assertPendingDeployed();
     this.attemptSeq += 1;
     const opSeq = this.nextOpSeq;
@@ -1461,6 +1639,7 @@ export class BcDevMcpBackend implements ExecutionBackend {
       // R658 (I5): the warm confirmation's unmutated replay always gets the stop, like any
       // unmutated run; a mutant's group call only with `--stop-hung-sessions`.
       stopHungSessions: this.cfg.stopHungSessions === true || opts.confirmation === true,
+      ...(filter !== undefined ? { coverageObjectIdFilter: filter } : {}),
     });
     if (result.kind !== "verdicts") return { ...result, fencedOp };
     // R1131: every entry's start WorkDate against the batch's baseline. The first refused entry ends the call
@@ -1478,7 +1657,471 @@ export class BcDevMcpBackend implements ExecutionBackend {
         fencedOp,
       };
     }
-    return { ...result, verdicts: checked, fencedOp };
+    const { coverage, ...rest } = result;
+    return {
+      ...rest,
+      verdicts: checked,
+      fencedOp,
+      ...(coverage !== undefined
+        ? { lineEvidence: coverage.map((rows) => this.replayLineEvidence(rows)) }
+        : {}),
+    };
+  }
+
+  /** PR-590: the replay's control-version check passed once for this backend (one server, one control). */
+  private replayControlChecked = false;
+
+  /**
+   * PR-590 step 2 (PR-585 spec r3 §3): ONE planned call of a warm replay. The sequence runs UNMUTATED
+   * (`activate(null)` first; a pending mutant is refused) through `RunMutantManyWithCoverage`, filtered to this
+   * batch's artifact, with the hung-session stop always on (R658). Returns the call's answer in the shape
+   * `replayEvidence` judges: each test's own line evidence by the cold path's rules (`replayLineEvidence`), or no
+   * evidence at all, with its cause, for an answer that is not a verdict set or whose start WorkDate moved. Never a
+   * verdict. Refuses by name a control below 1.0.0.34 (`ReplayControlTooOldError`), before any call, and a call inside
+   * the baseline bracket (its date would become the batch's, review M2).
+   */
+  async replayCall(opts: {
+    readonly methods: readonly { readonly ref: TestMethodRef; readonly budgetMs: number }[];
+    readonly requestCeilingMs: number;
+    readonly stopGraceMs: number;
+  }): Promise<ReplayCallAnswer> {
+    if (this.cfg.clientMode === true) throw new BcdevClientMethodRunError("replayCall");
+    // PR-606: UNFENCED (no reconcile, no resync, no quarantine); the walk replays through `runFencedMany` instead.
+    return replayAnswerOf(
+      await this.runMany({ ...opts, confirmation: true, replayCoverage: true }),
+    );
+  }
+
+  /**
+   * PR-590: a method's rows as line evidence by `buildFencedCoverageMap`'s own rules (PR-578): only declared,
+   * unrefused objects, only lines > 0, keyed by `objectKeyOf`, sorted. An EMPTY result is evidence too (the test
+   * executed none of the artifact), unlike the cold map's absent field.
+   */
+  replayLineEvidence(rows: readonly FencedCoverageRow[]): LineEvidence {
+    const lineMap = this.lineMap;
+    if (lineMap === undefined)
+      throw new Error(
+        "BcDevMcpBackend: no line map — deploy() must run (and succeed) before line evidence",
+      );
+    const evidence = new Map<string, Set<number>>();
+    for (const row of rows) {
+      const objectType = objectTypeName(row.objectType);
+      if (
+        !lineMap.declares(objectType, row.objectId) ||
+        lineMap.isRefused(objectType, row.objectId)
+      )
+        continue;
+      if (row.lineNo <= 0) continue;
+      const k = objectKeyOf(objectType, row.objectId, "fenced line evidence");
+      const set = evidence.get(k) ?? new Set<number>();
+      set.add(row.lineNo);
+      evidence.set(k, set);
+    }
+    const out: Record<string, number[]> = {};
+    for (const k of [...evidence.keys()].sort())
+      out[k] = [...(evidence.get(k) ?? [])].sort((a, b) => a - b);
+    return out;
+  }
+
+  private clientOpInFlight = false;
+  /** PR-511 amendment 4 item 2: the suite's coverage values the run's FIRST client op found; restored after the run. */
+  private clientStartSettings: ClientCoverageSettings | undefined;
+  /** Addendum item 7: set when the first client op's driver is launched, so only that op reads DEFAULT's viewport. */
+  private clientFirstOpLaunched = false;
+  /** An op may still be running (an in-flight failure): the restore is skipped, never attempted against it. */
+  private clientOpMayBeRunning = false;
+  /** The company the run's ops used: the restore opens the same one. */
+  private clientCompany: string | undefined;
+
+  /**
+   * PR-511 amendment 4 item 2: sets the suite's three coverage values back to the first op's finding through a driver
+   * in `restore` mode (nothing bound, no Activate). `"none"` when no op reached page 130455. Once per run: the saved
+   * values are dropped as the restore starts, so a second call does nothing.
+   */
+  async restoreClientCoverageSettings(skip = false): Promise<"restored" | "none" | "skipped"> {
+    const settings = this.clientStartSettings;
+    if (settings === undefined) return "none";
+    this.clientStartSettings = undefined;
+    if (skip) return "skipped";
+    if (this.clientOpMayBeRunning) {
+      throw new Error(
+        "a client op may still be running (it did not End), so no driver session was opened to restore the coverage settings; they were left as the run set them",
+      );
+    }
+    const { webClientBaseUrl, clientConfigPath } = this.cfg;
+    const company = this.clientCompany ?? this.cfg.company;
+    if (
+      webClientBaseUrl === undefined ||
+      clientConfigPath === undefined ||
+      company === undefined ||
+      company === ""
+    ) {
+      throw new Error(
+        "a client restore needs bcdev.webClientBaseUrl, the config path and the company",
+      );
+    }
+    const launch = this.cfg.clientDriverLauncher ?? startClientDriver;
+    // The driver ignores codeunitId, methods, attemptId and opSeq in restore mode.
+    const session = launch(
+      {
+        mode: "restore",
+        restore: settings,
+        configPath: clientConfigPath,
+        webClientBaseUrl,
+        company,
+        codeunitId: 0,
+        methods: [],
+        attemptId: "restore",
+        opSeq: 0,
+        ...(this.cfg.tenant !== undefined ? { tenant: this.cfg.tenant } : {}),
+      },
+      this.cfg.clientDriverPath !== undefined
+        ? { clientDriverPath: this.cfg.clientDriverPath }
+        : undefined,
+    );
+    try {
+      await session.opened();
+      await session.readback();
+      await session.finishRestore();
+      return "restored";
+    } catch (err) {
+      await session.abort();
+      throw err;
+    }
+  }
+
+  /**
+   * PR-479 (479a) round 3a: ONE client codeunit op, with every row check. Returns a typed result; it decides no kill
+   * and no survivor (round 3b does, from a RETURNED result only). Any failed check throws a named `ClientRunFailure`.
+   *
+   * The order (amendment 1 item 1, amendment 3): WorkDate read; driver started, `opened`, `readback`, `ready`;
+   * Activate (a lost answer is `client-activation-unknown`); bind; ran; Deactivate before End (must answer
+   * `client-session-alive`, whose `sessionId` is the BOUND id); End; Deactivate (must answer `deactivated`); close;
+   * ReadClientAttestation; WorkDate read again. No second op starts until close has returned (amendment 2 item 2).
+   * On a failure the driver is closed WITHOUT End: the op, if it was bound, stays in flight for recovery (an NST
+   * restart plus ForceResetLease); nothing here tries to end it.
+   */
+  async runClientCodeunit(req: {
+    readonly codeunitId: number;
+    /** The manifest's declared method names, in declared order. */
+    readonly declaredMethods: readonly string[];
+    /** "" for a baseline or a no-mutant confirmation. */
+    readonly mutantId: string;
+    /** The batch baseline's WorkDate. Absent on the batch's FIRST op only: that op's start read sets it. */
+    readonly baselineWorkDate?: string;
+    /** Default: the config's bcdev `company`. */
+    readonly company?: string;
+    /**
+     * PR-511 amendment 3 item 1: true only for the run's own coverage baseline op. Never inferred from `mutantId`: the
+     * no-mutant confirmation and the reproduction send an empty id too, and collect nothing.
+     */
+    readonly collectCoverage?: boolean;
+    /** The target's and the test app's object id ranges (required with `collectCoverage`). */
+    readonly coverageIdRanges?: readonly IdRange[];
+  }): Promise<ClientCodeunitResult> {
+    if (this.cfg.clientMode !== true) {
+      throw new Error("BcDevMcpBackend: runClientCodeunit is for the bcdev-client backend only");
+    }
+    if (req.collectCoverage === true && req.coverageIdRanges === undefined) {
+      throw new Error(
+        "BcDevMcpBackend: collectCoverage needs coverageIdRanges (the target's and the test app's id ranges)",
+      );
+    }
+    if (this.cfg.stopHungSessions === true) {
+      throw new ClientModeRefusedError(
+        "stop-hung-sessions",
+        "the control app's stop refuses a client op; a stale config's stopHungSessions: true is not honoured",
+      );
+    }
+    const transport = this.runMutantTransport;
+    if (!transport) {
+      throw new Error(
+        "BcDevMcpBackend: RunMutant transport not configured — deploy() must run (and succeed) first",
+      );
+    }
+    const lease = this.sessionLease;
+    if (!lease) {
+      throw new Error(
+        "BcDevMcpBackend: no lease bound — the orchestrator must call setLease() before runClientCodeunit()",
+      );
+    }
+    const { webClientBaseUrl, clientConfigPath } = this.cfg;
+    if (webClientBaseUrl === undefined || clientConfigPath === undefined) {
+      throw new Error(
+        "BcDevMcpBackend: a client run needs bcdev.webClientBaseUrl and the config file's path (clientConfigPath)",
+      );
+    }
+    const company = req.company ?? this.cfg.company;
+    if (company === undefined || company === "") {
+      throw new Error("BcDevMcpBackend: a client run needs the bcdev section's company");
+    }
+    this.clientCompany = company;
+    this.assertDeployed(req.mutantId);
+    if (this.clientOpInFlight) {
+      throw new Error(
+        "BcDevMcpBackend: a client op is still in flight; no next op starts until its close has returned (amendment 2)",
+      );
+    }
+    this.clientOpInFlight = true;
+    let session: ReturnType<ClientDriverLauncher> | undefined;
+    let closed = false;
+    // Round 3b: true from the Activate call until the final Deactivate answered `deactivated`. A failure in that
+    // window may leave the op running: it is marked in flight, for the orchestrator's quarantine.
+    let inFlight = false;
+    try {
+      const start = await this.clientHarnessInfo(req.baselineWorkDate);
+      const before = start.workDate;
+      const baselineWorkDate = req.baselineWorkDate ?? before;
+      // PR-479 review S1: the number is only PEEKED here (the driver needs it in its command). It is taken, with
+      // the attempt number, just before Activate, so a failure before Activate burns no op number and the
+      // control's `Last Completed Op Seq + 1` rule still holds for the next op.
+      const opSeq = this.nextOpSeq;
+      const attemptId = `a${this.attemptSeq + 1}`;
+      const fenceLease = {
+        epoch: lease.epoch,
+        token: lease.token,
+        serverGeneration: lease.serverGeneration,
+        opSeq,
+      };
+      const launch = this.cfg.clientDriverLauncher ?? startClientDriver;
+      session = launch(
+        {
+          configPath: clientConfigPath,
+          webClientBaseUrl,
+          company,
+          codeunitId: req.codeunitId,
+          methods: req.declaredMethods,
+          attemptId,
+          opSeq,
+          deadlines: { testSeconds: CLIENT_DRIVER_TEST_SECONDS },
+          ...(req.collectCoverage === true ? { collectCoverage: true } : {}),
+          ...(!this.clientFirstOpLaunched ? { checkStartingSuite: true } : {}),
+          ...(this.cfg.tenant !== undefined ? { tenant: this.cfg.tenant } : {}),
+        },
+        this.cfg.clientDriverPath !== undefined
+          ? { clientDriverPath: this.cfg.clientDriverPath }
+          : undefined,
+      );
+      this.clientFirstOpLaunched = true;
+      await session.opened();
+      const readback = await session.readback();
+      // The run's starting values: the FIRST finding only (a later op finds what an earlier one set). Already held
+      // from the `settings-found` line if it came; the readback's copy is the fallback.
+      this.clientStartSettings ??= session.startSettings ?? coverageSettingsFound(readback);
+      const complete = readback.detail?.complete;
+      await session.ready();
+      this.attemptSeq += 1;
+      this.nextOpSeq += 1;
+
+      let generation: number;
+      inFlight = true;
+      try {
+        const a = await transport.activateForClient({
+          attemptId,
+          lease: fenceLease,
+          mutantId: req.mutantId,
+          runBoundMs: CLIENT_RUN_BOUND_MS,
+          timeoutMs: CLIENT_ACTIVATE_TIMEOUT_MS,
+        });
+        if (!a.claimed) {
+          inFlight = false; // a refusal claimed nothing
+          throw new ClientRunFailure(
+            "client-activation-refused",
+            `ActivateForClient refused: ${a.reason}`,
+          );
+        }
+        generation = a.generation;
+      } catch (err) {
+        if (err instanceof ClientRunFailure) throw err;
+        throw new ClientRunFailure(
+          "client-activation-unknown",
+          `no usable answer from ActivateForClient (${describeThrown(err)}); the op may be active and is left for recovery`,
+          true,
+        );
+      }
+
+      await session.bind();
+      const ran = await session.ran();
+      const pageResults = parsePageResults(ran.detail, req.codeunitId);
+
+      const alive = await transport.deactivateForClient({
+        attemptId,
+        lease: fenceLease,
+        timeoutMs: CLIENT_CALL_TIMEOUT_MS,
+      });
+      if (
+        alive.deactivated ||
+        alive.reason !== "client-session-alive" ||
+        alive.sessionId === undefined
+      ) {
+        throw new ClientRunFailure(
+          "client-deactivate-before-end",
+          `expected client-session-alive with the bound session id, got ${JSON.stringify(alive)}`,
+        );
+      }
+      const boundSessionId = alive.sessionId;
+
+      await session.end();
+      const done = await transport.deactivateForClient({
+        attemptId,
+        lease: fenceLease,
+        timeoutMs: CLIENT_CALL_TIMEOUT_MS,
+      });
+      if (!done.deactivated) {
+        throw new ClientRunFailure(
+          "client-final-deactivate",
+          `expected deactivated after End, got ${JSON.stringify(done)}`,
+        );
+      }
+      inFlight = false; // ended and tombstoned
+
+      try {
+        await session.close();
+      } catch (err) {
+        // PR-479 review S3: End and the final Deactivate are done, but the session may linger and later refresh
+        // another mutant's guards. Stops the run and quarantines the lane (inFlight), and never says "before Activate".
+        throw new ClientRunFailure(
+          "client-close-failed",
+          `the driver did not close its /cs session after the final Deactivate (${describeThrown(err)}); the session may still be open and refresh a later mutant`,
+          true,
+        );
+      }
+      closed = true;
+
+      // PR-479 leg 4: End and the final Deactivate are done, so a lost read is named but never in flight.
+      // Amendment 8 (R1244): read in pages of 10 rows; an inconsistent page sequence is client-attestation-pages.
+      const att = await readAllAttestationPages((fromIndex, maxRows) =>
+        transport.readClientAttestation({
+          attemptId,
+          lease: fenceLease,
+          fromIndex,
+          maxRows,
+          timeoutMs: CLIENT_CALL_TIMEOUT_MS,
+        }),
+      ).catch((err: unknown) => {
+        if (err instanceof ClientRunFailure) throw err;
+        throw new ClientRunFailure(
+          "client-attestation-unreadable",
+          `ReadClientAttestation: ${describeThrown(err)}`,
+        );
+      });
+      if (!att.read) {
+        throw new ClientRunFailure(
+          "client-attestation-unreadable",
+          `ReadClientAttestation: ${att.reason}`,
+        );
+      }
+      const after = (await this.clientHarnessInfo(baselineWorkDate)).workDate;
+      const methods = checkClientRun({
+        codeunitId: req.codeunitId,
+        declared: req.declaredMethods,
+        pageResults,
+        rows: att.rows,
+        attemptId,
+        opSeq,
+        boundSessionId,
+        generation,
+        mutantId: req.mutantId,
+        serverGeneration: lease.serverGeneration,
+        databaseId: start.databaseId,
+      });
+      // PR-511: the op has ended (End, the final Deactivate and the close are done), so a coverage refusal here is
+      // never an op in flight: classifyClientFailure passes a ClientCoverageError through unchanged.
+      const cov =
+        req.collectCoverage === true && req.coverageIdRanges !== undefined
+          ? this.clientCoverageOf(
+              ran,
+              pageResults,
+              req.codeunitId,
+              req.declaredMethods,
+              req.coverageIdRanges,
+            )
+          : undefined;
+      return {
+        codeunitId: req.codeunitId,
+        methods,
+        boundSessionId,
+        generation,
+        workDates: { before, after },
+        ...(typeof complete === "boolean" ? { viewportComplete: complete } : {}),
+        ...(cov !== undefined ? cov : {}),
+      };
+    } catch (err) {
+      // A refusal after the driver read the values and set its own still names what to restore.
+      // (or a timeout or kill after the driver's `settings-found` line, held on the session).
+      const seen = settingsFoundIn(err) ?? session?.startSettings;
+      if (seen !== undefined) this.clientStartSettings ??= seen;
+      if (session !== undefined && !closed) await session.abort();
+      const classified = classifyClientFailure(err, inFlight);
+      if (classified instanceof ClientRunFailure && classified.inFlight)
+        this.clientOpMayBeRunning = true;
+      throw classified;
+    } finally {
+      this.clientOpInFlight = false;
+    }
+  }
+
+  /**
+   * PR-511: the coverage of one finished coverage op. A driver `coverageError`, a missing or malformed download, or a
+   * parser refusal is a named `ClientCoverageError`. Per method that ran, the rows go through
+   * `buildFencedCoverageMap` (rule 1 keeps declared target objects only; the test codeunit's rows stay in
+   * `coverageRows` for the witness). The orchestrator's checks (witness, per-run emptiness) are not run here.
+   */
+  private clientCoverageOf(
+    ran: ClientDriverStep,
+    pageResults: ReadonlyArray<{ readonly name: string }>,
+    codeunitId: number,
+    declaredMethods: readonly string[],
+    ranges: readonly IdRange[],
+  ): Pick<ClientCodeunitResult, "coverage" | "coverageRows" | "coveragePageRows"> {
+    let download: ReturnType<typeof ranCoverage>;
+    try {
+      download = ranCoverage(ran);
+    } catch (err) {
+      if (err instanceof ClientDriverProtocolError)
+        throw new ClientCoverageError("client-coverage-incomplete", err.message);
+      throw err;
+    }
+    if (download === undefined)
+      throw new ClientCoverageError(
+        "client-coverage-incomplete",
+        "the driver was asked to collect coverage and sent none",
+      );
+    if (download.error !== undefined)
+      throw new ClientCoverageError(
+        "client-coverage-incomplete",
+        `the driver's download failed (${download.error.name}: ${download.error.message}) after ${download.chunks.length} chunk(s)`,
+      );
+    const ranMethods = pageResults.map((p) => p.name).filter((n) => n.toLowerCase() !== "onrun");
+    const parsed = parseClientCoverageChunks(
+      download.chunks,
+      { codeunitId, methods: declaredMethods },
+      ranMethods,
+      ranges,
+    );
+    const coverage = new Map<string, CoverageMap>();
+    for (const [method, rows] of parsed.rows) {
+      const ref: TestMethodRef = { codeunitId, codeunitName: String(codeunitId), method };
+      coverage.set(
+        method,
+        withPageObjects(this.buildFencedCoverageMap(rows, ref), parsed.pageRows.get(method) ?? []),
+      );
+    }
+    return { coverage, coverageRows: parsed.rows, coveragePageRows: parsed.pageRows };
+  }
+
+  /** The server's start WorkDate now (HarnessInfo); a difference from the batch baseline's is `workdate-changed`. */
+  private async clientHarnessInfo(
+    baseline: string | undefined,
+  ): Promise<{ workDate: string; databaseId: string }> {
+    const { workDate, databaseId } = await this.verifierFor().verify();
+    if (baseline !== undefined && workDate !== baseline) {
+      throw new ClientRunFailure(
+        "workdate-changed",
+        `HarnessInfo reports ${workDate}, the batch baseline ran on ${baseline}`,
+      );
+    }
+    return { workDate, databaseId };
   }
 
   private async runViaTransport(ref: TestMethodRef, opts: RunOpts): Promise<TestVerdict> {
@@ -1562,13 +2205,23 @@ export class BcDevMcpBackend implements ExecutionBackend {
     // the build, in `finally`. A build that throws (only the no-line-map guard can, here) still
     // leaves its rows, but with `gaps: []`, since the gap rows are filled after the loop.
     const gaps: DumpGap[] = [];
+    // PR-645 (R1330): the per-test counts, stored on the baseline row and added to the dump.
+    const evidence: { value?: FencedCoverageEvidence } = {};
     try {
+      const coverage = this.buildFencedCoverageMap(
+        coverageRows,
+        ref,
+        coverageStats,
+        gaps,
+        evidence,
+      );
       return {
         ...verdict,
-        coverage: this.buildFencedCoverageMap(coverageRows, ref, coverageStats, gaps),
+        coverage,
+        ...(evidence.value !== undefined ? { coverageEvidence: evidence.value } : {}),
       };
     } finally {
-      await dumpFencedCoverage(ref, coverageRows, coverageStats, gaps);
+      await dumpFencedCoverage(ref, coverageRows, coverageStats, gaps, evidence.value);
     }
   }
 
@@ -1604,6 +2257,7 @@ export class BcDevMcpBackend implements ExecutionBackend {
     ref: TestMethodRef,
     stats?: FencedCoverageStats,
     gapsOut?: DumpGap[],
+    evidenceOut?: { value?: FencedCoverageEvidence },
   ): CoverageMap {
     const lineMap = this.lineMap;
     if (lineMap === undefined) {
@@ -1616,6 +2270,7 @@ export class BcDevMcpBackend implements ExecutionBackend {
     let declaredRows = 0;
     let refusedRows = 0;
     const rowsPerObject = new Map<string, number>(); // R747: declared, unrefused rows per object
+    const evidence = new Map<string, Set<number>>(); // PR-578: declared, unrefused lines per object
     // R175: objects where a row landed in NO known span — not a procedure, not a trigger. The map
     // is built from the source LethAL emitted and compiled, so it should be able to place every
     // executable line of every object it declares; a row it cannot place is attribution FAILING,
@@ -1647,6 +2302,13 @@ export class BcDevMcpBackend implements ExecutionBackend {
       declaredRows += 1;
       const objKey = `${objectType}:${row.objectId}`;
       rowsPerObject.set(objKey, (rowsPerObject.get(objKey) ?? 0) + 1);
+      // PR-578: the line itself, kept beside the procedure bucketing (`CoverageMap.lineEvidence`).
+      if (row.lineNo > 0) {
+        const lk = objectKeyOf(objectType, row.objectId, "fenced line evidence");
+        const set = evidence.get(lk) ?? new Set<number>();
+        set.add(row.lineNo);
+        evidence.set(lk, set);
+      }
       const procedure = lineMap.lookup(objectType, row.objectId, row.lineNo);
       if (procedure !== undefined) memberRows.set(objKey, (memberRows.get(objKey) ?? 0) + 1);
       if (procedure === undefined && lineMap.isNamingGap(objectType, row.objectId, row.lineNo)) {
@@ -1729,10 +2391,28 @@ export class BcDevMcpBackend implements ExecutionBackend {
       rowKeys,
       stats,
     );
+    // Sorted keys and lines, so a snapshot's payload does not follow the server's row order.
+    const lineEvidence: Record<string, number[]> = {};
+    for (const k of [...evidence.keys()].sort())
+      lineEvidence[k] = [...(evidence.get(k) ?? [])].sort((a, b) => a - b);
+    if (evidenceOut !== undefined) {
+      const procedures = entries.filter((e) => e.procedure !== undefined).length;
+      evidenceOut.value = {
+        ...(stats !== undefined ? { scanned: stats.scannedRows, emitted: stats.emittedRows } : {}),
+        received: rows.length,
+        declared: declaredRows,
+        refused: refusedRows,
+        placed: [...memberRows.values()].reduce((a, b) => a + b, 0),
+        gaps: gapRows.length,
+        procedures,
+        objects: entries.length - procedures,
+      };
+    }
     return {
       granularity: "procedure",
       entries,
       ...(namingGaps.length > 0 ? { namingGaps } : {}),
+      ...(evidence.size > 0 ? { lineEvidence } : {}),
     };
   }
 
@@ -2111,6 +2791,7 @@ async function dumpFencedCoverage(
   rows: readonly FencedCoverageRow[],
   stats: FencedCoverageStats | undefined,
   gaps: readonly DumpGap[],
+  evidence?: FencedCoverageEvidence,
 ): Promise<void> {
   const path = process.env.LETHAL_FENCED_COVERAGE_DUMP;
   if (path === undefined || path === "") return;
@@ -2119,6 +2800,7 @@ async function dumpFencedCoverage(
   const record = {
     test: `${ref.codeunitName}.${ref.method}`,
     ...(stats !== undefined ? { stats } : {}),
+    ...(evidence !== undefined ? { evidence } : {}),
     rows,
     gaps,
   };

@@ -232,6 +232,30 @@ function mainOf(sf: ts.SourceFile): ts.FunctionDeclaration {
   return m;
 }
 
+/**
+ * R1372: main(), plus the file's top-level `gateChecks` when main() calls it. The live run and the
+ * offline replay share one gateChecks, so a gate's baseline check may sit there and not in main().
+ */
+function mainAndGateChecks(sf: ts.SourceFile): ts.Node[] {
+  const main = mainOf(sf);
+  let called = false;
+  const visit = (n: ts.Node): void => {
+    if (
+      ts.isCallExpression(n) &&
+      ts.isIdentifier(n.expression) &&
+      n.expression.text === "gateChecks"
+    )
+      called = true;
+    ts.forEachChild(n, visit);
+  };
+  visit(main);
+  const checks = sf.statements.find(
+    (s): s is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(s) && s.name?.text === "gateChecks" && s.body !== undefined,
+  );
+  return called && checks !== undefined ? [main, checks] : [main];
+}
+
 /** True when `sf` imports `fn`, unaliased, by name from `from`. */
 function importsFrom(sf: ts.SourceFile, fn: string, from: string): boolean {
   return sf.statements.some((s) => {
@@ -318,6 +342,7 @@ function exitsThreeOnRecord(sf: ts.SourceFile): boolean {
 const WRITING_GATES: Record<string, Readonly<Record<string, string>>> = {
   "bcdev.itest.ts": { BASELINE_PATH: "bcdev.baseline.json" },
   "bcdev-names.itest.ts": { BASELINE_PATH: "bcdev.names.baseline.json" },
+  "bcdev-prune.itest.ts": { BASELINE_PATH: "bcdev.prune.baseline.json" },
   "bcdev-wrapped.itest.ts": { BASELINE_PATH: "bcdev.wrapped.baseline.json" },
   "envtool.itest.ts": { BASELINE_PATH: "envtool.baseline.json" },
   "harden.itest.ts": { BASELINE_PATH: "harden.baseline.json" },
@@ -337,6 +362,7 @@ const WRITING_GATES: Record<string, Readonly<Record<string, string>>> = {
     RECHECK_BASELINE_PATH: "al-runner-v3.recheck.baseline.json",
     // PR-347: leg TC.
     TAILCUT_BASELINE_PATH: "al-runner-v3.tailcut.baseline.json",
+    SHAPED_BASELINE_PATH: "al-runner-v3.shaped.baseline.json",
   },
   // PR-340: the carry gate, its own file (the update gate's pins never depend on it).
   "al-runner-v3-carry.itest.ts": { BASELINE_PATH: "al-runner-v3.carry.baseline.json" },
@@ -416,7 +442,7 @@ describe("R332 wiring: real call sites, not text", () => {
       const pre = head.flatMap((s) => calls(s, sf, "preflightGateBaseline"));
       const writerFile = file === "harden.itest.ts" ? "harden-expected.ts" : file;
       const wsf = parse(join(ITEST, writerFile));
-      const root = file === "harden.itest.ts" ? wsf : mainOf(wsf);
+      const roots = file === "harden.itest.ts" ? [wsf] : mainAndGateChecks(wsf);
       for (const [constant, name] of Object.entries(baselines)) {
         expect({ file, name: baselineName(sf, constant) }).toEqual({ file, name });
         expect({
@@ -424,9 +450,9 @@ describe("R332 wiring: real call sites, not text", () => {
           constant,
           preflight: pre.some((c) => c.arguments[0]?.getText(sf) === constant),
         }).toEqual({ file, constant, preflight: true });
-        const asserted = calls(root, wsf, "assertGateBaseline").some((c) =>
-          [constant, "baselinePath"].includes(c.arguments[1]?.getText(wsf) ?? ""),
-        );
+        const asserted = roots
+          .flatMap((r) => calls(r, wsf, "assertGateBaseline"))
+          .some((c) => [constant, "baselinePath"].includes(c.arguments[1]?.getText(wsf) ?? ""));
         expect({ file, constant, asserted }).toEqual({ file, constant, asserted: true });
       }
       expect({ file, exit3: exitsThreeOnRecord(sf) }).toEqual({ file, exit3: true });
@@ -469,7 +495,7 @@ describe("R332 wiring: real call sites, not text", () => {
       path: c.arguments[1]?.getText(sf),
       pinned: c.arguments[4]?.getText(sf),
     }));
-    expect(recorded.length).toBe(8); // PR-144: leg RC is the seventh; PR-347: leg TC the eighth
+    expect(recorded.length).toBe(9); // PR-144: leg RC is the seventh; PR-347: leg TC the eighth; PR-537: leg SR the ninth
     // R918: legs MOE and WRE compare again with MO's and WR's baselines, and only compare: their
     // env is `compareOnlyEnv()`, never `process.env`, so a record request cannot reach them.
     const serve = asserts.filter((c) => c.arguments[3]?.getText(sf) === "compareOnlyEnv()");
@@ -495,11 +521,13 @@ describe("R332 wiring: real call sites, not text", () => {
     expect(calls(mainOf(sf), sf, "emitPassed", R).map(leg)).toEqual(['"envtool"']);
     const failed = calls(sf, sf, "emitFailed", R);
     expect(failed.map(leg)).toEqual(['"envtool"']);
-    // The catch handler prints (console.error) before its first await, the emitFailed.
+    // The catch handler prints (console.error) before its first await, the emitFailed. R1370: a
+    // replay's `process.exit(1)` (no receipt) may sit between them; it awaits nothing.
     const handler = failed[0]?.parent?.parent?.parent;
     const stmts = handler !== undefined && ts.isBlock(handler) ? [...handler.statements] : [];
     expect(stmts[0]?.getText(sf).startsWith("console.error(")).toBe(true);
-    expect(stmts[1]?.getText(sf).startsWith("await emitFailed(")).toBe(true);
+    const firstAwait = stmts.find((s) => s.getText(sf).includes("await "));
+    expect(firstAwait?.getText(sf).startsWith("await emitFailed(")).toBe(true);
   });
 
   test("each reader: BASELINE_PATH and a startup preflightReadOnlyBaseline", () => {

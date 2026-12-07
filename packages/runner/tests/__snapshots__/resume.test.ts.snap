@@ -760,6 +760,17 @@ exports[`C02-04 characterization R192: the resumed run reuses batch 1's baseline
       },
     },
     {
+      "event": {
+        "batchIndex": 1,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0002",
+        "procedureName": "IsOverBudget",
+        "seq": 35,
+        "type": "mutant-lane-started",
+      },
+    },
+    {
       "call": "activate",
       "id": "M0002",
       "tag": "primary",
@@ -774,11 +785,21 @@ exports[`C02-04 characterization R192: the resumed run reuses batch 1's baseline
     {
       "event": {
         "batchIndex": 1,
+        "lane": 0,
+        "mutantId": "M0002",
+        "seq": 36,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "4004a181f8c0dc8bbe0c7c3051d719211b1ca22dadad08ae600b2df9f72fbe82",
           "blockEndLine": 6,
@@ -805,9 +826,20 @@ exports[`C02-04 characterization R192: the resumed run reuses batch 1's baseline
           "startIndex": 121,
           "startLine": 5,
         },
-        "seq": 35,
+        "seq": 37,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0003",
+        "procedureName": "IsOverBudget",
+        "seq": 38,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -825,11 +857,21 @@ exports[`C02-04 characterization R192: the resumed run reuses batch 1's baseline
     {
       "event": {
         "batchIndex": 1,
+        "lane": 0,
+        "mutantId": "M0003",
+        "seq": 39,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "82a8a37831dd57841652a34ad1f5567a0c073ca19774f619b2022729a64fb9dc",
           "blockEndLine": 6,
@@ -856,7 +898,7 @@ exports[`C02-04 characterization R192: the resumed run reuses batch 1's baseline
           "startIndex": 126,
           "startLine": 5,
         },
-        "seq": 36,
+        "seq": 40,
         "type": "mutant-scored",
         "verdict": "survived",
       },
@@ -864,14 +906,14 @@ exports[`C02-04 characterization R192: the resumed run reuses batch 1's baseline
     {
       "event": {
         "phase": "mutants",
-        "seq": 37,
+        "seq": 41,
         "type": "phase-left",
       },
     },
     {
       "event": {
         "phase": "teardown",
-        "seq": 38,
+        "seq": 42,
         "type": "phase-entered",
       },
     },
@@ -883,13 +925,13 @@ exports[`C02-04 characterization R192: the resumed run reuses batch 1's baseline
     {
       "event": {
         "phase": "teardown",
-        "seq": 39,
+        "seq": 43,
         "type": "phase-left",
       },
     },
     {
       "event": {
-        "seq": 40,
+        "seq": 44,
         "tests": [
           {
             "batchIndex": 1,
@@ -903,7 +945,7 @@ exports[`C02-04 characterization R192: the resumed run reuses batch 1's baseline
     },
     {
       "event": {
-        "seq": 41,
+        "seq": 45,
         "type": "session-finished",
       },
     },

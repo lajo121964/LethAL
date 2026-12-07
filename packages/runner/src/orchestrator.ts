@@ -10954,11 +10954,18 @@ async function runProbes(
     if (mutant === undefined) throw new Error(`runNamedMutants: probe ${r.mutantId} was resolved`);
     into.push({ request: r, mutant });
   }
-  // A probe is not a requested mutant: its `mutant-scored` would be counted as one by a progress
-  // reader. Its rows stay in the store, under this never-finished run, where `sessionIdsOf` must
-  // see its sessions so a rerun in one is not fresh. Every other event (warnings) goes through.
+  // A probe is not a requested mutant: its `mutant-scored`, `mutant-lane-started` and
+  // `mutant-lane-finished` would be counted as one by a progress reader. Its rows stay in the store,
+  // under this never-finished run, where `sessionIdsOf` must see its sessions so a rerun in one is
+  // not fresh. Every other event (warnings) goes through.
   const probeEmit: RunEmitter = (e) => {
-    if (e.type !== "mutant-scored") scope.emit(e);
+    if (
+      e.type !== "mutant-scored" &&
+      e.type !== "mutant-lane-started" &&
+      e.type !== "mutant-lane-finished"
+    ) {
+      scope.emit(e);
+    }
   };
   for (const { key, named } of resolved) {
     if (scope.safety.isUnsafe) return;
@@ -13251,6 +13258,8 @@ interface RunMutantsArgs {
    * by the stop rule. Absent (every N = 1 run): the loop records at once, as before.
    */
   readonly sink?: LaneSink | undefined;
+  /** The lane index this call runs on, for the lane events; absent on the serial path (lane 0). */
+  readonly lane?: number;
   /** R766 (b): the owner already prefetched the whole batch once, so this call does not. */
   readonly skipPrefetch?: boolean;
   /** R912: the session's `--time-budget` clock, when the flag is set. */
@@ -13330,7 +13339,45 @@ interface RunMutantsArgs {
 /**
  * The per-mutant kill-detection loop, run on `cfg.backend` over every mutant of the batch.
  */
-async function runMutantsOnBackend(args: RunMutantsArgs): Promise<void> {
+async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
+  // Lane events: the lane that runs this call's mutants (0 for the serial path). A mutant-scored
+  // event gets `lane` only for a mutant a lane began, so an uncovered mutant has none. The lane
+  // commit runs later than the mutant, so the stamp goes on by mutant id, not by "current lane".
+  const lane = callArgs.lane ?? 0;
+  const laneStartedAt = new Map<string, number>();
+  const args: RunMutantsArgs = {
+    ...callArgs,
+    emit: (e) =>
+      callArgs.emit(
+        e.type === "mutant-scored" && laneStartedAt.has(e.mutant.mutantId) ? { ...e, lane } : e,
+      ),
+  };
+  const laneBegin = (m: MutantManifestEntry): void => {
+    args.sink?.begin(m.mutantId);
+    laneStartedAt.set(m.mutantId, performance.now());
+    const procedureName = m.procedureName || m.triggerName;
+    args.emit({
+      type: "mutant-lane-started",
+      lane,
+      mutantId: m.mutantId,
+      batchIndex: args.batchIndex,
+      ...(procedureName ? { procedureName } : {}),
+      ...(m.codeunitName ? { codeunitName: m.codeunitName } : {}),
+    });
+  };
+  // Every finish point: the lane-finished event goes out first (finishing order), then the record is
+  // handed to the sink's ordered commit, or run at once when there is no sink.
+  const laneFinish = (m: MutantManifestEntry, commit: () => void, stop?: Error): void => {
+    args.emit({
+      type: "mutant-lane-finished",
+      lane,
+      mutantId: m.mutantId,
+      batchIndex: args.batchIndex,
+      durationMs: performance.now() - (laneStartedAt.get(m.mutantId) ?? performance.now()),
+    });
+    if (args.sink === undefined) commit();
+    else args.sink.finish(m.mutantId, commit, stop);
+  };
   const leaseSession = args.leaseSession;
   const resyncOpSeq =
     leaseSession !== undefined ? () => leaseSession.resyncOpSeq(args.backend) : undefined;
@@ -13500,7 +13547,7 @@ async function runMutantsOnBackend(args: RunMutantsArgs): Promise<void> {
       budgetSpent(at);
       break;
     }
-    if (rw.cur === undefined) args.sink?.begin(m.mutantId);
+    if (rw.cur === undefined) laneBegin(m);
     if (covering.length === 0 && fullCovering.length > 0) {
       // PR-303 rule 4: every covering codeunit was pruned. Survived without running, never `no-coverage`;
       // the reach and the note are read over the FULL covering set. Before the `no-coverage` branch below.
@@ -13553,8 +13600,7 @@ async function runMutantsOnBackend(args: RunMutantsArgs): Promise<void> {
           reach,
         );
       };
-      if (args.sink === undefined) prunedSurvivor();
-      else args.sink.finish(m.mutantId, prunedSurvivor);
+      laneFinish(m, prunedSurvivor);
       continue;
     }
     if (covering.length === 0) {
@@ -13564,8 +13610,7 @@ async function runMutantsOnBackend(args: RunMutantsArgs): Promise<void> {
       // reporting "survived" for a mutant nothing actually ran against.
       const noCoverage = () =>
         record(args.store, args.runId, m, "no-coverage", args.outcomes, args.batchIndex, args.emit);
-      if (args.sink === undefined) noCoverage();
-      else args.sink.finish(m.mutantId, () => void noCoverage());
+      laneFinish(m, () => void noCoverage());
       continue;
     }
     await activateOnce(args.backend, args.safety, m.mutantId);
@@ -14910,8 +14955,7 @@ async function runMutantsOnBackend(args: RunMutantsArgs): Promise<void> {
         });
       }
     };
-    if (args.sink === undefined) commitAndWarn();
-    else args.sink.finish(m.mutantId, commitAndWarn, stopAfterRecord);
+    laneFinish(m, commitAndWarn, stopAfterRecord);
     if (stopAfterRecord !== undefined) throw stopAfterRecord;
     // Task 12 (spec §8/§12): the in-flight-unknown branch above just latched `safety` — stop
     // scheduling further mutants in THIS shard rather than letting the next iteration's
@@ -15262,7 +15306,14 @@ async function runMutantsParallel(
             throw err;
           }
         }
-        await runMutantsOnBackend({ ...rest, backend, mutants: unit, sink, skipPrefetch: true });
+        await runMutantsOnBackend({
+          ...rest,
+          backend,
+          mutants: unit,
+          sink,
+          lane: k,
+          skipPrefetch: true,
+        });
       },
     });
     if (widest === undefined || ran.started > widest.started) widest = ran;

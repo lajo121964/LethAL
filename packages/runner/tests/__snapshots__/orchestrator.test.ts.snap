@@ -325,6 +325,17 @@ exports[`C02-04 characterization 1: one batch, sequential 1`] = `
       },
     },
     {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0001",
+        "procedureName": "IsOverBudget",
+        "seq": 17,
+        "type": "mutant-lane-started",
+      },
+    },
+    {
       "call": "activate",
       "id": "M0001",
       "tag": "primary",
@@ -351,6 +362,15 @@ exports[`C02-04 characterization 1: one batch, sequential 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0001",
+        "seq": 18,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
@@ -359,6 +379,7 @@ exports[`C02-04 characterization 1: one batch, sequential 1`] = `
         "guardReached": true,
         "killPosition": 1,
         "killingTest": "OverBudgetDetected",
+        "lane": 0,
         "mutant": {
           "astHash": "b894467d7ba4f0b2f83e032531268a0384aa74751d4ec3f8e6db4514d76fb2b7",
           "blockEndLine": 6,
@@ -392,9 +413,20 @@ exports[`C02-04 characterization 1: one batch, sequential 1`] = `
         "reachedBy": [
           "Sandbox Tests.OverBudgetDetected",
         ],
-        "seq": 17,
+        "seq": 19,
         "type": "mutant-scored",
         "verdict": "killed",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0002",
+        "procedureName": "IsOverBudget",
+        "seq": 20,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -424,6 +456,15 @@ exports[`C02-04 characterization 1: one batch, sequential 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0002",
+        "seq": 21,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
@@ -432,6 +473,7 @@ exports[`C02-04 characterization 1: one batch, sequential 1`] = `
         "guardReached": true,
         "killPosition": 1,
         "killingTest": "OverBudgetDetected",
+        "lane": 0,
         "mutant": {
           "astHash": "4004a181f8c0dc8bbe0c7c3051d719211b1ca22dadad08ae600b2df9f72fbe82",
           "blockEndLine": 6,
@@ -461,9 +503,20 @@ exports[`C02-04 characterization 1: one batch, sequential 1`] = `
         "reachedBy": [
           "Sandbox Tests.OverBudgetDetected",
         ],
-        "seq": 18,
+        "seq": 22,
         "type": "mutant-scored",
         "verdict": "killed",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0003",
+        "procedureName": "IsOverBudget",
+        "seq": 23,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -493,6 +546,15 @@ exports[`C02-04 characterization 1: one batch, sequential 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0003",
+        "seq": 24,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
@@ -501,6 +563,7 @@ exports[`C02-04 characterization 1: one batch, sequential 1`] = `
         "guardReached": true,
         "killPosition": 1,
         "killingTest": "OverBudgetDetected",
+        "lane": 0,
         "mutant": {
           "astHash": "82a8a37831dd57841652a34ad1f5567a0c073ca19774f619b2022729a64fb9dc",
           "blockEndLine": 6,
@@ -530,7 +593,7 @@ exports[`C02-04 characterization 1: one batch, sequential 1`] = `
         "reachedBy": [
           "Sandbox Tests.OverBudgetDetected",
         ],
-        "seq": 19,
+        "seq": 25,
         "type": "mutant-scored",
         "verdict": "killed",
       },
@@ -538,14 +601,14 @@ exports[`C02-04 characterization 1: one batch, sequential 1`] = `
     {
       "event": {
         "phase": "mutants",
-        "seq": 20,
+        "seq": 26,
         "type": "phase-left",
       },
     },
     {
       "event": {
         "phase": "teardown",
-        "seq": 21,
+        "seq": 27,
         "type": "phase-entered",
       },
     },
@@ -557,13 +620,13 @@ exports[`C02-04 characterization 1: one batch, sequential 1`] = `
     {
       "event": {
         "phase": "teardown",
-        "seq": 22,
+        "seq": 28,
         "type": "phase-left",
       },
     },
     {
       "event": {
-        "seq": 23,
+        "seq": 29,
         "tests": [
           {
             "batchIndex": 0,
@@ -577,7 +640,7 @@ exports[`C02-04 characterization 1: one batch, sequential 1`] = `
     },
     {
       "event": {
-        "seq": 24,
+        "seq": 30,
         "type": "session-finished",
       },
     },
@@ -1310,6 +1373,17 @@ exports[`C02-04 characterization 2: two batches 1`] = `
       },
     },
     {
+      "event": {
+        "batchIndex": 1,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0001",
+        "procedureName": "IsOverBudget",
+        "seq": 30,
+        "type": "mutant-lane-started",
+      },
+    },
+    {
       "call": "activate",
       "id": "M0001",
       "tag": "primary",
@@ -1336,6 +1410,15 @@ exports[`C02-04 characterization 2: two batches 1`] = `
     {
       "event": {
         "batchIndex": 1,
+        "lane": 0,
+        "mutantId": "M0001",
+        "seq": 31,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.GreenTest",
@@ -1343,6 +1426,7 @@ exports[`C02-04 characterization 2: two batches 1`] = `
         "guardObserved": true,
         "killPosition": 1,
         "killingTest": "GreenTest",
+        "lane": 0,
         "mutant": {
           "astHash": "b894467d7ba4f0b2f83e032531268a0384aa74751d4ec3f8e6db4514d76fb2b7",
           "blockEndLine": 6,
@@ -1373,9 +1457,20 @@ exports[`C02-04 characterization 2: two batches 1`] = `
           "startIndex": 107,
           "startLine": 4,
         },
-        "seq": 30,
+        "seq": 32,
         "type": "mutant-scored",
         "verdict": "killed",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0002",
+        "procedureName": "IsOverBudget",
+        "seq": 33,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -1405,6 +1500,15 @@ exports[`C02-04 characterization 2: two batches 1`] = `
     {
       "event": {
         "batchIndex": 1,
+        "lane": 0,
+        "mutantId": "M0002",
+        "seq": 34,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.GreenTest",
@@ -1412,6 +1516,7 @@ exports[`C02-04 characterization 2: two batches 1`] = `
         "guardObserved": true,
         "killPosition": 1,
         "killingTest": "GreenTest",
+        "lane": 0,
         "mutant": {
           "astHash": "4004a181f8c0dc8bbe0c7c3051d719211b1ca22dadad08ae600b2df9f72fbe82",
           "blockEndLine": 6,
@@ -1438,9 +1543,20 @@ exports[`C02-04 characterization 2: two batches 1`] = `
           "startIndex": 121,
           "startLine": 5,
         },
-        "seq": 31,
+        "seq": 35,
         "type": "mutant-scored",
         "verdict": "killed",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0003",
+        "procedureName": "IsOverBudget",
+        "seq": 36,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -1470,6 +1586,15 @@ exports[`C02-04 characterization 2: two batches 1`] = `
     {
       "event": {
         "batchIndex": 1,
+        "lane": 0,
+        "mutantId": "M0003",
+        "seq": 37,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.GreenTest",
@@ -1477,6 +1602,7 @@ exports[`C02-04 characterization 2: two batches 1`] = `
         "guardObserved": true,
         "killPosition": 1,
         "killingTest": "GreenTest",
+        "lane": 0,
         "mutant": {
           "astHash": "82a8a37831dd57841652a34ad1f5567a0c073ca19774f619b2022729a64fb9dc",
           "blockEndLine": 6,
@@ -1503,7 +1629,7 @@ exports[`C02-04 characterization 2: two batches 1`] = `
           "startIndex": 126,
           "startLine": 5,
         },
-        "seq": 32,
+        "seq": 38,
         "type": "mutant-scored",
         "verdict": "killed",
       },
@@ -1511,7 +1637,7 @@ exports[`C02-04 characterization 2: two batches 1`] = `
     {
       "event": {
         "phase": "mutants",
-        "seq": 33,
+        "seq": 39,
         "type": "phase-left",
       },
     },
@@ -1550,7 +1676,7 @@ exports[`C02-04 characterization 2: two batches 1`] = `
           "startIndex": 229,
           "startLine": 9,
         },
-        "seq": 34,
+        "seq": 40,
         "type": "mutant-scored",
         "verdict": "error",
       },
@@ -1586,7 +1712,7 @@ exports[`C02-04 characterization 2: two batches 1`] = `
           "startIndex": 243,
           "startLine": 10,
         },
-        "seq": 35,
+        "seq": 41,
         "type": "mutant-scored",
         "verdict": "error",
       },
@@ -1622,7 +1748,7 @@ exports[`C02-04 characterization 2: two batches 1`] = `
           "startIndex": 248,
           "startLine": 10,
         },
-        "seq": 36,
+        "seq": 42,
         "type": "mutant-scored",
         "verdict": "error",
       },
@@ -1630,7 +1756,7 @@ exports[`C02-04 characterization 2: two batches 1`] = `
     {
       "event": {
         "phase": "teardown",
-        "seq": 37,
+        "seq": 43,
         "type": "phase-entered",
       },
     },
@@ -1642,13 +1768,13 @@ exports[`C02-04 characterization 2: two batches 1`] = `
     {
       "event": {
         "phase": "teardown",
-        "seq": 38,
+        "seq": 44,
         "type": "phase-left",
       },
     },
     {
       "event": {
-        "seq": 39,
+        "seq": 45,
         "tests": [
           {
             "batchIndex": 1,
@@ -1662,7 +1788,7 @@ exports[`C02-04 characterization 2: two batches 1`] = `
     },
     {
       "event": {
-        "seq": 40,
+        "seq": 46,
         "type": "session-finished",
       },
     },
@@ -2272,6 +2398,17 @@ exports[`C02-04 characterization 3: grouped, chunked 1`] = `
       },
     },
     {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0001",
+        "procedureName": "IsOverBudget",
+        "seq": 17,
+        "type": "mutant-lane-started",
+      },
+    },
+    {
       "call": "activate",
       "id": "M0001",
       "tag": "primary",
@@ -2300,7 +2437,7 @@ exports[`C02-04 characterization 3: grouped, chunked 1`] = `
         "mutantId": "M0001",
         "opSeq": 101,
         "ranCount": 2,
-        "seq": 17,
+        "seq": 18,
         "type": "group-call",
       },
     },
@@ -2328,7 +2465,7 @@ exports[`C02-04 characterization 3: grouped, chunked 1`] = `
         "mutantId": "M0001",
         "opSeq": 102,
         "ranCount": 1,
-        "seq": 18,
+        "seq": 19,
         "type": "group-call",
       },
     },
@@ -2347,6 +2484,15 @@ exports[`C02-04 characterization 3: grouped, chunked 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0001",
+        "seq": 20,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.T1",
@@ -2359,6 +2505,7 @@ exports[`C02-04 characterization 3: grouped, chunked 1`] = `
         "guardReached": true,
         "killPosition": 1,
         "killingTest": "T3",
+        "lane": 0,
         "mutant": {
           "astHash": "b894467d7ba4f0b2f83e032531268a0384aa74751d4ec3f8e6db4514d76fb2b7",
           "blockEndLine": 6,
@@ -2394,9 +2541,20 @@ exports[`C02-04 characterization 3: grouped, chunked 1`] = `
           "Sandbox Tests.T2",
           "Sandbox Tests.T3",
         ],
-        "seq": 19,
+        "seq": 21,
         "type": "mutant-scored",
         "verdict": "killed",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0002",
+        "procedureName": "IsOverBudget",
+        "seq": 22,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -2428,7 +2586,7 @@ exports[`C02-04 characterization 3: grouped, chunked 1`] = `
         "mutantId": "M0002",
         "opSeq": 103,
         "ranCount": 2,
-        "seq": 20,
+        "seq": 23,
         "type": "group-call",
       },
     },
@@ -2461,8 +2619,17 @@ exports[`C02-04 characterization 3: grouped, chunked 1`] = `
         "mutantId": "M0002",
         "opSeq": 104,
         "ranCount": 2,
-        "seq": 21,
+        "seq": 24,
         "type": "group-call",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0002",
+        "seq": 25,
+        "type": "mutant-lane-finished",
       },
     },
     {
@@ -2480,6 +2647,7 @@ exports[`C02-04 characterization 3: grouped, chunked 1`] = `
         "guardReached": true,
         "killPosition": 2,
         "killingTest": "T1",
+        "lane": 0,
         "mutant": {
           "astHash": "4004a181f8c0dc8bbe0c7c3051d719211b1ca22dadad08ae600b2df9f72fbe82",
           "blockEndLine": 6,
@@ -2510,9 +2678,20 @@ exports[`C02-04 characterization 3: grouped, chunked 1`] = `
           "Sandbox Tests.T3",
           "Sandbox Tests.T1",
         ],
-        "seq": 22,
+        "seq": 26,
         "type": "mutant-scored",
         "verdict": "killed",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0003",
+        "procedureName": "IsOverBudget",
+        "seq": 27,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -2544,7 +2723,7 @@ exports[`C02-04 characterization 3: grouped, chunked 1`] = `
         "mutantId": "M0003",
         "opSeq": 105,
         "ranCount": 2,
-        "seq": 23,
+        "seq": 28,
         "type": "group-call",
       },
     },
@@ -2572,7 +2751,7 @@ exports[`C02-04 characterization 3: grouped, chunked 1`] = `
         "mutantId": "M0003",
         "opSeq": 106,
         "ranCount": 2,
-        "seq": 24,
+        "seq": 29,
         "type": "group-call",
       },
     },
@@ -2596,8 +2775,17 @@ exports[`C02-04 characterization 3: grouped, chunked 1`] = `
         "mutantId": "M0003",
         "opSeq": 107,
         "ranCount": 1,
-        "seq": 25,
+        "seq": 30,
         "type": "group-call",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0003",
+        "seq": 31,
+        "type": "mutant-lane-finished",
       },
     },
     {
@@ -2613,6 +2801,7 @@ exports[`C02-04 characterization 3: grouped, chunked 1`] = `
         ],
         "guardObserved": true,
         "guardReached": true,
+        "lane": 0,
         "mutant": {
           "astHash": "82a8a37831dd57841652a34ad1f5567a0c073ca19774f619b2022729a64fb9dc",
           "blockEndLine": 6,
@@ -2646,7 +2835,7 @@ exports[`C02-04 characterization 3: grouped, chunked 1`] = `
           "Sandbox Tests.T4",
           "Sandbox Tests.T5",
         ],
-        "seq": 26,
+        "seq": 32,
         "type": "mutant-scored",
         "verdict": "survived",
       },
@@ -2654,14 +2843,14 @@ exports[`C02-04 characterization 3: grouped, chunked 1`] = `
     {
       "event": {
         "phase": "mutants",
-        "seq": 27,
+        "seq": 33,
         "type": "phase-left",
       },
     },
     {
       "event": {
         "phase": "teardown",
-        "seq": 28,
+        "seq": 34,
         "type": "phase-entered",
       },
     },
@@ -2673,13 +2862,13 @@ exports[`C02-04 characterization 3: grouped, chunked 1`] = `
     {
       "event": {
         "phase": "teardown",
-        "seq": 29,
+        "seq": 35,
         "type": "phase-left",
       },
     },
     {
       "event": {
-        "seq": 30,
+        "seq": 36,
         "tests": [
           {
             "batchIndex": 0,
@@ -2717,7 +2906,7 @@ exports[`C02-04 characterization 3: grouped, chunked 1`] = `
     },
     {
       "event": {
-        "seq": 31,
+        "seq": 37,
         "type": "session-finished",
       },
     },
@@ -3269,6 +3458,17 @@ exports[`C02-04 characterization 4: warm kills 1`] = `
       },
     },
     {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0001",
+        "procedureName": "IsOverBudget",
+        "seq": 17,
+        "type": "mutant-lane-started",
+      },
+    },
+    {
       "call": "activate",
       "id": "M0001",
       "tag": "primary",
@@ -3309,7 +3509,7 @@ exports[`C02-04 characterization 4: warm kills 1`] = `
         "mutantId": "M0001",
         "opSeq": 501,
         "ranCount": 1,
-        "seq": 17,
+        "seq": 18,
         "type": "group-call",
       },
     },
@@ -3328,6 +3528,15 @@ exports[`C02-04 characterization 4: warm kills 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0001",
+        "seq": 19,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.T1",
@@ -3341,6 +3550,7 @@ exports[`C02-04 characterization 4: warm kills 1`] = `
         "killPosition": 1,
         "killingTest": "T1",
         "killingTestFailure": "stale cache assertion in T1 under M0001",
+        "lane": 0,
         "mutant": {
           "astHash": "b894467d7ba4f0b2f83e032531268a0384aa74751d4ec3f8e6db4514d76fb2b7",
           "blockEndLine": 6,
@@ -3374,9 +3584,20 @@ exports[`C02-04 characterization 4: warm kills 1`] = `
         "reachedBy": [
           "Sandbox Tests.T1",
         ],
-        "seq": 18,
+        "seq": 20,
         "type": "mutant-scored",
         "verdict": "killed",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0002",
+        "procedureName": "IsOverBudget",
+        "seq": 21,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -3420,7 +3641,7 @@ exports[`C02-04 characterization 4: warm kills 1`] = `
         "mutantId": "M0002",
         "opSeq": 502,
         "ranCount": 2,
-        "seq": 19,
+        "seq": 22,
         "type": "group-call",
       },
     },
@@ -3453,8 +3674,17 @@ exports[`C02-04 characterization 4: warm kills 1`] = `
         "mutantId": "M0002",
         "opSeq": 503,
         "ranCount": 2,
-        "seq": 20,
+        "seq": 23,
         "type": "group-call",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0002",
+        "seq": 24,
+        "type": "mutant-lane-finished",
       },
     },
     {
@@ -3473,6 +3703,7 @@ exports[`C02-04 characterization 4: warm kills 1`] = `
         "killPosition": 2,
         "killingTest": "T2",
         "killingTestFailure": "stale cache assertion in T2 under M0002",
+        "lane": 0,
         "mutant": {
           "astHash": "4004a181f8c0dc8bbe0c7c3051d719211b1ca22dadad08ae600b2df9f72fbe82",
           "blockEndLine": 6,
@@ -3503,9 +3734,20 @@ exports[`C02-04 characterization 4: warm kills 1`] = `
           "Sandbox Tests.T1",
           "Sandbox Tests.T2",
         ],
-        "seq": 21,
+        "seq": 25,
         "type": "mutant-scored",
         "verdict": "killed",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0003",
+        "procedureName": "IsOverBudget",
+        "seq": 26,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -3549,8 +3791,17 @@ exports[`C02-04 characterization 4: warm kills 1`] = `
         "mutantId": "M0003",
         "opSeq": 504,
         "ranCount": 5,
-        "seq": 22,
+        "seq": 27,
         "type": "group-call",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0003",
+        "seq": 28,
+        "type": "mutant-lane-finished",
       },
     },
     {
@@ -3566,6 +3817,7 @@ exports[`C02-04 characterization 4: warm kills 1`] = `
         ],
         "guardObserved": true,
         "guardReached": true,
+        "lane": 0,
         "mutant": {
           "astHash": "82a8a37831dd57841652a34ad1f5567a0c073ca19774f619b2022729a64fb9dc",
           "blockEndLine": 6,
@@ -3599,7 +3851,7 @@ exports[`C02-04 characterization 4: warm kills 1`] = `
           "Sandbox Tests.T4",
           "Sandbox Tests.T5",
         ],
-        "seq": 23,
+        "seq": 29,
         "type": "mutant-scored",
         "verdict": "survived",
       },
@@ -3607,14 +3859,14 @@ exports[`C02-04 characterization 4: warm kills 1`] = `
     {
       "event": {
         "phase": "mutants",
-        "seq": 24,
+        "seq": 30,
         "type": "phase-left",
       },
     },
     {
       "event": {
         "phase": "teardown",
-        "seq": 25,
+        "seq": 31,
         "type": "phase-entered",
       },
     },
@@ -3626,13 +3878,13 @@ exports[`C02-04 characterization 4: warm kills 1`] = `
     {
       "event": {
         "phase": "teardown",
-        "seq": 26,
+        "seq": 32,
         "type": "phase-left",
       },
     },
     {
       "event": {
-        "seq": 27,
+        "seq": 33,
         "tests": [
           {
             "batchIndex": 0,
@@ -3670,7 +3922,7 @@ exports[`C02-04 characterization 4: warm kills 1`] = `
     },
     {
       "event": {
-        "seq": 28,
+        "seq": 34,
         "type": "session-finished",
       },
     },
@@ -4094,6 +4346,17 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
       },
     },
     {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0001",
+        "procedureName": "IsOverBudget",
+        "seq": 15,
+        "type": "mutant-lane-started",
+      },
+    },
+    {
       "call": "activate",
       "id": "M0001",
       "tag": "primary",
@@ -4108,10 +4371,20 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0001",
+        "seq": 16,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "b894467d7ba4f0b2f83e032531268a0384aa74751d4ec3f8e6db4514d76fb2b7",
           "blockEndLine": 6,
@@ -4142,9 +4415,20 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
           "startIndex": 107,
           "startLine": 4,
         },
-        "seq": 15,
+        "seq": 17,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0002",
+        "procedureName": "IsOverBudget",
+        "seq": 18,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -4162,10 +4446,20 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0002",
+        "seq": 19,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "4004a181f8c0dc8bbe0c7c3051d719211b1ca22dadad08ae600b2df9f72fbe82",
           "blockEndLine": 6,
@@ -4192,9 +4486,20 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
           "startIndex": 121,
           "startLine": 5,
         },
-        "seq": 16,
+        "seq": 20,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0003",
+        "procedureName": "IsOverBudget",
+        "seq": 21,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -4212,10 +4517,20 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0003",
+        "seq": 22,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "82a8a37831dd57841652a34ad1f5567a0c073ca19774f619b2022729a64fb9dc",
           "blockEndLine": 6,
@@ -4242,9 +4557,20 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
           "startIndex": 126,
           "startLine": 5,
         },
-        "seq": 17,
+        "seq": 23,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0004",
+        "procedureName": "IsUnderBudget",
+        "seq": 24,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -4262,10 +4588,20 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0004",
+        "seq": 25,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "7e1eda20374f755671af0b4b422934c280ca0c487f0ea6289475cbfb3fcc3596",
           "blockEndLine": 11,
@@ -4296,9 +4632,20 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
           "startIndex": 229,
           "startLine": 9,
         },
-        "seq": 18,
+        "seq": 26,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0005",
+        "procedureName": "IsUnderBudget",
+        "seq": 27,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -4316,10 +4663,20 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0005",
+        "seq": 28,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "650357e7d6f68774520e84855ebe30b09c1085cbd72161c749a6e64c8a220891",
           "blockEndLine": 11,
@@ -4346,9 +4703,20 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
           "startIndex": 243,
           "startLine": 10,
         },
-        "seq": 19,
+        "seq": 29,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0006",
+        "procedureName": "IsUnderBudget",
+        "seq": 30,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -4366,10 +4734,20 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0006",
+        "seq": 31,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "5cfdb9522301830688a4995d6cad59294c6076c4e870b494f660a31a793a697e",
           "blockEndLine": 11,
@@ -4396,9 +4774,20 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
           "startIndex": 248,
           "startLine": 10,
         },
-        "seq": 20,
+        "seq": 32,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0007",
+        "procedureName": "IsEqualBudget",
+        "seq": 33,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -4417,8 +4806,17 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
       "event": {
         "code": "lost-ack-unreadable",
         "message": "[lethal] OverBudgetDetected: unreadable answer from RunMutant (no detail) — reconciling against the operation marker before deciding anything",
-        "seq": 21,
+        "seq": 34,
         "type": "warning",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0007",
+        "seq": 35,
+        "type": "mutant-lane-finished",
       },
     },
     {
@@ -4429,6 +4827,7 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
           "Sandbox Tests.OverBudgetDetected",
         ],
         "failureNote": "quarantined: OverBudgetDetected returned no readable result and its operation could not be confirmed complete — container may be stranded. Its budget was 180000 ms; if the mutant was merely slow rather than stranded, raise the floor with --mutant-timeout-ms and re-run with --resume to keep this session's verdicts; this session ran without --stop-hung-sessions: if the mutant never ends (a hang), that switch (or config bcdev.stopHungSessions: true, which an envTool config ignores) lets LethAL end its BC session and score it timeout-killed; it is off unless the server's owner turns it on",
+        "lane": 0,
         "mutant": {
           "astHash": "f2cf7a4045e4632a92c773091c2ccf90963b401ce500b0f73377c029bdf0d9cc",
           "blockEndLine": 16,
@@ -4459,7 +4858,7 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
           "startIndex": 351,
           "startLine": 14,
         },
-        "seq": 22,
+        "seq": 36,
         "type": "mutant-scored",
         "verdict": "error",
       },
@@ -4467,14 +4866,14 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
     {
       "event": {
         "phase": "mutants",
-        "seq": 23,
+        "seq": 37,
         "type": "phase-left",
       },
     },
     {
       "event": {
         "phase": "teardown",
-        "seq": 24,
+        "seq": 38,
         "type": "phase-entered",
       },
     },
@@ -4485,20 +4884,20 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
     {
       "event": {
         "phase": "teardown",
-        "seq": 25,
+        "seq": 39,
         "type": "phase-left",
       },
     },
     {
       "event": {
         "reason": "test in-flight-unknown running OverBudgetDetected (mutant M0007) [budget was 180000 ms; raise the floor with --mutant-timeout-ms and continue with --resume; this session ran without --stop-hung-sessions: if the mutant never ends (a hang), that switch (or config bcdev.stopHungSessions: true, which an envTool config ignores) lets LethAL end its BC session and score it timeout-killed; it is off unless the server's owner turns it on]",
-        "seq": 26,
+        "seq": 40,
         "type": "quarantined",
       },
     },
     {
       "event": {
-        "seq": 27,
+        "seq": 41,
         "tests": [
           {
             "batchIndex": 0,
@@ -4512,7 +4911,7 @@ exports[`C02-04 characterization 5: strand mid-batch 1`] = `
     },
     {
       "event": {
-        "seq": 28,
+        "seq": 42,
         "type": "session-finished",
       },
     },
@@ -5026,6 +5425,17 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
       },
     },
     {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0001",
+        "procedureName": "IsOverBudget",
+        "seq": 16,
+        "type": "mutant-lane-started",
+      },
+    },
+    {
       "call": "activate",
       "id": "M0001",
       "tag": "primary",
@@ -5040,11 +5450,21 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0001",
+        "seq": 17,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": false,
+        "lane": 0,
         "mutant": {
           "astHash": "b894467d7ba4f0b2f83e032531268a0384aa74751d4ec3f8e6db4514d76fb2b7",
           "blockEndLine": 6,
@@ -5075,9 +5495,20 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
           "startIndex": 107,
           "startLine": 4,
         },
-        "seq": 16,
+        "seq": 18,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0002",
+        "procedureName": "IsOverBudget",
+        "seq": 19,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -5095,11 +5526,21 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0002",
+        "seq": 20,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": false,
+        "lane": 0,
         "mutant": {
           "astHash": "4004a181f8c0dc8bbe0c7c3051d719211b1ca22dadad08ae600b2df9f72fbe82",
           "blockEndLine": 6,
@@ -5126,9 +5567,20 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
           "startIndex": 121,
           "startLine": 5,
         },
-        "seq": 17,
+        "seq": 21,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0003",
+        "procedureName": "IsOverBudget",
+        "seq": 22,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -5146,11 +5598,21 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0003",
+        "seq": 23,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": false,
+        "lane": 0,
         "mutant": {
           "astHash": "82a8a37831dd57841652a34ad1f5567a0c073ca19774f619b2022729a64fb9dc",
           "blockEndLine": 6,
@@ -5177,9 +5639,20 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
           "startIndex": 126,
           "startLine": 5,
         },
-        "seq": 18,
+        "seq": 24,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0004",
+        "procedureName": "IsUnderBudget",
+        "seq": 25,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -5197,11 +5670,21 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0004",
+        "seq": 26,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": false,
+        "lane": 0,
         "mutant": {
           "astHash": "7e1eda20374f755671af0b4b422934c280ca0c487f0ea6289475cbfb3fcc3596",
           "blockEndLine": 11,
@@ -5232,9 +5715,20 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
           "startIndex": 229,
           "startLine": 9,
         },
-        "seq": 19,
+        "seq": 27,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0005",
+        "procedureName": "IsUnderBudget",
+        "seq": 28,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -5252,11 +5746,21 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0005",
+        "seq": 29,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": false,
+        "lane": 0,
         "mutant": {
           "astHash": "650357e7d6f68774520e84855ebe30b09c1085cbd72161c749a6e64c8a220891",
           "blockEndLine": 11,
@@ -5283,9 +5787,20 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
           "startIndex": 243,
           "startLine": 10,
         },
-        "seq": 20,
+        "seq": 30,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0006",
+        "procedureName": "IsUnderBudget",
+        "seq": 31,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -5303,11 +5818,21 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0006",
+        "seq": 32,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": false,
+        "lane": 0,
         "mutant": {
           "astHash": "5cfdb9522301830688a4995d6cad59294c6076c4e870b494f660a31a793a697e",
           "blockEndLine": 11,
@@ -5334,9 +5859,20 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
           "startIndex": 248,
           "startLine": 10,
         },
-        "seq": 21,
+        "seq": 33,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0007",
+        "procedureName": "IsEqualBudget",
+        "seq": 34,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -5354,11 +5890,21 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0007",
+        "seq": 35,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": false,
+        "lane": 0,
         "mutant": {
           "astHash": "f2cf7a4045e4632a92c773091c2ccf90963b401ce500b0f73377c029bdf0d9cc",
           "blockEndLine": 16,
@@ -5389,9 +5935,20 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
           "startIndex": 351,
           "startLine": 14,
         },
-        "seq": 22,
+        "seq": 36,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0008",
+        "procedureName": "IsEqualBudget",
+        "seq": 37,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -5409,11 +5966,21 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0008",
+        "seq": 38,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": false,
+        "lane": 0,
         "mutant": {
           "astHash": "8c23564ab258087abb6bc559ab30812b833d895924d7ade81140003dfb9eefb3",
           "blockEndLine": 16,
@@ -5440,9 +6007,20 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
           "startIndex": 365,
           "startLine": 15,
         },
-        "seq": 23,
+        "seq": 39,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0009",
+        "procedureName": "IsEqualBudget",
+        "seq": 40,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -5460,11 +6038,21 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0009",
+        "seq": 41,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": false,
+        "lane": 0,
         "mutant": {
           "astHash": "254c401be60253968afe1290d7a9a9ffafd2ca5ca7ca61b8a2d6829e134f7d47",
           "blockEndLine": 16,
@@ -5491,7 +6079,7 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
           "startIndex": 370,
           "startLine": 15,
         },
-        "seq": 24,
+        "seq": 42,
         "type": "mutant-scored",
         "verdict": "survived",
       },
@@ -5499,7 +6087,7 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
     {
       "event": {
         "phase": "mutants",
-        "seq": 25,
+        "seq": 43,
         "type": "phase-left",
       },
     },
@@ -5507,14 +6095,14 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
       "event": {
         "batchIndex": 0,
         "reason": "unattested artifact: no covered run observed the deployed binary's selector (artifactId unknown) — verdicts discarded, container quarantined (design §G)",
-        "seq": 26,
+        "seq": 44,
         "type": "batch-invalidated",
       },
     },
     {
       "event": {
         "phase": "teardown",
-        "seq": 27,
+        "seq": 45,
         "type": "phase-entered",
       },
     },
@@ -5525,20 +6113,20 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
     {
       "event": {
         "phase": "teardown",
-        "seq": 28,
+        "seq": 46,
         "type": "phase-left",
       },
     },
     {
       "event": {
         "reason": "unattested artifact: no covered run observed the deployed binary's selector (artifactId unknown) — verdicts discarded, container quarantined (design §G)",
-        "seq": 29,
+        "seq": 47,
         "type": "quarantined",
       },
     },
     {
       "event": {
-        "seq": 30,
+        "seq": 48,
         "tests": [
           {
             "batchIndex": 0,
@@ -5552,7 +6140,7 @@ exports[`C02-04 characterization 6: section G unattested 1`] = `
     },
     {
       "event": {
-        "seq": 31,
+        "seq": 49,
         "type": "session-finished",
       },
     },
@@ -6338,6 +6926,17 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
       },
     },
     {
+      "event": {
+        "batchIndex": 1,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0001",
+        "procedureName": "IsOverBudget",
+        "seq": 29,
+        "type": "mutant-lane-started",
+      },
+    },
+    {
       "call": "activate",
       "id": "M0001",
       "tag": "primary",
@@ -6352,11 +6951,21 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
     {
       "event": {
         "batchIndex": 1,
+        "lane": 0,
+        "mutantId": "M0001",
+        "seq": 30,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": false,
+        "lane": 0,
         "mutant": {
           "astHash": "b894467d7ba4f0b2f83e032531268a0384aa74751d4ec3f8e6db4514d76fb2b7",
           "blockEndLine": 6,
@@ -6387,9 +6996,20 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
           "startIndex": 107,
           "startLine": 4,
         },
-        "seq": 29,
+        "seq": 31,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0002",
+        "procedureName": "IsOverBudget",
+        "seq": 32,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -6407,11 +7027,21 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
     {
       "event": {
         "batchIndex": 1,
+        "lane": 0,
+        "mutantId": "M0002",
+        "seq": 33,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": false,
+        "lane": 0,
         "mutant": {
           "astHash": "4004a181f8c0dc8bbe0c7c3051d719211b1ca22dadad08ae600b2df9f72fbe82",
           "blockEndLine": 6,
@@ -6438,9 +7068,20 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
           "startIndex": 121,
           "startLine": 5,
         },
-        "seq": 30,
+        "seq": 34,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0003",
+        "procedureName": "IsOverBudget",
+        "seq": 35,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -6458,11 +7099,21 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
     {
       "event": {
         "batchIndex": 1,
+        "lane": 0,
+        "mutantId": "M0003",
+        "seq": 36,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": false,
+        "lane": 0,
         "mutant": {
           "astHash": "82a8a37831dd57841652a34ad1f5567a0c073ca19774f619b2022729a64fb9dc",
           "blockEndLine": 6,
@@ -6489,9 +7140,20 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
           "startIndex": 126,
           "startLine": 5,
         },
-        "seq": 31,
+        "seq": 37,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0004",
+        "procedureName": "IsUnderBudget",
+        "seq": 38,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -6509,11 +7171,21 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
     {
       "event": {
         "batchIndex": 1,
+        "lane": 0,
+        "mutantId": "M0004",
+        "seq": 39,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": false,
+        "lane": 0,
         "mutant": {
           "astHash": "7e1eda20374f755671af0b4b422934c280ca0c487f0ea6289475cbfb3fcc3596",
           "blockEndLine": 11,
@@ -6544,9 +7216,20 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
           "startIndex": 229,
           "startLine": 9,
         },
-        "seq": 32,
+        "seq": 40,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0005",
+        "procedureName": "IsUnderBudget",
+        "seq": 41,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -6564,11 +7247,21 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
     {
       "event": {
         "batchIndex": 1,
+        "lane": 0,
+        "mutantId": "M0005",
+        "seq": 42,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": false,
+        "lane": 0,
         "mutant": {
           "astHash": "650357e7d6f68774520e84855ebe30b09c1085cbd72161c749a6e64c8a220891",
           "blockEndLine": 11,
@@ -6595,9 +7288,20 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
           "startIndex": 243,
           "startLine": 10,
         },
-        "seq": 33,
+        "seq": 43,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0006",
+        "procedureName": "IsUnderBudget",
+        "seq": 44,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -6615,11 +7319,21 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
     {
       "event": {
         "batchIndex": 1,
+        "lane": 0,
+        "mutantId": "M0006",
+        "seq": 45,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": false,
+        "lane": 0,
         "mutant": {
           "astHash": "5cfdb9522301830688a4995d6cad59294c6076c4e870b494f660a31a793a697e",
           "blockEndLine": 11,
@@ -6646,9 +7360,20 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
           "startIndex": 248,
           "startLine": 10,
         },
-        "seq": 34,
+        "seq": 46,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0007",
+        "procedureName": "IsEqualBudget",
+        "seq": 47,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -6666,11 +7391,21 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
     {
       "event": {
         "batchIndex": 1,
+        "lane": 0,
+        "mutantId": "M0007",
+        "seq": 48,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": false,
+        "lane": 0,
         "mutant": {
           "astHash": "f2cf7a4045e4632a92c773091c2ccf90963b401ce500b0f73377c029bdf0d9cc",
           "blockEndLine": 16,
@@ -6701,9 +7436,20 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
           "startIndex": 351,
           "startLine": 14,
         },
-        "seq": 35,
+        "seq": 49,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0008",
+        "procedureName": "IsEqualBudget",
+        "seq": 50,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -6721,11 +7467,21 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
     {
       "event": {
         "batchIndex": 1,
+        "lane": 0,
+        "mutantId": "M0008",
+        "seq": 51,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": false,
+        "lane": 0,
         "mutant": {
           "astHash": "8c23564ab258087abb6bc559ab30812b833d895924d7ade81140003dfb9eefb3",
           "blockEndLine": 16,
@@ -6752,9 +7508,20 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
           "startIndex": 365,
           "startLine": 15,
         },
-        "seq": 36,
+        "seq": 52,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0009",
+        "procedureName": "IsEqualBudget",
+        "seq": 53,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -6772,11 +7539,21 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
     {
       "event": {
         "batchIndex": 1,
+        "lane": 0,
+        "mutantId": "M0009",
+        "seq": 54,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 1,
         "coverageAttribution": "exact",
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": false,
+        "lane": 0,
         "mutant": {
           "astHash": "254c401be60253968afe1290d7a9a9ffafd2ca5ca7ca61b8a2d6829e134f7d47",
           "blockEndLine": 16,
@@ -6803,7 +7580,7 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
           "startIndex": 370,
           "startLine": 15,
         },
-        "seq": 37,
+        "seq": 55,
         "type": "mutant-scored",
         "verdict": "survived",
       },
@@ -6811,7 +7588,7 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
     {
       "event": {
         "phase": "mutants",
-        "seq": 38,
+        "seq": 56,
         "type": "phase-left",
       },
     },
@@ -6819,14 +7596,14 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
       "event": {
         "batchIndex": 1,
         "reason": "unattested artifact: no covered run observed the deployed binary's selector (artifactId <id32#1>) — verdicts discarded, container quarantined (design §G)",
-        "seq": 39,
+        "seq": 57,
         "type": "batch-invalidated",
       },
     },
     {
       "event": {
         "phase": "teardown",
-        "seq": 40,
+        "seq": 58,
         "type": "phase-entered",
       },
     },
@@ -6837,20 +7614,20 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
     {
       "event": {
         "phase": "teardown",
-        "seq": 41,
+        "seq": 59,
         "type": "phase-left",
       },
     },
     {
       "event": {
         "reason": "unattested artifact: no covered run observed the deployed binary's selector (artifactId <id32#1>) — verdicts discarded, container quarantined (design §G)",
-        "seq": 42,
+        "seq": 60,
         "type": "quarantined",
       },
     },
     {
       "event": {
-        "seq": 43,
+        "seq": 61,
         "tests": [
           {
             "batchIndex": 1,
@@ -6864,7 +7641,7 @@ exports[`C02-04 characterization 6b: section G unattested, two batches whose dep
     },
     {
       "event": {
-        "seq": 44,
+        "seq": 62,
         "type": "session-finished",
       },
     },
@@ -7239,6 +8016,17 @@ exports[`C02-04 characterization 7: lease lost mid-batch 1`] = `
       },
     },
     {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0001",
+        "procedureName": "IsOverBudget",
+        "seq": 15,
+        "type": "mutant-lane-started",
+      },
+    },
+    {
       "call": "activate",
       "id": "M0001",
       "tag": "primary",
@@ -7253,10 +8041,20 @@ exports[`C02-04 characterization 7: lease lost mid-batch 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0001",
+        "seq": 16,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "b894467d7ba4f0b2f83e032531268a0384aa74751d4ec3f8e6db4514d76fb2b7",
           "blockEndLine": 6,
@@ -7287,9 +8085,20 @@ exports[`C02-04 characterization 7: lease lost mid-batch 1`] = `
           "startIndex": 107,
           "startLine": 4,
         },
-        "seq": 15,
+        "seq": 17,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0002",
+        "procedureName": "IsOverBudget",
+        "seq": 18,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -7307,10 +8116,20 @@ exports[`C02-04 characterization 7: lease lost mid-batch 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0002",
+        "seq": 19,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "failureNote": "lease-lost while running OverBudgetDetected: this run's result was refused by the fence and never recorded server-side",
+        "lane": 0,
         "mutant": {
           "astHash": "4004a181f8c0dc8bbe0c7c3051d719211b1ca22dadad08ae600b2df9f72fbe82",
           "blockEndLine": 6,
@@ -7337,7 +8156,7 @@ exports[`C02-04 characterization 7: lease lost mid-batch 1`] = `
           "startIndex": 121,
           "startLine": 5,
         },
-        "seq": 16,
+        "seq": 20,
         "type": "mutant-scored",
         "verdict": "error",
       },
@@ -7345,14 +8164,14 @@ exports[`C02-04 characterization 7: lease lost mid-batch 1`] = `
     {
       "event": {
         "phase": "mutants",
-        "seq": 17,
+        "seq": 21,
         "type": "phase-left",
       },
     },
     {
       "event": {
         "phase": "teardown",
-        "seq": 18,
+        "seq": 22,
         "type": "phase-entered",
       },
     },
@@ -7363,7 +8182,7 @@ exports[`C02-04 characterization 7: lease lost mid-batch 1`] = `
     {
       "event": {
         "phase": "teardown",
-        "seq": 19,
+        "seq": 23,
         "type": "phase-left",
       },
     },
@@ -7371,20 +8190,20 @@ exports[`C02-04 characterization 7: lease lost mid-batch 1`] = `
       "event": {
         "batchIndex": 0,
         "reason": "lease-lost: this batch's artifact was deployed under a lease this session could no longer prove it held (lease-lost: OverBudgetDetected (mutant M0002): RunMutant lease-invalid) — verdicts discarded (design §6)",
-        "seq": 20,
+        "seq": 24,
         "type": "batch-invalidated",
       },
     },
     {
       "event": {
         "reason": "lease-lost: OverBudgetDetected (mutant M0002): RunMutant lease-invalid",
-        "seq": 21,
+        "seq": 25,
         "type": "quarantined",
       },
     },
     {
       "event": {
-        "seq": 22,
+        "seq": 26,
         "tests": [
           {
             "batchIndex": 0,
@@ -7398,7 +8217,7 @@ exports[`C02-04 characterization 7: lease lost mid-batch 1`] = `
     },
     {
       "event": {
-        "seq": 23,
+        "seq": 27,
         "type": "session-finished",
       },
     },
@@ -7868,6 +8687,17 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
       },
     },
     {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0001",
+        "procedureName": "IsOverBudget",
+        "seq": 15,
+        "type": "mutant-lane-started",
+      },
+    },
+    {
       "call": "activate",
       "id": "M0001",
       "tag": "primary",
@@ -7882,10 +8712,20 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0001",
+        "seq": 16,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "b894467d7ba4f0b2f83e032531268a0384aa74751d4ec3f8e6db4514d76fb2b7",
           "blockEndLine": 6,
@@ -7916,9 +8756,20 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
           "startIndex": 107,
           "startLine": 4,
         },
-        "seq": 15,
+        "seq": 17,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0002",
+        "procedureName": "IsOverBudget",
+        "seq": 18,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -7937,7 +8788,7 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
       "event": {
         "code": "lost-ack-unreadable",
         "message": "[lethal] OverBudgetDetected: unreadable answer from RunMutant (RunMutant connection failed after dispatch: Error: The socket connection was closed unexpectedly) — reconciling against the operation marker before deciding anything",
-        "seq": 16,
+        "seq": 19,
         "type": "warning",
       },
     },
@@ -7951,7 +8802,7 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
       "event": {
         "code": "lost-ack-not-started",
         "message": "[lethal] OverBudgetDetected: the server's operation marker shows this attempt was never claimed (idle, last completed op is the one before ours), so nothing of ours executed — the request died on the wire or was refused. Retrying once as a fresh attempt (R194)",
-        "seq": 17,
+        "seq": 20,
         "type": "warning",
       },
     },
@@ -7973,10 +8824,20 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0002",
+        "seq": 21,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "4004a181f8c0dc8bbe0c7c3051d719211b1ca22dadad08ae600b2df9f72fbe82",
           "blockEndLine": 6,
@@ -8003,9 +8864,20 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
           "startIndex": 121,
           "startLine": 5,
         },
-        "seq": 18,
+        "seq": 22,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0003",
+        "procedureName": "IsOverBudget",
+        "seq": 23,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -8023,10 +8895,20 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0003",
+        "seq": 24,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "82a8a37831dd57841652a34ad1f5567a0c073ca19774f619b2022729a64fb9dc",
           "blockEndLine": 6,
@@ -8053,9 +8935,20 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
           "startIndex": 126,
           "startLine": 5,
         },
-        "seq": 19,
+        "seq": 25,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0004",
+        "procedureName": "IsUnderBudget",
+        "seq": 26,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -8073,10 +8966,20 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0004",
+        "seq": 27,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "7e1eda20374f755671af0b4b422934c280ca0c487f0ea6289475cbfb3fcc3596",
           "blockEndLine": 11,
@@ -8107,9 +9010,20 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
           "startIndex": 229,
           "startLine": 9,
         },
-        "seq": 20,
+        "seq": 28,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0005",
+        "procedureName": "IsUnderBudget",
+        "seq": 29,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -8127,10 +9041,20 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0005",
+        "seq": 30,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "650357e7d6f68774520e84855ebe30b09c1085cbd72161c749a6e64c8a220891",
           "blockEndLine": 11,
@@ -8157,9 +9081,20 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
           "startIndex": 243,
           "startLine": 10,
         },
-        "seq": 21,
+        "seq": 31,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0006",
+        "procedureName": "IsUnderBudget",
+        "seq": 32,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -8177,10 +9112,20 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0006",
+        "seq": 33,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "5cfdb9522301830688a4995d6cad59294c6076c4e870b494f660a31a793a697e",
           "blockEndLine": 11,
@@ -8207,9 +9152,20 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
           "startIndex": 248,
           "startLine": 10,
         },
-        "seq": 22,
+        "seq": 34,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0007",
+        "procedureName": "IsEqualBudget",
+        "seq": 35,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -8227,10 +9183,20 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0007",
+        "seq": 36,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "f2cf7a4045e4632a92c773091c2ccf90963b401ce500b0f73377c029bdf0d9cc",
           "blockEndLine": 16,
@@ -8261,9 +9227,20 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
           "startIndex": 351,
           "startLine": 14,
         },
-        "seq": 23,
+        "seq": 37,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0008",
+        "procedureName": "IsEqualBudget",
+        "seq": 38,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -8281,10 +9258,20 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0008",
+        "seq": 39,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "8c23564ab258087abb6bc559ab30812b833d895924d7ade81140003dfb9eefb3",
           "blockEndLine": 16,
@@ -8311,9 +9298,20 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
           "startIndex": 365,
           "startLine": 15,
         },
-        "seq": 24,
+        "seq": 40,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0009",
+        "procedureName": "IsEqualBudget",
+        "seq": 41,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -8331,10 +9329,20 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0009",
+        "seq": 42,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "254c401be60253968afe1290d7a9a9ffafd2ca5ca7ca61b8a2d6829e134f7d47",
           "blockEndLine": 16,
@@ -8361,7 +9369,7 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
           "startIndex": 370,
           "startLine": 15,
         },
-        "seq": 25,
+        "seq": 43,
         "type": "mutant-scored",
         "verdict": "survived",
       },
@@ -8369,14 +9377,14 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
     {
       "event": {
         "phase": "mutants",
-        "seq": 26,
+        "seq": 44,
         "type": "phase-left",
       },
     },
     {
       "event": {
         "phase": "teardown",
-        "seq": 27,
+        "seq": 45,
         "type": "phase-entered",
       },
     },
@@ -8394,13 +9402,13 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
     {
       "event": {
         "phase": "teardown",
-        "seq": 28,
+        "seq": 46,
         "type": "phase-left",
       },
     },
     {
       "event": {
-        "seq": 29,
+        "seq": 47,
         "tests": [
           {
             "batchIndex": 0,
@@ -8414,7 +9422,7 @@ exports[`C02-04 characterization 8: R194 rule 2b 1`] = `
     },
     {
       "event": {
-        "seq": 30,
+        "seq": 48,
         "type": "session-finished",
       },
     },
@@ -9844,6 +10852,17 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
       },
     },
     {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0001",
+        "procedureName": "IsOverBudget",
+        "seq": 15,
+        "type": "mutant-lane-started",
+      },
+    },
+    {
       "call": "activate",
       "id": "M0001",
       "tag": "primary",
@@ -9858,10 +10877,20 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0001",
+        "seq": 16,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "b894467d7ba4f0b2f83e032531268a0384aa74751d4ec3f8e6db4514d76fb2b7",
           "blockEndLine": 6,
@@ -9892,9 +10921,20 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
           "startIndex": 107,
           "startLine": 4,
         },
-        "seq": 15,
+        "seq": 17,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0002",
+        "procedureName": "IsOverBudget",
+        "seq": 18,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -9912,10 +10952,20 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0002",
+        "seq": 19,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "4004a181f8c0dc8bbe0c7c3051d719211b1ca22dadad08ae600b2df9f72fbe82",
           "blockEndLine": 6,
@@ -9942,9 +10992,20 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
           "startIndex": 121,
           "startLine": 5,
         },
-        "seq": 16,
+        "seq": 20,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0003",
+        "procedureName": "IsOverBudget",
+        "seq": 21,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -9962,10 +11023,20 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0003",
+        "seq": 22,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "82a8a37831dd57841652a34ad1f5567a0c073ca19774f619b2022729a64fb9dc",
           "blockEndLine": 6,
@@ -9992,9 +11063,20 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
           "startIndex": 126,
           "startLine": 5,
         },
-        "seq": 17,
+        "seq": 23,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0004",
+        "procedureName": "IsUnderBudget",
+        "seq": 24,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -10012,10 +11094,20 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0004",
+        "seq": 25,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "7e1eda20374f755671af0b4b422934c280ca0c487f0ea6289475cbfb3fcc3596",
           "blockEndLine": 11,
@@ -10046,9 +11138,20 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
           "startIndex": 229,
           "startLine": 9,
         },
-        "seq": 18,
+        "seq": 26,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0005",
+        "procedureName": "IsUnderBudget",
+        "seq": 27,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -10066,10 +11169,20 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0005",
+        "seq": 28,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "650357e7d6f68774520e84855ebe30b09c1085cbd72161c749a6e64c8a220891",
           "blockEndLine": 11,
@@ -10096,9 +11209,20 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
           "startIndex": 243,
           "startLine": 10,
         },
-        "seq": 19,
+        "seq": 29,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0006",
+        "procedureName": "IsUnderBudget",
+        "seq": 30,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -10116,10 +11240,20 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0006",
+        "seq": 31,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "5cfdb9522301830688a4995d6cad59294c6076c4e870b494f660a31a793a697e",
           "blockEndLine": 11,
@@ -10146,9 +11280,20 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
           "startIndex": 248,
           "startLine": 10,
         },
-        "seq": 20,
+        "seq": 32,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0007",
+        "procedureName": "IsEqualBudget",
+        "seq": 33,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -10166,10 +11311,20 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0007",
+        "seq": 34,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "f2cf7a4045e4632a92c773091c2ccf90963b401ce500b0f73377c029bdf0d9cc",
           "blockEndLine": 16,
@@ -10200,9 +11355,20 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
           "startIndex": 351,
           "startLine": 14,
         },
-        "seq": 21,
+        "seq": 35,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0008",
+        "procedureName": "IsEqualBudget",
+        "seq": 36,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -10220,10 +11386,20 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0008",
+        "seq": 37,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "8c23564ab258087abb6bc559ab30812b833d895924d7ade81140003dfb9eefb3",
           "blockEndLine": 16,
@@ -10250,9 +11426,20 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
           "startIndex": 365,
           "startLine": 15,
         },
-        "seq": 22,
+        "seq": 38,
         "type": "mutant-scored",
         "verdict": "survived",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
+        "codeunitName": "Sandbox Logic",
+        "lane": 0,
+        "mutantId": "M0009",
+        "procedureName": "IsEqualBudget",
+        "seq": 39,
+        "type": "mutant-lane-started",
       },
     },
     {
@@ -10270,10 +11457,20 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "lane": 0,
+        "mutantId": "M0009",
+        "seq": 40,
+        "type": "mutant-lane-finished",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "coveringTests": [
           "Sandbox Tests.OverBudgetDetected",
         ],
         "guardObserved": true,
+        "lane": 0,
         "mutant": {
           "astHash": "254c401be60253968afe1290d7a9a9ffafd2ca5ca7ca61b8a2d6829e134f7d47",
           "blockEndLine": 16,
@@ -10300,7 +11497,7 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
           "startIndex": 370,
           "startLine": 15,
         },
-        "seq": 23,
+        "seq": 41,
         "type": "mutant-scored",
         "verdict": "survived",
       },
@@ -10308,14 +11505,14 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
     {
       "event": {
         "phase": "mutants",
-        "seq": 24,
+        "seq": 42,
         "type": "phase-left",
       },
     },
     {
       "event": {
         "phase": "teardown",
-        "seq": 25,
+        "seq": 43,
         "type": "phase-entered",
       },
     },
@@ -10333,13 +11530,13 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
     {
       "event": {
         "phase": "teardown",
-        "seq": 26,
+        "seq": 44,
         "type": "phase-left",
       },
     },
     {
       "event": {
-        "seq": 27,
+        "seq": 45,
         "tests": [
           {
             "batchIndex": 0,
@@ -10353,7 +11550,7 @@ exports[`C02-04 characterization 13: baseline pre-dispatch retry 1`] = `
     },
     {
       "event": {
-        "seq": 28,
+        "seq": 46,
         "type": "session-finished",
       },
     },

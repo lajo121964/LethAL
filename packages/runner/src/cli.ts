@@ -3864,6 +3864,7 @@ export function v3SectionPassThrough(c: AlRunnerV3ConfigSection) {
     noClient: c.noClient, // R907
     memoryHeadroomGb: c.memoryHeadroomGb, // R948
     daemonMaxRssGb: c.daemonMaxRssGb, // R952
+    laneMinFreeGb: c.laneMinFreeGb,
     daemonMaxRequests: c.daemonMaxRequests, // R952
     ...(c.daemonStderrDir !== undefined ? { daemonStderrDir: c.daemonStderrDir } : {}), // PR-227
     ...(c.serveTimings ? { serveTimings: true } : {}), // PR-237

@@ -392,8 +392,9 @@ describe("closing", () => {
 });
 
 describe("the parallel gate: refusals and the memory hold", () => {
-  const mk = (transport: "one-shot" | "serve-entries") =>
+  const mk = (transport: "one-shot" | "serve-entries", extra: { laneMinFreeGb?: number } = {}) =>
     new AlRunnerV3Backend({
+      ...extra,
       alRunnerPath: "x",
       environmentChoice: { value: "saas", source: "config" },
       instrumentedDir: "/tmp/x",
@@ -469,8 +470,12 @@ describe("the parallel gate: refusals and the memory hold", () => {
     classGiB?: number | null;
     lethalGiB?: number;
     availGiB?: number;
+    laneMinFreeGb?: number;
   }) => {
-    const b = mk("serve-entries");
+    const b = mk(
+      "serve-entries",
+      o.laneMinFreeGb !== undefined ? { laneMinFreeGb: o.laneMinFreeGb } : {},
+    );
     const p = b as unknown as Priv;
     if (o.peakGiB !== undefined) p.peakReading = { bytes: o.peakGiB * G, source: "hwm" };
     p.union = new Set([1]);
@@ -640,6 +645,18 @@ describe("the parallel gate: refusals and the memory hold", () => {
       // and the unmeasured rule holds here too
       expect(gated({ availGiB: 90, ...cgroup }).b.laneMayStart(1)).toBe(false);
     }
+  });
+
+  test("laneMinFreeGb replaces the 10 GiB free-memory floor where no cgroup limit applies", () => {
+    // peak 4 GiB: 2 lanes = 8 GiB. Default floor 10 -> needs 18; a floor of 4 -> 12; a floor of 0 -> 8.
+    expect(gated({ peakGiB: 4, availGiB: 12 }).b.laneMayStart(1)).toBe(false); // default floor 10: 12 < 18
+    expect(gated({ peakGiB: 4, availGiB: 12, laneMinFreeGb: 4 }).b.laneMayStart(1)).toBe(true); // 12 >= 12
+    expect(gated({ peakGiB: 4, availGiB: 11.9, laneMinFreeGb: 4 }).b.laneMayStart(1)).toBe(false);
+    expect(gated({ peakGiB: 4, availGiB: 8, laneMinFreeGb: 0 }).b.laneMayStart(1)).toBe(true); // only the lanes' own peaks
+    expect(gated({ peakGiB: 4, availGiB: 7.9, laneMinFreeGb: 0 }).b.laneMayStart(1)).toBe(false);
+    const refused = gated({ peakGiB: 4, availGiB: 11, laneMinFreeGb: 4 });
+    expect(refused.b.laneMayStart(1)).toBe(false);
+    expect(refused.notices[0]).toContain("must cover 12.0 GB");
   });
 
   test("L1: LethAL's own process is charged up to 4 GiB, less its RSS, and never below zero", () => {

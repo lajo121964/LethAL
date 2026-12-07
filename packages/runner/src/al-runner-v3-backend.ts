@@ -103,6 +103,7 @@ import {
   readProcessRssBytes,
 } from "./al-runner-v3-baseline-check";
 import {
+  LANE_MIN_FREE_GB_DEFAULT,
   V3_DAEMON_MAX_RSS_GB_DEFAULT,
   V3_DOWNLOAD_DEMO_DATA_DEFAULT,
   V3_NO_CLIENT_DEFAULT,
@@ -1105,6 +1106,8 @@ export interface AlRunnerV3Config {
   readonly memoryHeadroomGb?: number;
   /** R952 (R948): recycle a serve daemon whose RSS passed this many GiB (`alRunnerV3.daemonMaxRssGb`); 0 = off. Absent: `V3_DAEMON_MAX_RSS_GB_DEFAULT`. */
   readonly daemonMaxRssGb?: number;
+  /** GiB of free host memory a new lane needs on top of the lanes' peaks where no cgroup limit applies (`alRunnerV3.laneMinFreeGb`). Absent: `LANE_MIN_FREE_GB_DEFAULT`. */
+  readonly laneMinFreeGb?: number;
   /** R952 (R948): recycle a serve daemon after this many requests (`alRunnerV3.daemonMaxRequests`); absent or 0 = off. */
   readonly daemonMaxRequests?: number;
   /** PR-227: `alRunnerV3.daemonStderrDir`: every serve daemon's full stderr, one file each. Absent: none written. */
@@ -2336,8 +2339,6 @@ export interface V3LaneView extends ExecutionBackend {
   ): Promise<CarryWalkResult | undefined>;
 }
 
-/** R766 (b): a lane beyond lane 0 starts only while this much memory is available (10 GB). */
-export const LANE_MIN_AVAILABLE_BYTES = 10 * 2 ** 30;
 /** R766 (b): one serve daemon peaks about 2.2 GB RSS on D1 (measured); 2.3 GB is budgeted per lane. */
 export const LANE_RSS_BYTES = 2.3 * 2 ** 30;
 /** PR-98: the cgroup reserve kept free, and LethAL's own process charged up to this (R988 measured 3.9 GiB). */
@@ -6973,7 +6974,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
    * process when the batch has one-shot codeunits. No reading yet: no lane above 0 ("unmeasured").
    * Where the cgroup names a limit: (used less our daemons' RssAnon) + charged lanes + LethAL's own 4 GiB
    * (less its RSS) must fit under memory.max less 4 GiB, and charged lanes + 4 GiB under the declared peak
-   * of the heavy-slot job (re-read each time). Elsewhere: charged lanes + 10 GB under `os.freemem()`.
+   * of the heavy-slot job (re-read each time). Elsewhere: charged lanes + `alRunnerV3.laneMinFreeGb` (default 10 GiB) under `os.freemem()`.
    * Limits (stated): the .NET sidecar is in neither term; R948's guard is the backstop between groups.
    */
   private decideLanes(charged: number): {
@@ -7007,7 +7008,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     const sample = (this.seams.memoryReader ?? (() => readCgroupMemory()))();
     if (sample === undefined || sample.maxBytes === undefined) {
       const avail = (this.seams.availableBytes ?? freemem)();
-      const need = charged * bpl + LANE_MIN_AVAILABLE_BYTES;
+      const need = charged * bpl + (this.cfg.laneMinFreeGb ?? LANE_MIN_FREE_GB_DEFAULT) * 2 ** 30;
       return verdict(
         need <= avail,
         "free memory",

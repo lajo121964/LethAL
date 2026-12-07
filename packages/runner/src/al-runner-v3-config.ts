@@ -16,6 +16,7 @@
  *     "isolation": "auto",                                    // R896; "auto" (default): per codeunit, "method" where the baseline passes strictly more tests so; R890: "test" or "method" force one mode; "bc": each codeunit under the isolation Business Central's runner would use (testIsolation "required")
  *     "memoryHeadroomGb": 4,                                  // R948; no new test call starts while the container uses more than its cgroup limit less this many GiB; the run then stops with its report. 0 = guard off
  *     "daemonMaxRssGb": 6,                                    // R952 (R948); a serve daemon whose RSS passed this many GiB is replaced by a fresh one before its next request. 0 = off
+ *     "laneMinFreeGb": 10,                                    // PR-98's free-memory lane floor where no cgroup limit applies (Windows); default 10; 0 = only the lanes' own peaks
  *     "daemonMaxRequests": 0,                                 // R952 (R948); a serve daemon is replaced after this many requests. 0 (default) = off
  *     "license": "<optional .bclicense file>",             // R956; passed as --license on every al-runner call that runs tests; its sha256 is in the fingerprint and the report
  *     "companies": "<optional>",                              // PR-282; passed as --companies on every al-runner call that runs tests (one-shot and serve), in al-runner's syntax: names, comma separated, the session company first, or `all` (needs test data). No default: absent passes nothing, and al-runner refuses "FindSet on the Company table" because it does not know the database's companies. In the fingerprint and the report.
@@ -98,6 +99,8 @@ export interface AlRunnerV3ConfigSection {
   readonly memoryHeadroomGb: number;
   /** R952 (R948): replace a serve daemon whose RSS passed this many GiB; 0 = off. Default `V3_DAEMON_MAX_RSS_GB_DEFAULT`. */
   readonly daemonMaxRssGb: number;
+  /** GiB of free host memory a new lane needs on top of the lanes' peaks, where no cgroup limit applies (Windows); 0 = only the peaks. Default `LANE_MIN_FREE_GB_DEFAULT`. */
+  readonly laneMinFreeGb: number;
   /** R952 (R948): replace a serve daemon after this many requests; 0 (default) = off. */
   readonly daemonMaxRequests: number;
   /** Fork: extra al-runner flags, passed to every `test` and `serve` call (e.g. `--allow-network`). */
@@ -166,6 +169,12 @@ export const V3_DOWNLOAD_DEMO_DATA_DEFAULT = true;
  */
 export const V3_DAEMON_MAX_RSS_GB_DEFAULT = 6;
 
+/**
+ * THE default of `alRunnerV3.laneMinFreeGb`: how many GiB of host memory must stay free, on top of the
+ * lanes' own peaks, before another lane starts. It applies only where no cgroup limit exists (Windows).
+ */
+export const LANE_MIN_FREE_GB_DEFAULT = 10;
+
 /** R907: THE default of `alRunnerV3.noClient`: off, so a run is as before. */
 export const V3_NO_CLIENT_DEFAULT = false;
 
@@ -181,6 +190,7 @@ const KEYS = [
   "recheckBudgetSeconds",
   "memoryHeadroomGb",
   "daemonMaxRssGb",
+  "laneMinFreeGb",
   "daemonMaxRequests",
   "license",
   "companies",
@@ -399,6 +409,16 @@ export function validateAlRunnerV3Config(
     );
   }
   if (
+    r.laneMinFreeGb !== undefined &&
+    (typeof r.laneMinFreeGb !== "number" ||
+      !Number.isFinite(r.laneMinFreeGb) ||
+      r.laneMinFreeGb < 0)
+  ) {
+    throw new Error(
+      `al-runner-v3-config-refused: "alRunnerV3.laneMinFreeGb" must be a number of GiB, 0 or more (0 keeps no free memory beyond the lanes' own peaks), got ${JSON.stringify(r.laneMinFreeGb)}.`,
+    );
+  }
+  if (
     r.daemonMaxRequests !== undefined &&
     (typeof r.daemonMaxRequests !== "number" ||
       !Number.isInteger(r.daemonMaxRequests) ||
@@ -444,6 +464,7 @@ export function validateAlRunnerV3Config(
     recheckBudgetSeconds: r.recheckBudgetSeconds ?? V3_RECHECK_BUDGET_SECONDS_DEFAULT,
     memoryHeadroomGb: r.memoryHeadroomGb ?? MEMORY_HEADROOM_GB_DEFAULT,
     daemonMaxRssGb: r.daemonMaxRssGb ?? V3_DAEMON_MAX_RSS_GB_DEFAULT,
+    laneMinFreeGb: r.laneMinFreeGb ?? LANE_MIN_FREE_GB_DEFAULT,
     daemonMaxRequests: r.daemonMaxRequests ?? 0,
     downloadDemoData: r.downloadDemoData ?? V3_DOWNLOAD_DEMO_DATA_DEFAULT,
     noClient: r.noClient ?? V3_NO_CLIENT_DEFAULT,

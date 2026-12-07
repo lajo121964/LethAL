@@ -1846,6 +1846,18 @@ describe("R885: demo data, on the one-shot path", () => {
       expect(() => v({ daemonMaxRequests: bad })).toThrow('"alRunnerV3.daemonMaxRequests" must be');
   });
 
+  test("laneMinFreeGb: default 10, 0 and 4 allowed, anything else refused by name", () => {
+    const base = { packagesDir: "/p", bcVersion: "28.0.1.2", path: "/x" };
+    const v = (extra: object) => validateAlRunnerV3Config({ ...base, ...extra }, () => true);
+    expect(v({}).laneMinFreeGb).toBe(10);
+    expect(v({ laneMinFreeGb: 0 }).laneMinFreeGb).toBe(0);
+    expect(v({ laneMinFreeGb: 4 }).laneMinFreeGb).toBe(4);
+    expect(v3SectionPassThrough(v({ laneMinFreeGb: 4 })).laneMinFreeGb).toBe(4);
+    expect(v3SectionPassThrough(v({ laneMinFreeGb: 0 })).laneMinFreeGb).toBe(0);
+    for (const bad of [-1, "4", null, Number.NaN, Number.POSITIVE_INFINITY])
+      expect(() => v({ laneMinFreeGb: bad })).toThrow('"alRunnerV3.laneMinFreeGb" must be');
+  });
+
   test("R952 readProcessRssBytes: VmRSS in kB as bytes; unreadable or without the line, undefined", () => {
     const status = "Name:\tal-runner\nVmPeak:\t 999 kB\nVmRSS:\t 2048 kB\nThreads:\t9\n";
     // bcmt Windows lanes: the platform is pinned so this /proc test also runs on Windows.

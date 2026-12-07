@@ -238,6 +238,7 @@ a daemon is reused, one whose resident memory passed the size, or that served th
 fresh daemon (close reason `recycle`, one warm-up each). Measured verdict-neutral with a recycle after every request. A
 daemon already over the size right after its warm-up is the project's working set: the size bound is then turned off for
 the session, said once as `al-runner-v3-daemon-recycle-off`.
+`"laneMinFreeGb"` (default 10, `0` = only the lanes' own peaks) is how many GiB of free host memory must stay free, on top of each lane's measured peak, before another lane starts; it applies only where no cgroup limit exists (Windows), so lower it on a small developer PC.
 `"daemonStderrDir"` (absent = off, PR-227) is for measurement runs: each serve daemon's FULL stderr is written to
 `<folder>/<utc>-lane<N>-pid<P>.stderr`, one file per daemon (LethAL itself keeps only a 64 KB tail in memory). It changes
 nothing else. Separately, the `serve-request-timed` events keep every `summary.timings` field LethAL does not name in

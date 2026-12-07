@@ -1,0 +1,177 @@
+name: Sync upstream
+
+# Fork-only workflow (lajo121964/LethAL). Merges SShadowS/LethAL master into this fork's master on
+# weekdays. It lands only when the merge has no conflicts AND this repo's own CI (ci.yml, upstream's
+# suite plus the fork's tests, at the merged commit) passes; master moves by fast-forward only.
+# Otherwise it touches nothing on master and opens (or updates) a pull request naming the
+# conflicting files or the failed CI run, so the fork's own changes are never overwritten.
+#
+# GITHUB_TOKEN cannot push a commit that changes .github/workflows/**. When upstream changes a
+# workflow, the push needs the SYNC_TOKEN secret: a fine-grained token for this repository only with
+# Contents, Pull requests and Workflows set to read and write. Without it such a day ends red with
+# a note in the job summary, and nothing else changes.
+on:
+  schedule:
+    - cron: "23 5 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/SShadowS/LethAL.git
+  SYNC_BRANCH: sync/upstream
+  INCOMING_BRANCH: sync/upstream-incoming
+
+jobs:
+  sync:
+    if: github.repository == 'lajo121964/LethAL'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: master
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Merge upstream master
+        id: merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "lethal-sync[bot]"
+          git config user.email "lethal-sync@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream master
+          up="$(git rev-parse upstream/master)"
+          echo "upstream=$up" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$up" HEAD; then
+            echo "state=up-to-date" >> "$GITHUB_OUTPUT"
+            echo "master already contains SShadowS/LethAL ${up:0:9}." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if git merge --no-edit -m "Merge upstream/master (SShadowS/LethAL ${up:0:9}) into the fork" "$up"; then
+            echo "state=merged" >> "$GITHUB_OUTPUT"
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          else
+            git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt"
+            git merge --abort
+            echo "state=conflict" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Conflicts - open a pull request and stop
+        if: steps.merge.outputs.state == 'conflict'
+        shell: bash
+        run: |
+          set -euo pipefail
+          up="${{ steps.merge.outputs.upstream }}"
+          if ! git push --force origin "$up:refs/heads/$INCOMING_BRANCH"; then
+            echo "Could not push upstream to $INCOMING_BRANCH (if upstream changed a workflow file, add the SYNC_TOKEN secret). Conflicting files:" >> "$GITHUB_STEP_SUMMARY"
+            cat "$RUNNER_TEMP/conflicts.txt" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          {
+            echo "SShadowS/LethAL master (${up:0:9}) does not merge cleanly into the fork's master."
+            echo
+            echo "Conflicting files:"
+            sed 's/^/- `/; s/$/`/' "$RUNNER_TEMP/conflicts.txt"
+            echo
+            echo "Resolve by merging \`$INCOMING_BRANCH\` into master on a branch, keeping both sides, and run CI. master was not changed."
+            echo
+            echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          } > "$RUNNER_TEMP/body.md"
+          cp "$RUNNER_TEMP/body.md" "$GITHUB_STEP_SUMMARY"
+          title="Sync upstream: conflicts with SShadowS/LethAL ${up:0:9}"
+          pr="$(gh pr list --head "$INCOMING_BRANCH" --base master --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --title "$title" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr create --head "$INCOMING_BRANCH" --base master --title "$title" --body-file "$RUNNER_TEMP/body.md"
+          fi
+          exit 1
+
+      - name: Push the merge to the sync branch
+        if: steps.merge.outputs.state == 'merged'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git push --force origin "HEAD:refs/heads/$SYNC_BRANCH" 2> "$RUNNER_TEMP/push.err"; then
+            cat "$RUNNER_TEMP/push.err"
+            if grep -qi "workflow" "$RUNNER_TEMP/push.err"; then
+              echo "Upstream changed a workflow file, and GITHUB_TOKEN may not push that. Add the SYNC_TOKEN secret (see the top of sync-upstream.yml) and re-run. master was not changed." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 1
+          fi
+
+      - name: Run CI on the merge and wait for it
+        id: ci
+        if: steps.merge.outputs.state == 'merged'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="${{ steps.merge.outputs.sha }}"
+          find_run() {
+            gh run list --workflow ci.yml --branch "$SYNC_BRANCH" --limit 20 \
+              --json databaseId,headSha --jq "[.[] | select(.headSha == \"$sha\")][0].databaseId // empty"
+          }
+          # A push made with SYNC_TOKEN starts ci.yml by itself; one made with GITHUB_TOKEN does not.
+          run=""
+          for _ in $(seq 1 6); do run="$(find_run)"; [ -n "$run" ] && break; sleep 10; done
+          if [ -z "$run" ]; then
+            gh workflow run ci.yml --ref "$SYNC_BRANCH"
+            for _ in $(seq 1 30); do sleep 10; run="$(find_run)"; [ -n "$run" ] && break; done
+          fi
+          [ -n "$run" ] || { echo "ci.yml did not start for $sha" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          url="${{ github.server_url }}/${{ github.repository }}/actions/runs/$run"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          if gh run watch "$run" --interval 60 --exit-status > /dev/null; then
+            echo "result=pass" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=fail" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: CI green - fast-forward master
+        if: steps.ci.outputs.result == 'pass'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="${{ steps.merge.outputs.sha }}"
+          git push origin "$sha:refs/heads/master"
+          echo "master fast-forwarded to ${sha:0:9} (SShadowS/LethAL ${{ steps.merge.outputs.upstream }}); CI: ${{ steps.ci.outputs.url }}" >> "$GITHUB_STEP_SUMMARY"
+          pr="$(gh pr list --head "$SYNC_BRANCH" --base master --state open --json number --jq '.[0].number // empty')"
+          [ -z "$pr" ] || gh pr close "$pr" --comment "Merged into master by the sync job (CI green: ${{ steps.ci.outputs.url }})."
+
+      - name: CI red - open a pull request and stop
+        if: steps.ci.outputs.result == 'fail'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="${{ steps.merge.outputs.sha }}"
+          up="${{ steps.merge.outputs.upstream }}"
+          {
+            echo "The merge of SShadowS/LethAL master (${up:0:9}) into the fork has no conflicts, but CI failed on it."
+            echo
+            echo "Failed CI run: ${{ steps.ci.outputs.url }}"
+            echo
+            echo "Fix it on \`$SYNC_BRANCH\` (or a branch from it) and merge this pull request; master was not changed."
+          } > "$RUNNER_TEMP/body.md"
+          cp "$RUNNER_TEMP/body.md" "$GITHUB_STEP_SUMMARY"
+          title="Sync upstream: CI failed on SShadowS/LethAL ${up:0:9}"
+          pr="$(gh pr list --head "$SYNC_BRANCH" --base master --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --title "$title" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr create --head "$SYNC_BRANCH" --base master --title "$title" --body-file "$RUNNER_TEMP/body.md"
+          fi
+          exit 1

@@ -1944,14 +1944,18 @@ describe("R885: demo data, on the one-shot path", () => {
 
   test("PR-98 readProcessRssAnonBytes: RssAnon, not VmRSS; unreadable or without the line, 0", () => {
     const status = "Name:\tal-runner\nVmRSS:\t 9000 kB\nRssAnon:\t 2048 kB\nRssFile:\t 6000 kB\n";
-    expect(readProcessRssAnonBytes(42, (p) => (p === "/proc/42/status" ? status : ""))).toBe(
-      2048 * 1024,
-    );
-    expect(readProcessRssAnonBytes(42, () => "Name:\tx\nVmRSS:\t 9000 kB\n")).toBe(0);
     expect(
-      readProcessRssAnonBytes(42, () => {
-        throw new Error("ENOENT");
-      }),
+      readProcessRssAnonBytes(42, (p) => (p === "/proc/42/status" ? status : ""), "linux"),
+    ).toBe(2048 * 1024);
+    expect(readProcessRssAnonBytes(42, () => "Name:\tx\nVmRSS:\t 9000 kB\n", "linux")).toBe(0);
+    expect(
+      readProcessRssAnonBytes(
+        42,
+        () => {
+          throw new Error("ENOENT");
+        },
+        "linux",
+      ),
     ).toBe(0);
   });
 

@@ -301,7 +301,11 @@ export function readProcessRssBytes(
 export function readProcessRssAnonBytes(
   pid: number,
   read: (path: string) => string = (p) => readFileSync(p, "utf8"),
+  platform: NodeJS.Platform = process.platform,
+  readWin32: (pid: number) => number | undefined = readWin32WorkingSetBytes,
 ): number {
+  // bcmt Windows lanes: no /proc on win32; the working set is the closest Windows measure to RssAnon.
+  if (platform === "win32") return readWin32(pid) ?? 0;
   try {
     const m = /^RssAnon:\s+(\d+)\s+kB$/m.exec(read(`/proc/${pid}/status`));
     return m?.[1] === undefined ? 0 : Number(m[1]) * 1024;

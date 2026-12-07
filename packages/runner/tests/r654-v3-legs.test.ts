@@ -557,7 +557,8 @@ describe("R654 S2 leg K: buildBackend from that section takes the CLI's defaults
           { alcRunnable: () => true },
           { selectorId: 79199, controlId: 79198, tableId: 79197 },
         );
-        if (!LINUX) {
+        // Fork: v3 runs on Linux and Windows (`refuseV3Platform`); only another platform refuses.
+        if (!LINUX && process.platform !== "win32") {
           await expect(build).rejects.toThrow(/al-runner-v3-(windows|platform)-unsupported/);
           return;
         }

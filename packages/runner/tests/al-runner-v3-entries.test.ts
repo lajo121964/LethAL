@@ -3051,7 +3051,7 @@ describe("L1 (build review r1): a deadline is deadline-exceeded, never a kill; p
 });
 
 describe("the CLI threads the option through (wiring)", () => {
-  // M9: v3 is refused off Linux, so the Windows CI job asserts that refusal instead.
+  // M9: v3 is refused off Linux and (fork) Windows; on another platform the test asserts that refusal instead.
   const LINUX = process.platform === "linux";
   const build = async (extra: Record<string, unknown>, alFiles: Record<string, string> = {}) => {
     const dir = await mkdtemp(join(tmpdir(), "lethal-v3e-cli-"));
@@ -3108,8 +3108,8 @@ describe("the CLI threads the option through (wiring)", () => {
     expect((await build({ transport: "serve-entries" })).inRunStopIsBudget).toBe(false);
   });
 
-  // R907: the capability the report reads. Off Linux the refusal above is already asserted.
-  test.skipIf(!LINUX)(
+  // R907: the capability the report reads. Off Linux and (fork) Windows the refusal above is already asserted.
+  test.skipIf(!LINUX && process.platform !== "win32")(
     "coverage turned off for a wrapper shape names the file in the capabilities",
     async () => {
       const unit = `codeunit 50604 "R907 Arms"\n{\n    procedure Hit()\n    begin\n    end;\n}\n`;

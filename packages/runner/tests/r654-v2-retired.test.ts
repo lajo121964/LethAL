@@ -38,8 +38,8 @@ describe("R654 F1: --backend al-runner is refused by name", () => {
   });
 
   test("al-runner-v3 and bcdev still parse; a typo is still unknown", () => {
-    // al-runner-v3 parses on Linux only (`refuseV3Platform`); elsewhere it is refused by its own name.
-    if (process.platform === "linux") {
+    // al-runner-v3 parses on Linux and (fork) Windows (`refuseV3Platform`); elsewhere it is refused by its own name.
+    if (process.platform === "linux" || process.platform === "win32") {
       expect(run("al-runner-v3")).toMatchObject({ mode: "run" });
       expect(dry("al-runner-v3")).toMatchObject({ mode: "dry-run" });
     } else {

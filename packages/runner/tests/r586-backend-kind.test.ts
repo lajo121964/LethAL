@@ -4,6 +4,7 @@
 // backend read as the .NET al-runner. A new read of `.authoritative`, or a compare / argument /
 // default / case arm on the backend name "al-runner", fails here until it is classified below.
 import { beforeAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -64,8 +65,21 @@ const CLASSIFIED: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   "confirm.ts": {
     'if (r.backend !== "al-runner-v3") throw new ConfirmInputNotV3Error(r.backend);': "v3",
     '(m) => m.finalVerdict === "survived" && m.measuredBy === "bcdev",': "confirmation-field",
+    // PR-381: a survivor still measured by v3 (the confirmation's own field).
+    '.filter((m) => m.measuredBy === "al-runner-v3" && SURVIVING_VERDICTS.has(m.finalVerdict))':
+      "confirmation-field",
     'if (m.measuredBy === "bcdev" && isKill(m.finalVerdict) && m.v3Verdict !== m.finalVerdict) {':
       "confirmation-field",
+  },
+  // PR-381, PR-387: the not-run field and caveat exist on al-runner-v3 and bcdev reports; each read names
+  // the backend(s) explicitly ("not recorded" for both; bcdev's own sentence and its omitted hint).
+  "explain.ts": {
+    '(report.backend === "al-runner-v3" || report.backend === "bcdev") &&': "v3-and-bcdev",
+  },
+  "not-run-survivors.ts": {
+    'return (r.backend === "al-runner-v3" || r.backend === "bcdev") &&': "v3-and-bcdev",
+    '...(coverageOff || r.backend === "bcdev"': "bcdev",
+    'scope.backend === "bcdev"': "bcdev",
   },
   "line-map.ts": {
     'case "bcdev":': "exhaustive-switch",
@@ -75,6 +89,8 @@ const CLASSIFIED: Readonly<Record<string, Readonly<Record<string, string>>>> = {
     'caps.kind === "al-runner-v3" ? { kind: "al-runner-v3" } : { kind: "bcdev" };': "v3",
     'if (caps.kind === "al-runner-v3" && workers > 1) {': "v3",
     'if (kind !== "al-runner-v3") return undefined;': "v3",
+    // PR-303: `LETHAL_V3_REACH_PRUNE=on` is refused by name on any backend but v3.
+    'if (backend.capabilities().kind !== "al-runner-v3") {': "v3",
   },
   "doctor.ts": { 'runCheck("al-runner-v3", async () => {': "check-name" },
   "store.ts": {
@@ -99,6 +115,8 @@ const CLASSIFIED: Readonly<Record<string, Readonly<Record<string, string>>>> = {
     "if (!r.authoritative) {": "report-field",
     'if (caps.kind === "al-runner-v3") {': "v3",
     '...(runnerBuild !== undefined && caps.kind === "al-runner-v3"': "v3",
+    // PR-381, PR-387: the field is written on al-runner-v3 and bcdev reports.
+    'input.caps.kind === "al-runner-v3" || isBcdev(input.caps.kind)': "v3-and-bcdev",
   },
   "cli.ts": {
     'if (raw !== "bcdev" && raw !== "al-runner-v3") {': "config",
@@ -472,6 +490,95 @@ describe("R586 C1: runSession keys on kind, not on authoritative", () => {
     });
   });
 
+  test("PR-282: companies go in the lending build, the fingerprint and the report; absent, none moves", async () => {
+    await inProject(async (root) => {
+      const store = new ResultsStore(":memory:");
+      const withCompanies = (companies: string) =>
+        Object.assign(withProbe(new V3KindStub([]), []), { companies });
+      const h8 = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 8);
+      const none = await v3Session(root, store, withProbe(new V3KindStub([]), []));
+      const a = await v3Session(root, store, withCompanies("CRONUS"));
+      await v3Session(root, store, withCompanies("CRONUS,Other"));
+      const [r1, r2, r3] = [store.getRun(1), store.getRun(2), store.getRun(3)];
+      expect(r1?.runnerBuild).not.toContain("companies-");
+      expect(r2?.runnerBuild).toBe(`${r1?.runnerBuild} companies-${h8("CRONUS")}`);
+      expect(r3?.runnerBuild).toBe(`${r1?.runnerBuild} companies-${h8("CRONUS,Other")}`);
+      expect(r2?.runnerBuild).not.toBe(r3?.runnerBuild);
+      expect(
+        new Set([r1?.configFingerprint, r2?.configFingerprint, r3?.configFingerprint]).size,
+      ).toBe(3);
+      expect(none.validity.executionContexts[0]).not.toHaveProperty("companies");
+      expect(a.validity.executionContexts[0]?.companies).toBe("CRONUS");
+    });
+  });
+
+  test("PR-297: refusedCutTail goes in the lending build, the fingerprint and the report; off, none moves", async () => {
+    await inProject(async (root) => {
+      const store = new ResultsStore(":memory:");
+      const none = await v3Session(root, store, withProbe(new V3KindStub([]), []));
+      const on = await v3Session(
+        root,
+        store,
+        Object.assign(withProbe(new V3KindStub([]), []), { refusedCutTail: true }),
+      );
+      const [r1, r2] = [store.getRun(1), store.getRun(2)];
+      expect(r1?.runnerBuild).not.toContain("refused-cut-tail");
+      expect(r2?.runnerBuild).toBe(`${r1?.runnerBuild} refused-cut-tail`);
+      // another fingerprint: a resume under the other value is refused
+      expect(r1?.configFingerprint).not.toBe(r2?.configFingerprint);
+      expect(none.validity.executionContexts[0]).not.toHaveProperty("refusedCutTail");
+      expect(on.validity.executionContexts[0]?.refusedCutTail).toBe(true);
+    });
+  });
+
+  // Red: drop `cutTailFlag` from resolveResume's calls (the search and the --resume-run check), or the key from
+  // `fingerprintWith`: the first resume then reads "another build" or finds nothing.
+  test("PR-347: a --resume across a change of refusedCutTail is refused by name, both ways, as last and by id; the same value resumes", async () => {
+    for (const [first, second] of [
+      [true, false],
+      [false, true],
+    ] as const) {
+      await inProject(async (root) => {
+        const store = new ResultsStore(":memory:");
+        const mk = (tail: boolean) =>
+          Object.assign(withProbe(new V3KindStub([]), []), { refusedCutTail: tail });
+        await v3Session(root, store, mk(first));
+        store.db.run("UPDATE runs SET finished_at = NULL WHERE id = 1");
+        for (const resume of ["last", 1] as const) {
+          const refused = await v3Session(root, store, mk(second), { resume }).catch(
+            (e: unknown) => e,
+          );
+          expect(String(refused)).toContain("refused-cut-tail-resume-refused");
+          expect(String(refused)).toContain(`"refusedCutTail": ${first}`);
+          expect(String(refused)).toContain(
+            `was recorded with alRunnerV3.refusedCutTail ${first ? "on" : "off"}, and this session has it ${second ? "on" : "off"}.`,
+          );
+          expect(String(refused)).not.toContain("the default");
+        }
+        const resumed = await v3Session(root, store, mk(first), { resume: 1 });
+        expect(resumed.resumedFrom?.runId).toBe(1);
+      });
+    }
+  });
+
+  test("PR-256: stopGroups goes in the lending build, the fingerprint and the report; off, none moves", async () => {
+    await inProject(async (root) => {
+      const store = new ResultsStore(":memory:");
+      const none = await v3Session(root, store, withProbe(new V3KindStub([]), []));
+      const on = await v3Session(
+        root,
+        store,
+        Object.assign(withProbe(new V3KindStub([]), []), { stopGroups: true }),
+      );
+      const [r1, r2] = [store.getRun(1), store.getRun(2)];
+      expect(r1?.runnerBuild).not.toContain("stop-groups");
+      expect(r2?.runnerBuild).toBe(`${r1?.runnerBuild} stop-groups`);
+      expect(r1?.configFingerprint).not.toBe(r2?.configFingerprint);
+      expect(none.validity.executionContexts[0]).not.toHaveProperty("stopGroups");
+      expect(on.validity.executionContexts[0]?.stopGroups).toBe(true);
+    });
+  });
+
   test("R938: the environment goes in the build, the fingerprint and the report; a resume under another one is refused", async () => {
     await inProject(async (root) => {
       const store = new ResultsStore(":memory:");
@@ -579,6 +686,54 @@ describe("R586 C1: runSession keys on kind, not on authoritative", () => {
     });
   });
 
+  test("PR-297: the other-environment refusal still names the environment with a refused-cut-tail tag (before isolation-auto); the flag off or on is another build", async () => {
+    await inProject(async (root) => {
+      const store = new ResultsStore(":memory:");
+      const mk = (value: "saas" | "onprem", tail: boolean) =>
+        Object.assign(withProbe(new V3KindStub([]), []), {
+          environmentChoice: { value, source: "config" as const },
+          companies: "A",
+          isolationAuto: true,
+          ...(tail ? { refusedCutTail: true } : {}),
+        });
+      await v3Session(root, store, mk("onprem", true));
+      expect(store.getRun(1)?.runnerBuild).toMatch(
+        / environment-onprem companies-[0-9a-f]{8} refused-cut-tail isolation-auto$/,
+      );
+      store.db.run("UPDATE runs SET finished_at = NULL WHERE id = 1");
+      const other = await v3Session(root, store, mk("saas", true), { resume: "last" }).catch(
+        (e: unknown) => e,
+      );
+      expect(String(other)).toContain("recorded under environment onprem");
+      const unrelated = await v3Session(root, store, mk("saas", false), {
+        resume: "last",
+      }).catch((e: unknown) => e);
+      expect(String(unrelated)).not.toContain("recorded under environment");
+    });
+  });
+
+  test("PR-282: the other-environment refusal still names the environment with a companies tag; another list does not", async () => {
+    await inProject(async (root) => {
+      const store = new ResultsStore(":memory:");
+      const withEnv = (value: "saas" | "onprem", companies: string) =>
+        Object.assign(withProbe(new V3KindStub([]), []), {
+          environmentChoice: { value, source: "config" as const },
+          companies,
+        });
+      await v3Session(root, store, withEnv("onprem", "A"));
+      expect(store.getRun(1)?.runnerBuild).toContain(" environment-onprem companies-");
+      store.db.run("UPDATE runs SET finished_at = NULL WHERE id = 1");
+      const other = await v3Session(root, store, withEnv("saas", "A"), {
+        resume: "last",
+      }).catch((e: unknown) => e);
+      expect(String(other)).toContain("recorded under environment onprem");
+      const unrelated = await v3Session(root, store, withEnv("saas", "B"), {
+        resume: "last",
+      }).catch((e: unknown) => e);
+      expect(String(unrelated)).not.toContain("recorded under environment");
+    });
+  });
+
   test("R948: the baseline-daemon tag keeps the other-environment refusal naming the other run, with and without license and isolation-auto", async () => {
     for (const [daemon, license, auto] of [
       [false, false, false],
@@ -629,6 +784,46 @@ describe("R586 C1: runSession keys on kind, not on authoritative", () => {
       );
       expect(b?.runnerBuild).toBe(`${a?.runnerBuild} isolation-method`);
       expect(b?.configFingerprint).not.toBe(a?.configFingerprint);
+    });
+  });
+
+  test("isolation bc goes in the lending build (before the environment tag) and the fingerprint, apart from test", async () => {
+    await inProject(async (root) => {
+      const store = new ResultsStore(":memory:");
+      const withEnv = (bc: boolean) =>
+        Object.assign(withProbe(new V3KindStub([]), []), {
+          environmentChoice: { value: "onprem" as const, source: "config" as const },
+          ...(bc ? { bcIsolation: true } : {}),
+        });
+      await v3Session(root, store, withEnv(false));
+      await v3Session(root, store, withEnv(true));
+      const [a, b] = [store.getRun(1), store.getRun(2)];
+      expect(a?.runnerBuild).not.toContain("isolation-bc");
+      expect(b?.runnerBuild).toContain(" isolation-bc environment-onprem");
+      expect((b?.runnerBuild ?? "").replace(" isolation-bc", "")).toBe(a?.runnerBuild ?? "");
+      expect(b?.configFingerprint).not.toBe(a?.configFingerprint);
+    });
+  });
+
+  test("an unfinished bc run is not lent to a test session on the same build, nor the other way round", async () => {
+    await inProject(async (root) => {
+      const store = new ResultsStore(":memory:");
+      const mk = (bc: boolean, env: "saas" | "onprem") =>
+        Object.assign(withProbe(new V3KindStub([]), []), {
+          environmentChoice: { value: env, source: "config" as const },
+          ...(bc ? { bcIsolation: true } : {}),
+        });
+      await v3Session(root, store, mk(true, "onprem"));
+      store.db.run("UPDATE runs SET finished_at = NULL WHERE id = 1");
+      // The environment differs: the refusal names the run only for a same-mode session, so a test session is not matched.
+      const testSession = await v3Session(root, store, mk(false, "saas"), {
+        resume: "last",
+      }).catch((e: unknown) => e);
+      expect(String(testSession)).not.toContain("recorded under environment");
+      const bcSession = await v3Session(root, store, mk(true, "saas"), { resume: "last" }).catch(
+        (e: unknown) => e,
+      );
+      expect(String(bcSession)).toContain("recorded under environment onprem");
     });
   });
 

@@ -13,6 +13,7 @@
  */
 import type { MutantManifestEntry } from "@lethal/schemata";
 import type { TestOutcome } from "./backend";
+import { monoNow } from "./clock";
 import type { RunEvent, RunEventInput } from "./events";
 import { type IsolatedRecheck, withheldKillOf } from "./report";
 
@@ -58,6 +59,15 @@ export interface NestedRecheckResult {
   readonly baseline: readonly { readonly name: string; readonly outcome: TestOutcome }[];
   readonly baselineElapsedMs: number;
   readonly identity: RecheckIdentity;
+  /** PR-370 (R1189): the nested session's `phase-left` events in order, for the `recheck` phase's detail. */
+  readonly phases?: readonly { readonly phase: string; readonly elapsedMs: number }[];
+}
+
+/** PR-370: the nested session's split, for `phase-left` `recheck`'s detail: "nested: generate 12.0 s, ...". */
+export function nestedSplit(
+  phases: readonly { readonly phase: string; readonly elapsedMs: number }[],
+): string {
+  return `nested: ${phases.map((p) => `${p.phase} ${(p.elapsedMs / 1000).toFixed(1)} s`).join(", ")}`;
 }
 
 export interface RecheckRequest {
@@ -65,6 +75,10 @@ export interface RecheckRequest {
   /** The targets' covering tests, `Codeunit.Method`, each once. The nested baseline is exactly these. */
   readonly tests: readonly string[];
   readonly budgetSeconds: number;
+  /** PR-277: aborted by a SECOND SIGTERM or SIGINT: the runner closes its daemons and the run is abandoned. */
+  readonly signal?: AbortSignal;
+  /** PR-277: aborted by the FIRST signal: the runner spends the nested budget, so the nested session stops gracefully. */
+  readonly stop?: AbortSignal;
 }
 
 /** Runs the nested session: method isolation, fresh serve daemons, the pinned config. */
@@ -257,16 +271,63 @@ export function mainBaselineOf(events: readonly RunEvent[]): Map<string, boolean
   return m;
 }
 
+/**
+ * PR-225 (R1142, option A): the recheck baseline's tests. For each target, its candidate killers: the covering tests
+ * whose main-pass outcome under that mutant was not `pass` (a withheld kill stores its distrusted failure as `error`).
+ * Then every main-baseline test of those candidates' codeunits, because rule (e) reads the killer's whole codeunit.
+ *
+ * A killer outside this set has no recheck-baseline row, so rule (c) keeps the row `error` (unmeasured, never a kill).
+ * On y3 this was 497 tests instead of 1,161, about 20 minutes less per DO run; 12 of 409 recovered rows stayed `error`
+ * (spec docs/superpowers/specs/2026-11-19-pr225-r1142-recheck-set.md).
+ */
+export function recheckTestSetOf(
+  targets: readonly RecheckTarget[],
+  notPassOf: (t: RecheckTarget) => readonly string[],
+  mainBaseline: ReadonlyMap<string, boolean>,
+): Set<string> {
+  const candidates = new Set<string>();
+  for (const t of targets) {
+    const covering = new Set(t.coveringTests);
+    for (const n of notPassOf(t)) if (covering.has(n)) candidates.add(n);
+  }
+  const codeunits = new Set([...candidates].map(codeunitOfQualified));
+  return new Set([
+    ...candidates,
+    ...[...mainBaseline.keys()].filter((n) => codeunits.has(codeunitOfQualified(n))),
+  ]);
+}
+
+/**
+ * PR-225, the owner's ruling (the report names these rows): what a kept row's note adds when the recheck set left out
+ * some of the row's covering tests. The nested run executes only the set, so those tests were not run here: they passed
+ * under the mutant in the main pass, or the main pass never reached them. Either way they are unmeasured, never a kill.
+ */
+export function leftOutNote(ran: number, covering: number): string {
+  return `the recheck ran ${ran} of its ${covering} covering tests; the others passed under the mutant in the main pass or were not reached there, so they are unmeasured here (R1142)`;
+}
+
 export interface RecheckDeps {
   /** The session's events so far (`mutant-scored`, `baseline-batch-finished`). */
   readonly events: readonly RunEvent[];
+  /**
+   * PR-225: each target's covering tests whose main-pass outcome under the mutant was not `pass`, read from the
+   * session's store. Required: a missing lookup must never fall back to the whole covering set silently.
+   */
+  readonly notPassOf: (t: RecheckTarget) => readonly string[];
   readonly emit: (e: RunEventInput) => void;
   readonly main: RecheckIdentity;
   readonly budgetSeconds: number;
   readonly runner: RecheckRunner;
+  /** PR-277: what stopped the session (`stopNameOf`), when something did: the recheck then does not start. */
+  readonly stopped?: string;
+  /** PR-277: aborted by a SECOND SIGTERM or SIGINT: the recheck is abandoned at once and its rows stay error. */
+  readonly abort?: AbortSignal;
+  /** PR-277: aborted by the FIRST signal: the nested session stops gracefully; its rows still stay error. */
+  readonly stopSignal?: AbortSignal;
   /** The backend's own facts, read after `decideTransport`. */
   readonly backend: {
     readonly methodIsolation?: boolean;
+    readonly bcIsolation?: boolean;
     readonly serveEntries?: boolean;
     readonly closeDaemons?: () => Promise<void>;
   };
@@ -292,6 +353,27 @@ export function shouldRunRecheck(a: {
 /** The word the skip warning carries. */
 export const RECHECK_SKIPPED_CODE = "withheld-recheck-skipped";
 export const RECHECK_FAILED_CODE = "withheld-recheck-failed";
+/** PR-277 (R1158): the session stopped, so the recheck did not start. */
+export const RECHECK_SKIPPED_STOPPED_CODE = "al-runner-v3-recheck-skipped-stopped";
+
+/** PR-277: read through a call, so a signal that fires between two reads is seen (no narrowing). */
+function fired(s: AbortSignal | undefined): boolean {
+  return s?.aborted === true;
+}
+
+/** PR-277: what stopped a session, for the skip warning; `undefined` when nothing did. */
+export function stopNameOf(b: {
+  readonly reached?: unknown;
+  readonly signalled: boolean;
+  readonly memory?: unknown;
+  readonly churn?: unknown;
+}): string | undefined {
+  if (b.memory !== undefined) return "the memory guard (R948)";
+  if (b.signalled) return "a SIGTERM or SIGINT (R955)";
+  if (b.churn !== undefined) return "the daemon-churn guard (PR-250)";
+  if (b.reached !== undefined) return "the --time-budget (R912)";
+  return undefined;
+}
 
 /**
  * Runs the recheck once, as its own step. Emits `recheck-baseline-finished` and one `mutant-rechecked` per
@@ -301,6 +383,17 @@ export const RECHECK_FAILED_CODE = "withheld-recheck-failed";
 export async function runWithheldRecheck(d: RecheckDeps): Promise<RecheckSummary> {
   const targets = recheckTargetsOf(d.events);
   if (targets.length === 0) return { targets: 0, recovered: 0 };
+  // PR-277 (R1158): a stopped session ends at once. The recheck cannot fill in what the stop left out, and the user
+  // (or a guard) asked the run to end; its withheld kills stay error, as with the recheck off.
+  const skipStopped = (by: string): RecheckSummary => {
+    d.emit({
+      type: "warning",
+      code: RECHECK_SKIPPED_STOPPED_CODE,
+      message: `[lethal] ${RECHECK_SKIPPED_STOPPED_CODE}: the session was stopped by ${by}, so the withheld-kill recheck did not start; ${targets.length} withheld kill(s) stay error (PR-277).`,
+    });
+    return { targets: targets.length, recovered: 0, skipped: `stopped by ${by}` };
+  };
+  if (d.stopped !== undefined) return skipStopped(d.stopped);
   const skip = (why: string): RecheckSummary => {
     d.emit({
       type: "warning",
@@ -310,27 +403,84 @@ export async function runWithheldRecheck(d: RecheckDeps): Promise<RecheckSummary
     return { targets: targets.length, recovered: 0, skipped: why };
   };
   if (d.backend.methodIsolation === true) return skip('isolation is already "method"');
+  if (d.backend.bcIsolation === true) {
+    return skip(
+      'isolation is "bc": a test alone under codeunit isolation is not how Business Central runs it',
+    );
+  }
   if (d.backend.serveEntries !== true) return skip("the transport is not serve-entries");
   const mainBaseline = mainBaselineOf(d.events);
   // A session with no baseline results at all: nothing proves what passed, so (e) could recover nothing.
   // (A reused snapshot still emits baseline-batch-finished, so reuse alone never lands here.)
   if (mainBaseline.size === 0) return skip("the main pass has no baseline results at all");
-  // The covering tests, plus every main-baseline test of a codeunit that holds one (rule (e) judges the whole codeunit).
-  const covering = new Set(targets.flatMap((t) => t.coveringTests));
-  const codeunits = new Set([...covering].map(codeunitOfQualified));
-  const tests = [
-    ...new Set([
-      ...covering,
-      ...[...mainBaseline.keys()].filter((n) => codeunits.has(codeunitOfQualified(n))),
-    ]),
-  ].sort();
+  // PR-225: only the candidate killers and every main-baseline test of their codeunits (rule (e) reads the codeunit).
+  const testSet = recheckTestSetOf(targets, d.notPassOf, mainBaseline);
+  if (testSet.size === 0)
+    return skip("no withheld kill has a covering test that did not pass under its mutant");
+  const tests = [...testSet].sort();
+  // PR-370 (R1189): the recheck is a phase of its own, entered here (every skip above emits none) and left exactly once
+  // on every path below, so "teardown left" is never read as the end of the run.
+  const startedMs = monoNow();
+  d.emit({
+    type: "phase-entered",
+    phase: "recheck",
+    detail: `${targets.length} withheld kill(s), ${tests.length} test(s): a nested session (its own daemons, baseline and mutant phase)`,
+  });
+  // Once only: a throw inside an emit after `left()` reaches the catch, which calls it again.
+  let hasLeft = false;
+  const left = (phases?: NestedRecheckResult["phases"]) => {
+    if (hasLeft) return;
+    hasLeft = true;
+    d.emit({
+      type: "phase-left",
+      phase: "recheck",
+      elapsedMs: monoNow() - startedMs,
+      ...(phases !== undefined && phases.length > 0 ? { detail: nestedSplit(phases) } : {}),
+    });
+  };
   let result: NestedRecheckResult;
   try {
     // The main session's daemons would otherwise stay alive beside the nested session's.
     await d.backend.closeDaemons?.();
-    result = await d.runner({ targets, tests, budgetSeconds: d.budgetSeconds });
+    // PR-277: a signal during that close: no nested backend is built.
+    if (fired(d.stopSignal) || fired(d.abort)) {
+      left();
+      return skipStopped("a SIGTERM or SIGINT (R955)");
+    }
+    const abort = d.abort;
+    const run = d.runner({
+      targets,
+      tests,
+      budgetSeconds: d.budgetSeconds,
+      ...(abort !== undefined ? { signal: abort } : {}),
+      ...(d.stopSignal !== undefined ? { stop: d.stopSignal } : {}),
+    });
+    // PR-277: a second signal abandons the nested run at once (the runner closes its daemons); never wait on it.
+    result =
+      abort === undefined
+        ? await run
+        : await Promise.race([
+            run,
+            new Promise<never>((_, reject) => {
+              const stop = () => reject(new Error("a SIGTERM or SIGINT arrived during it"));
+              if (abort.aborted) stop();
+              else abort.addEventListener("abort", stop, { once: true });
+            }),
+          ]);
   } catch (err) {
+    left();
     const why = err instanceof Error ? err.message : String(err);
+    d.emit({
+      type: "warning",
+      code: RECHECK_FAILED_CODE,
+      message: `[lethal] the withheld-kill recheck failed (${why}); ${targets.length} withheld kill(s) stay error (PR-144).`,
+    });
+    return { targets: targets.length, recovered: 0, skipped: `failed: ${why}` };
+  }
+  // PR-277: a nested run a signal stopped part-way did not finish normally: nothing in it recovers a row.
+  if (fired(d.stopSignal)) {
+    left(result.phases);
+    const why = "a SIGTERM or SIGINT stopped it";
     d.emit({
       type: "warning",
       code: RECHECK_FAILED_CODE,
@@ -372,17 +522,34 @@ export async function runWithheldRecheck(d: RecheckDeps): Promise<RecheckSummary
     });
     const durationMs = row?.durationMs ?? 0;
     if (decision.kind === "kept") {
+      const ran = target.coveringTests.filter((n) => testSet.has(n)).length;
+      // The note keeps its closing bracket last; the left-out count goes inside it.
+      const keptNote =
+        ran < target.coveringTests.length
+          ? `${decision.note.slice(0, -1)}; ${leftOutNote(ran, target.coveringTests.length)}]`
+          : decision.note;
       d.emit({
         type: "mutant-rechecked",
         mutant: target.mutant,
         batchIndex: target.batchIndex,
         durationMs,
-        keptNote: decision.note,
+        keptNote,
       });
       continue;
     }
     recovered += 1;
     const r = decision.row;
+    // PR-322 (R1167): the recheck row lists every test the whole-codeunit recheck RAN, green or not. The recovered row
+    // keeps the mutant's own covering set (what its `coverageAttribution` describes), plus the killer when that set
+    // lacks it: the reproduced kill proves the killer reached the code, and the kill credit looks it up there. Rule
+    // (c) names the killer on every recovered row. Named limit: a covering test of ANOTHER codeunit with the killer's
+    // method name makes report-fold's bare-name credit ambiguous (counted in `ambiguousKills`, no verdict effect); on
+    // DO c2 that was 0 of 349 recoveries, as with the old list.
+    const killer = qualifiedKillerOf(r);
+    const coveringTests =
+      killer !== undefined && !target.coveringTests.includes(killer)
+        ? [...target.coveringTests, killer]
+        : target.coveringTests;
     d.emit({
       type: "mutant-rechecked",
       mutant: target.mutant,
@@ -393,10 +560,11 @@ export async function runWithheldRecheck(d: RecheckDeps): Promise<RecheckSummary
         ...(r.killingTestFailure !== undefined ? { killingTestFailure: r.killingTestFailure } : {}),
         ...(r.killPosition !== undefined ? { killPosition: r.killPosition } : {}),
         ...(r.reproducedFailure !== undefined ? { reproducedFailure: r.reproducedFailure } : {}),
-        coveringTests: r.coveringTests,
+        coveringTests,
         isolatedRecheck: decision.isolatedRecheck,
       },
     });
   }
+  left(result.phases);
   return { targets: targets.length, recovered };
 }

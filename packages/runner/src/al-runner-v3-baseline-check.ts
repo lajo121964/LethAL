@@ -10,6 +10,7 @@
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import type { V3CoverageRead } from "./al-runner-v3-sleep";
+import { readWin32WorkingSetBytes } from "./win32-process-memory";
 
 /** One call's answer, as far as the comparison reads it (a `V3Row` subset, so no import cycle). */
 export interface ComparableRow {
@@ -216,10 +217,13 @@ export interface MemorySample {
 export const MEMORY_HEADROOM_GB_DEFAULT = 4;
 
 /**
- * The container's memory as cgroup v2 reports it: `memory.current` minus `inactive_file` (the page
- * cache the kernel gives back before it kills anything, which is what `docker stats` subtracts too)
- * against `memory.max`. `undefined` when no cgroup v2 file can be read, so the caller says the guard
- * is off, by name. `read` is injectable: tests never read the real `/sys`.
+ * The container's memory as cgroup v2 reports it, against `memory.max`: `memory.current` minus the reclaimable file
+ * cache, `file − shmem` (PR-323, R1172). `memory.stat`'s `file` holds all page cache, active and inactive, AND
+ * `shmem` (tmpfs), which cannot be dropped without swap, so shmem stays counted as used. The old rule subtracted only
+ * `inactive_file`, so idle ACTIVE cache (5.1 GiB measured) refused jobs that fit. No readable `file` line: nothing is
+ * subtracted (never an under-count). `undefined` when `memory.current` cannot be read, so the caller says the guard is
+ * off, by name. The ONE reader for heavy-slot admission, its guard, the v3 lane memory guard (R948) and, through
+ * `scripts/cgroup-used.ts`, run-script watchdogs. `read` is injectable: tests never read the real `/sys`.
  */
 export function readCgroupMemory(
   read: (path: string) => string = (p) => readFileSync(p, "utf8"),
@@ -235,16 +239,21 @@ export function readCgroupMemory(
   };
   const current = num("memory.current");
   if (current === undefined) return undefined;
-  let inactive = 0;
+  let reclaimable = 0;
   try {
-    const m = /^inactive_file (\d+)$/m.exec(read(`${dir}/memory.stat`));
-    inactive = m?.[1] === undefined ? 0 : Number(m[1]);
+    const stat = read(`${dir}/memory.stat`);
+    const field = (k: string): number | undefined => {
+      const m = new RegExp(`^${k} (\\d+)$`, "m").exec(stat);
+      return m?.[1] === undefined ? undefined : Number(m[1]);
+    };
+    const file = field("file");
+    if (file !== undefined) reclaimable = Math.max(0, file - (field("shmem") ?? 0));
   } catch {
-    inactive = 0;
+    reclaimable = 0;
   }
   const max = num("memory.max"); // "max" is not a number: no limit
   return {
-    usedBytes: Math.max(0, current - inactive),
+    usedBytes: Math.max(0, current - reclaimable),
     ...(max !== undefined ? { maxBytes: max } : {}),
     source: `${dir}/memory.max`,
   };
@@ -267,11 +276,16 @@ export function durationCouldMoveBudget(
 /**
  * R952 (R948): a process's resident memory in bytes (`VmRSS` of `/proc/<pid>/status`), or undefined
  * when it cannot be read (no /proc, a dead pid). `read` is injectable: tests never read `/proc`.
+ * bcmt Windows lanes: on `win32` there is no /proc, so the working set is read through kernel32
+ * (`readWin32WorkingSetBytes`); `platform` and `readWin32` are injectable so Linux never loads that binding.
  */
 export function readProcessRssBytes(
   pid: number,
   read: (path: string) => string = (p) => readFileSync(p, "utf8"),
+  platform: NodeJS.Platform = process.platform,
+  readWin32: (pid: number) => number | undefined = readWin32WorkingSetBytes,
 ): number | undefined {
+  if (platform === "win32") return readWin32(pid);
   try {
     const m = /^VmRSS:\s+(\d+)\s+kB$/m.exec(read(`/proc/${pid}/status`));
     return m?.[1] === undefined ? undefined : Number(m[1]) * 1024;

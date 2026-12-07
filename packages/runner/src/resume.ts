@@ -388,6 +388,14 @@ export interface SessionFingerprintInput {
    * mutants the run deployed at all.
    */
   readonly operators?: readonly string[];
+  /**
+   * PR-209: `2` on a run with no operator narrowing at all: its default set holds `condition-true`
+   * and `blank-argument`, which an older default run did not. An older store (no marker) therefore
+   * cannot be resumed by it, and says so by name. `--profile slim` runs the OLD set and omits both
+   * this marker and `operators`, so it keeps the old digest and resumes (and compares with) every
+   * older store. Only when set, so no other digest moves.
+   */
+  readonly defaultOperators?: 2;
   readonly lines?: readonly LineRange[];
   readonly testsOnly?: readonly string[];
   /** R745: the discovered `Codeunit.Method` names `--exclude-test` left out. In the digest only
@@ -444,10 +452,28 @@ export interface SessionFingerprintInput {
    * the run and compared at the resumed baseline). Only when on, so no other digest moves.
    */
   readonly isolationAuto?: true;
+  /**
+   * `alRunnerV3.isolation: "bc"`, the SETTING: its verdicts come from grouped calls under required
+   * isolation, so a "bc" run and a "test" run must not share a digest. Only when on, so no other digest moves.
+   */
+  readonly isolationBc?: true;
   /** R938: `--environment` al-runner v3 ran under. Only when stated, so no other digest moves. */
   readonly v3Environment?: "saas" | "onprem";
   /** R956: sha256 of `alRunnerV3.license`'s file: another license can give another verdict. Only when set, so no other digest moves. */
   readonly v3License?: string;
+  /** PR-282: `alRunnerV3.companies`: another company list can give another verdict. Only when set, so no other digest moves. */
+  readonly v3Companies?: string;
+  /** PR-297: `alRunnerV3.refusedCutTail` is on: a green test after a baseline-refusal cut can be measured alone. Only when on, so no other digest moves. */
+  readonly v3RefusedCutTail?: true;
+  /** PR-256: `alRunnerV3.stopGroups` is on: mutant requests carry per-entry stop groups. Only when on, so no other digest moves. */
+  readonly v3StopGroups?: true;
+  /** PR-303: `LETHAL_V3_REACH_PRUNE=on`: test codeunits that cannot reach a mutant's site are left out. Only when on, so no other digest moves. */
+  readonly v3ReachPrune?: true;
+  /**
+   * PR-340: `LETHAL_V3_CARRY_WALK=off` on al-runner-v3 (the walk is ON by default). Only when OFF, so every
+   * walk-on (default) digest is the one a run recorded before the knob existed.
+   */
+  readonly v3CarryWalkOff?: true;
   readonly selectorIds: {
     readonly selectorId: number;
     readonly controlId: number;
@@ -498,6 +524,8 @@ export function sessionFingerprint(input: SessionFingerprintInput): string {
     // holding a half-finished 12-hour run would stop resuming the moment this build shipped. A
     // conditional key is deterministic (same position whenever present) and costs nothing.
     ...(input.operators !== undefined ? { operators: [...input.operators].sort() } : {}),
+    // PR-209: conditional for the same reason `operators` is.
+    ...(input.defaultOperators !== undefined ? { defaultOperators: input.defaultOperators } : {}),
     // R228: conditional for the same reason `operators` is.
     ...(input.exclude !== undefined && input.exclude.length > 0
       ? { exclude: [...input.exclude].sort() }
@@ -533,8 +561,14 @@ export function sessionFingerprint(input: SessionFingerprintInput): string {
     ...(input.noClient === true ? { noClient: true } : {}),
     ...(input.methodIsolation === true ? { methodIsolation: true } : {}),
     ...(input.isolationAuto === true ? { isolation: "auto" } : {}),
+    ...(input.isolationBc === true ? { isolation: "bc" } : {}),
     ...(input.v3Environment !== undefined ? { v3Environment: input.v3Environment } : {}),
     ...(input.v3License !== undefined ? { v3License: input.v3License } : {}),
+    ...(input.v3Companies !== undefined ? { v3Companies: input.v3Companies } : {}), // PR-282
+    ...(input.v3RefusedCutTail === true ? { v3RefusedCutTail: true } : {}), // PR-297
+    ...(input.v3StopGroups === true ? { v3StopGroups: true } : {}), // PR-256
+    ...(input.v3ReachPrune === true ? { v3ReachPrune: true } : {}), // PR-303
+    ...(input.v3CarryWalkOff === true ? { v3CarryWalkOff: true } : {}), // PR-340
     selectorIds: [
       input.selectorIds.selectorId,
       input.selectorIds.controlId,

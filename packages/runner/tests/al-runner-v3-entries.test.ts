@@ -3099,7 +3099,8 @@ describe("the CLI threads the option through (wiring)", () => {
     );
   };
   test("no transport builds a backend that is one-shot until the session decides (R761); transport serve-entries builds serve-entries", async () => {
-    if (!LINUX) {
+    // Fork: v3 runs on Linux and Windows (`refuseV3Platform`); only another platform refuses.
+    if (!LINUX && process.platform !== "win32") {
       await expect(build({})).rejects.toThrow(/al-runner-v3-(windows|platform)-unsupported/);
       return;
     }

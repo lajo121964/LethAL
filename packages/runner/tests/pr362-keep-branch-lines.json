@@ -352,6 +352,21 @@
       "from": "PR-105/census/t12-refusals/serve.t12-refusals.8-conversion_of_Text_1_18_to_Integer.log"
     },
     {
+      "branch": "setrange-text-to-integer #1 =18",
+      "line": "NotRun: out-of-scope: SetRange or SetFilter of Text '=18' into a Integer field in a shape no cell measures (assumption setrange-other-type-convert)",
+      "from": "PR-408/kc/kept.json"
+    },
+    {
+      "branch": "setrange-text-to-integer #1 1=18",
+      "line": "NotRun: out-of-scope: SetRange or SetFilter of Text '1=18' into a Integer field in a shape no cell measures (assumption setrange-other-type-convert)",
+      "from": "PR-419/kc/kept.json"
+    },
+    {
+      "branch": "setrange-text-to-integer #1 [A-Z]{0,20}",
+      "line": "NotRun: out-of-scope: SetRange or SetFilter of Text 'QWERTYUIOPASDFGHJKLZ' into a Integer field in a shape no cell measures (assumption setrange-other-type-convert)",
+      "from": "PR-431/legc-smoke/raw.json"
+    },
+    {
       "branch": "recordref-gettable-integer-123 #1 123",
       "line": "NotRun: out-of-scope: RecordRef.GetTable of Integer 123",
       "from": "PR-133/probe/run1.json"
@@ -400,6 +415,16 @@
       "branch": "http #1 an outbound HTTP request that a test handler does not answer: the runtime never opens a connection \\(ADR-027\\)\\. To run the test, bind an \\[HttpClientHandler\\] that answers the request, or set TestHttpRequestPolicy = BlockOutboundRequests on the test codeunit to get BC's error for it",
       "line": "NotRun: out-of-scope: an outbound HTTP request that a test handler does not answer: the runtime never opens a connection (ADR-027). To run the test, bind an [HttpClientHandler] that answers the request, or set TestHttpRequestPolicy = BlockOutboundRequests on the test codeunit to get BC's error for it",
       "from": "R-942/lic-suite.json"
+    },
+    {
+      "branch": "ran-after #1 refused",
+      "line": "NotRun: out-of-scope: ran after refused test H0_HttpGetPublic (an outbound HTTP request that a test handler does not answer: the runtime never opens a connection (ADR-027). To run the); the missing state may cause this; this failure is not trusted: h1",
+      "from": "PR-635/keep-probe/h-oneshot.json (H1_InsertThenFail's ranAfterRefused, as ranAfterRefusedRow builds the note)"
+    },
+    {
+      "branch": "ran-after #1 failed",
+      "line": "NotRun: out-of-scope: ran after failed test A_BindThenFail (planted); the missing state may cause this; this failure is not trusted: The binding of codeunit 50684 was unsuccessful. The codeunit has already been bound.",
+      "from": "PR-635/root-10dd-s2/private/local-65b990312dc2@0ca1b0f87206f79ffbe44cfe4cfbc1859c13fe67-727cc5bb-c868-4337-b8b7-29ccc530f9ed/gate.log"
     },
     {
       "branch": "commit #1 : what the runner keeps is not pinned",
@@ -547,17 +572,17 @@
       "from": "R-915/probe-out.json"
     },
     {
-      "branch": "cascade-existing-state #1 an isolated storage key or a number sequence that existed before it: what the rollback of TestIsolation = Function leaves of it is not measured \\(only a new key's IsolatedStorage\\.Set and a new NumberSequence\\.Insert are\\)",
+      "branch": "cascade-existing-state #1 an isolated storage key or a number sequence",
       "line": "NotRun: out-of-scope: an earlier test of this codeunit, B_Changes, changed an isolated storage key or a number sequence that existed before it: what the rollback of TestIsolation = Function leaves of it is not measured (only a new key's IsolatedStorage.Set and a new NumberSequence.Insert are)",
       "from": "R-955/restart/out/serve.I.log"
     },
     {
-      "branch": "cascade-existing-state #1 number sequence '[^'\\n]+' that existed before it: what the rollback of TestIsolation = Function leaves of it is not measured \\(only a new NumberSequence\\.Insert is\\)",
+      "branch": "cascade-existing-state #1 number sequence '[^'\\n]+'",
       "line": "NotRun: out-of-scope: an earlier test of this codeunit, B_ChangesSeq, changed number sequence 'R937SEQ' that existed before it: what the rollback of TestIsolation = Function leaves of it is not measured (only a new NumberSequence.Insert is)",
       "from": "R-989/restart/out/serve.I2.log"
     },
     {
-      "branch": "cascade-existing-state #1 isolated storage key '[^'\\n]+' that existed before it: what the rollback of TestIsolation = Function leaves of it is not measured \\(only a new key's IsolatedStorage\\.Set is\\)",
+      "branch": "cascade-existing-state #1 isolated storage key '[^'\\n]+'",
       "line": "NotRun: out-of-scope: an earlier test of this codeunit, B_Changes, changed isolated storage key 'R937KEY' that existed before it: what the rollback of TestIsolation = Function leaves of it is not measured (only a new key's IsolatedStorage.Set is)",
       "from": "R-989/restart/out/serve.I.log"
     },
@@ -580,6 +605,21 @@
       "branch": "recordref-not-open #1 SetLoadFields",
       "line": "NotRun: out-of-scope: RecordRef.SetLoadFields on a RecordRef that is not open: BC's error text, and whether Get(RecordId) opens the table of the RecordId, are not pinned (docs/probes-needed.md)",
       "from": "R-998/probe/out/oneshot.json"
+    },
+    {
+      "branch": "company-table-read-named #1 FindFirst",
+      "line": "NotRun: out-of-scope: FindFirst on the Company table: the database may hold companies this runtime does not know; name them with --companies NAME[,NAME...] (serve: the `companies` field); `all` needs test data (ADR-046 decision 4a)",
+      "from": "PR-421/probe/run.json"
+    },
+    {
+      "branch": "company-table-read-named #1 IsEmpty",
+      "line": "NotRun: out-of-scope: IsEmpty on the Company table: the database may hold companies this runtime does not know; name them with --companies NAME[,NAME...] (serve: the `companies` field); `all` needs test data (ADR-046 decision 4a)",
+      "from": "PR-421/probe/run.json"
+    },
+    {
+      "branch": "evaluate-decimal-comparison #1 >1000",
+      "line": "NotRun: out-of-scope: Evaluate of `>1000` into Decimal (form not pinned by the corpus)",
+      "from": "PR-421/probe/run.json"
     }
   ]
 }

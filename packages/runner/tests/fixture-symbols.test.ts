@@ -311,8 +311,8 @@ describe("R614: both callers use prepareFixtureSymbols", () => {
     const gate = s.slice(s.indexOf("runGate: async"));
     const call = gate.search(
       // PR-226: runGate prepares the deps' gate worktree (`gateWorktree`, GATE_WORKTREE by default; pinned by the update
-      // script's D1 and W1 tests), so a private gate prepares its own.
-      /^\s*const prepared = await prepareFixtureSymbols\(\{ worktree: gateWorktree \}\);$/m,
+      // script's D1 and W1 tests), so a private gate prepares its own. R1250: by the worktree's own code.
+      /^\s*const prepared = await prepareWorktreeSymbols\(run, gateWorktree\);$/m,
     );
     const logged = gate.search(/^\s*await log\(`fixture \.alpackages: \$\{prepared\}`\);$/m);
     expect(call).toBeGreaterThan(0);
@@ -367,8 +367,62 @@ describe("R670: symbolTarDrift", () => {
       "fixtures/t-tests/.alpackages/target.app: not a Microsoft symbol, and a LethAL app copy must be named LethAL_<name>_<version>.app",
     ]);
   });
-  test("a project the tar has no folder for is not checked", () => {
-    expect(symbolTarDrift(["fixtures/t/.alpackages/System.app"], apps)).toEqual([]);
+  // PR-483 (R1128): re-pinned. A fixtures/* project the tar has no folder for was "not checked", which let six projects
+  // fall out of the tar unnoticed; it is now drift, by name.
+  test("a fixtures/* project the tar has no folder for: drift, naming it (R1128)", () => {
+    expect(symbolTarDrift(["fixtures/t/.alpackages/System.app"], apps)).toEqual([
+      "fixtures/t-tests: in no fixture-symbol tar; compile:fixtures would SKIP it (R1128)",
+    ]);
+  });
+  // R1364: the sandbox-prune pair is exempt by name until the next tar rebuild, and the exemption expires by name.
+  const prune: FixtureApp[] = [
+    ...apps,
+    {
+      dir: "fixtures/sandbox-prune",
+      name: "LethAL Sandbox Prune",
+      version: "1.0.0.0",
+      lethalDeps: [],
+    },
+    { dir: "fixtures/sandbox-prune-other", name: "P Other", version: "1.0.0.0", lethalDeps: [] },
+  ];
+  test("R1364: an exempt project with no folder is not drift; an unlisted one beside it still is", () => {
+    expect(symbolTarDrift(ms("LethAL_T_1.0.0.5.app"), prune)).toEqual([
+      "fixtures/sandbox-prune-other: in no fixture-symbol tar; compile:fixtures would SKIP it (R1128)",
+    ]);
+  });
+  test("R1364: an exempt project the tar has a folder for is drift, naming its exemption", () => {
+    const withPrune = [
+      ...ms("LethAL_T_1.0.0.5.app"),
+      "fixtures/sandbox-prune/.alpackages/System.app",
+    ];
+    expect(symbolTarDrift(withPrune, prune)).toEqual([
+      "fixtures/sandbox-prune: now in the tar; remove its exemption (R1364)",
+      "fixtures/sandbox-prune-other: in no fixture-symbol tar; compile:fixtures would SKIP it (R1128)",
+    ]);
+  });
+  test("a project outside fixtures/ with no folder is not this guard's (examples are optional)", () => {
+    const ex: FixtureApp[] = [
+      ...apps,
+      { dir: "examples/e", name: "E", version: "1.0.0.0", lethalDeps: [] },
+    ];
+    expect(symbolTarDrift(ms("LethAL_T_1.0.0.5.app"), ex)).toEqual([]);
+  });
+  test("the manifest minus PR-483's nine members names exactly the six projects R1128 found missing", () => {
+    const added = new Set([
+      "fixtures/sandbox-carry",
+      "fixtures/sandbox-carry-tests",
+      "fixtures/sandbox-reach",
+      "fixtures/sandbox-reach-tests",
+      "fixtures/sandbox-tailcut",
+      "fixtures/sandbox-tailcut-tests",
+    ]);
+    const old = members.filter((m) => ![...added].some((d) => m.startsWith(`${d}/`)));
+    expect(old.length).toBe(members.length - 9);
+    expect(symbolTarDrift(old, repoApps()).sort()).toEqual(
+      [...added]
+        .map((d) => `${d}: in no fixture-symbol tar; compile:fixtures would SKIP it (R1128)`)
+        .sort(),
+    );
   });
 
   const repo = join(import.meta.dir, "..", "..", "..");

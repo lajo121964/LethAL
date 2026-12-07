@@ -13,6 +13,11 @@ each one, and [`ROADMAP.md`](ROADMAP.md) indexes them.
 
 ### Changed
 
+- **`lethal verify` leaves out a requested test with no valid green unmutated run, in place of voiding the
+  survivor** (PR-650, R1331). The mutant runs against the remaining tests. A kill by a stable NEW test stands; a kill
+  by an old test and a survival read `error`, naming the tests left out in `invalidBaseline`. Any such row blocks
+  exit `0` (`5`, or `4` when every row is `error`). Before, one red new test made every survivor it reached `error`. Verify schema v10:
+  `invalidBaseline` may now sit on a `killed` row.
 - **`condition-true` and `blank-argument` are default operators; `--profile slim` is the old default set** (PR-209,
   R868, R1136). A default run now holds both, with R868's hang rules. Measured on DO: +12.7% mutants (5,526 on 43,511)
   at 0.91x the per-mutant cost, about +11.5% wall. `swap-workdate-today` stays opt-in. `--profile slim` on `run`
@@ -28,6 +33,25 @@ each one, and [`ROADMAP.md`](ROADMAP.md) indexes them.
 
 ### Added
 
+- **A freeze watch: a run now sees sub-second task freezes that its suspend check cannot** (PR-658, R1336). A timer on
+  its own thread fires every 50 ms. A firing 150 ms or more late counts as a freeze, as a failed suspend attempt
+  causes. The run then warns `run-froze` and the report carries the new `run-froze` caveat, on every host:
+  - durations and deadlines include the freezes, so a `timeout-killed` verdict may come from the host; re-run those
+    mutants before trusting them;
+  - where the server1 suspend log exists, a freeze also voids the timings (`run-timings-void`).
+  A watch that could not watch the whole run warns `run-freeze-watch-blind` and never reads as clean. Freezes under
+  about 150 ms cannot be told from load. Explain schema v38 (unreleased) gains the caveat value.
+- **`--resume` and `--resume-run` carry SURVIVORS across a BC restart that lost the database** (PR-456, R1229). Before,
+  R680 refused when the server generation changed. Now, when the generation AND the database id both changed, both runs
+  recorded an id and both ran on the SAME server (the same resource key), the resume goes on in restart mode. Every app
+  check still applies (test app, R496 dependencies, source). Each batch measures a fresh baseline (no saved baseline is
+  reused) and compares it, test by test, with the one the earlier run measured for the same instrumented source: outcome,
+  start WorkDate and the whole stored coverage map. Only an equal batch carries its `survived` rows. Kills and timeout
+  kills are re-run, with the earlier killer tried first (an ordering hint only). `known-survivor`, error, degraded-window,
+  lost-batch and unattested rows never carry, and a strand stays skipped. The report carries the new caveat
+  `resumed-across-restart` (explain schema v36; v35 stays frozen), a run that resumes such a run keeps it, and the
+  warning `resume-across-restart` names each batch's decision. A missing id on either side, or another server, refuses
+  as before. R959's and R1012's refusal is superseded for this case.
 - **A BC run leaves out test methods that write the Company table; `--keep-company-tests` runs them** (PR-212, R1113).
   Found by parse, in the method or one test-app procedure it calls. They are named in `excludedTests` (reason
   `company-write`), flagged `tests-narrowed`, and a warning `company-write-tests-left-out` lists each with its path and

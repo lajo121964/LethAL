@@ -21,6 +21,7 @@ import type { MutantVerdictRow, ResultsStore } from "../src/store";
 import {
   type NestedRecheckResult,
   type NestedRow,
+  RECHECK_BUDGET_CODE,
   type RecheckIdentity,
   type RecheckRequest,
   type RecheckTarget,
@@ -453,6 +454,80 @@ describe("runWithheldRecheck: the driver", () => {
     expect(rechecked[0]).toMatchObject({ recovery: { killingTest: "T2" } });
     expect(rechecked[1]).toMatchObject({ keptNote: expect.stringContaining("rule (b)") });
     expect(summary).toEqual({ targets: 2, recovered: 1 });
+  });
+
+  // PR-596 (R1299): c8's recheck ran out of its 3,600 s budget and its 36 unreached kills read "not reached, or not
+  // found once". With the nested report's budget passed back, the shortfall is named, counted and warned.
+  test("PR-596: a budget that ran out is named in the unreached row's note and warned with the count", async () => {
+    const budgetSpent = { budgetSeconds: 3600, inBaseline: false };
+    const fake = fakeRunner(() => nestedFor(["M1"], { budgetSpent }));
+    const { emitted, summary } = await drive(mainEvents([scored("M1"), scored("M2")]), fake);
+    const rechecked = emitted.filter((e) => e.type === "mutant-rechecked");
+    expect(rechecked[0]).toMatchObject({ recovery: { killingTest: "T2" } });
+    const kept = rechecked[1]?.type === "mutant-rechecked" ? (rechecked[1].keptNote ?? "") : "";
+    expect(kept).toContain(
+      "rule (b): the recheck's 3600 s budget (alRunnerV3.recheckBudgetSeconds) ran out and it scored no row for this mutant, most likely because it never reached it",
+    );
+    expect(kept).not.toContain("not reached, or not found once");
+    const warned = emitted.flatMap((e) =>
+      e.type === "warning" && e.code === RECHECK_BUDGET_CODE ? [e.message] : [],
+    );
+    expect(warned).toHaveLength(1);
+    expect(warned[0]).toContain("1 of 2 withheld kill(s) were never rechecked");
+    expect(summary).toEqual({ targets: 2, recovered: 1 });
+  });
+
+  // PR-621 (R1299): when even the scaled budget runs out, PR-596's note and warning still appear, naming the scaled
+  // budget and its inputs; the recheck phase's detail carries the budget whether or not it ran out.
+  test("PR-621: a scaled budget that ran out keeps PR-596's note and warning, with the formula's inputs", async () => {
+    const budgetScale = "budget 4398 s = min(7200, max(3600, 2 × 1674.8 + 2.5 × 419))";
+    const budgetSpent = { budgetSeconds: 4398, inBaseline: false, scale: budgetScale };
+    const fake = fakeRunner(() => ({ ...nestedFor(["M1"], { budgetSpent }), budgetScale }));
+    const { emitted } = await drive(mainEvents([scored("M1"), scored("M2")]), fake);
+    const kept = emitted.flatMap((e) =>
+      e.type === "mutant-rechecked" && e.keptNote !== undefined ? [e.keptNote] : [],
+    );
+    expect(kept[0]).toContain(
+      `the recheck's 4398 s budget (scaled from alRunnerV3.recheckBudgetSeconds: ${budgetScale}) ran out and it scored no row`,
+    );
+    const warned = emitted.flatMap((e) =>
+      e.type === "warning" && e.code === RECHECK_BUDGET_CODE ? [e.message] : [],
+    );
+    expect(warned).toHaveLength(1);
+    expect(warned[0]).toContain(
+      `4398 s budget (scaled from alRunnerV3.recheckBudgetSeconds: ${budgetScale}) ran out`,
+    );
+    expect(warned[0]).toContain("1 of 2 withheld kill(s) were never rechecked");
+    // The phase detail is pinned in pr370-recheck-phase.test.ts (this rig drops the recheck phase's events).
+  });
+
+  test("PR-596: out of budget inside the baseline says so; a twin row is not counted as the budget's", async () => {
+    const budgetSpent = { budgetSeconds: 60, inBaseline: true };
+    const twin = nestedRow("M1", { startIndex: 100, endIndex: 105 });
+    const fake = fakeRunner(() => ({ ...nestedFor([], { budgetSpent }), rows: [twin, twin] }));
+    const { emitted } = await drive(mainEvents([scored("M1"), scored("M2")]), fake);
+    const notes = emitted.flatMap((e) =>
+      e.type === "mutant-rechecked" && e.keptNote !== undefined ? [e.keptNote] : [],
+    );
+    // M1 has two rows (a guess, not a shortfall): the old note. M2 has none: the budget's.
+    expect(notes[0]).toContain("not reached, or not found once");
+    expect(notes[1]).toContain("ran out inside its baseline");
+    const warned = emitted.flatMap((e) =>
+      e.type === "warning" && e.code === RECHECK_BUDGET_CODE ? [e.message] : [],
+    );
+    expect(warned[0]).toContain("1 of 2 withheld kill(s)");
+  });
+
+  test("PR-596: no budget shortfall, no warning; an unreached row keeps the old note", async () => {
+    const fake = fakeRunner(() => nestedFor(["M1"]));
+    const { emitted } = await drive(mainEvents([scored("M1"), scored("M2")]), fake);
+    expect(emitted.some((e) => e.type === "warning" && e.code === RECHECK_BUDGET_CODE)).toBe(false);
+    // Review: the title's second half, pinned.
+    const kept = emitted.flatMap((e) =>
+      e.type === "mutant-rechecked" && e.keptNote !== undefined ? [e.keptNote] : [],
+    );
+    expect(kept[0]).toContain("not reached, or not found once");
+    expect(kept[0]).not.toContain("budget");
   });
 
   // PR-322 (R1167): the recheck runs whole codeunits in method isolation, so its row lists every test it ran, green
@@ -932,6 +1007,10 @@ describe("v3RecheckOf (cli wiring)", () => {
     kind: "al-runner-v3" | "bcdev" = "al-runner-v3",
     /** PR-277: the nested session waits on this before it returns. */
     gate?: Promise<void>,
+    /** PR-434: the nested session throws this after its events. */
+    fail?: Error,
+    /** PR-596: the nested report's `timeBudget`. */
+    timeBudget?: Record<string, unknown>,
   ) {
     const built: { config: unknown; dir: string }[] = [];
     const ran: SessionConfig[] = [];
@@ -960,11 +1039,13 @@ describe("v3RecheckOf (cli wiring)", () => {
         ] as const)
           for (const f of sink) f({ ...e, seq: 0 } as never);
         await gate;
+        if (fail !== undefined) throw fail;
         return {
           mutants: [],
           sourceSha256: "s",
           dependencySourceSha256: "d",
           validity: { executionContexts: [{ runnerBuild: "v", binarySha256: "b" }] },
+          ...(timeBudget !== undefined ? { timeBudget } : {}),
         } as never;
       },
       newStore: () =>
@@ -982,6 +1063,64 @@ describe("v3RecheckOf (cli wiring)", () => {
     expect(wire(section).recheck?.budgetSeconds).toBe(3600);
   });
 
+  // PR-621 (R1299): the nested session starts at the upper bound; its baseline's end rescales it by the formula, and
+  // the result carries what was applied, for the phase detail and (when spent) the note and warning.
+  test("PR-621: the nested runner wires the rescale hook and reports the budget it applied", async () => {
+    const seen: SessionConfig[] = [];
+    const recheck = v3RecheckOf({
+      parsed,
+      effectiveConfig: { alRunnerV3: { ...section, recheckBudgetSeconds: 3600 } } as never,
+      mainConfig,
+      build: async () => ({ close: async () => {} }) as never,
+      runSession: async (cfg) => {
+        seen.push(cfg);
+        // As the orchestrator does at the nested `phase-left baseline`: c8's 1,674.8 s.
+        const applied = cfg.rescaleTimeBudget?.(1674.8);
+        return {
+          mutants: [],
+          sourceSha256: "s",
+          dependencySourceSha256: "d",
+          validity: { executionContexts: [{ runnerBuild: "v", binarySha256: "b" }] },
+          timeBudget: { budgetSeconds: applied, unscheduledCount: 1, batchesNotStarted: 0 },
+        } as never;
+      },
+      newStore: () => ({ close: () => {} }) as unknown as ResultsStore,
+      scratchRoot: "/scratch",
+    });
+    const targets = Array.from({ length: 419 }, (_, i) => target(`M${i + 1}`));
+    const r = await recheck?.runner({ targets, tests: ["T Codeunit.T1"], budgetSeconds: 3600 });
+    expect(seen[0]?.timeBudgetSeconds).toBe(7200);
+    const text = "budget 4398 s = min(7200, max(3600, 2 × 1674.8 + 2.5 × 419))";
+    expect(r?.budgetScale).toBe(text);
+    expect(r?.budgetSpent).toEqual({ budgetSeconds: 4398, inBaseline: false, scale: text });
+  });
+
+  // PR-596 (R1299): the nested report's own budget stop reaches the driver as `budgetSpent`; a signal's or the memory
+  // guard's stop does not (the driver reports those as failures), and no stop gives nothing.
+  test("PR-596: the nested report's timeBudget becomes budgetSpent, only for the budget's own stop", async () => {
+    const req = { targets: [target("M1")], tests: ["T Codeunit.T1"], budgetSeconds: 60 };
+    const run = async (tb?: Record<string, unknown>) =>
+      (await wire(section, "al-runner-v3", undefined, undefined, tb).recheck?.runner(req))
+        ?.budgetSpent;
+    const base = { budgetSeconds: 60, unscheduledCount: 4, batchesNotStarted: 0 };
+    // PR-621: the withheld-kill recheck's budget is scaled; this fake ends no baseline, so it is the upper bound.
+    const scale = "budget 120 s (no baseline ended: the upper bound)";
+    expect(await run(base)).toEqual({ budgetSeconds: 60, inBaseline: false, scale });
+    expect(await run({ ...base, baselineStopped: { testsRun: 1, testsTotal: 3 } })).toEqual({
+      budgetSeconds: 60,
+      inBaseline: true,
+      scale,
+    });
+    expect(await run({ ...base, stoppedBySignal: true })).toBeUndefined();
+    expect(
+      await run({ ...base, stoppedByMemory: { usedBytes: 1, boundBytes: 1, source: "m" } }),
+    ).toBeUndefined();
+    // Review M1: the churn guard's and the tier-slowdown monitor's stops ride the same block; neither is the budget.
+    expect(await run({ ...base, stoppedByDaemonChurn: { closes: 10 } })).toBeUndefined();
+    expect(await run({ ...base, stoppedByTierSlowdown: { ratio: 3 } })).toBeUndefined();
+    expect(await run(undefined)).toBeUndefined();
+  });
+
   test("PR-256 (rule 2): the nested recheck never carries the stop; a config without the key is unchanged", async () => {
     const t = target("M1");
     const req = { targets: [t], tests: ["T Codeunit.T1"], budgetSeconds: 60 };
@@ -994,6 +1133,71 @@ describe("v3RecheckOf (cli wiring)", () => {
     expect(
       (absent.built[0]?.config as { alRunnerV3: Record<string, unknown> }).alRunnerV3,
     ).not.toHaveProperty("stopGroups");
+  });
+
+  // PR-434. Red: drop the nested fold's print in v3RecheckOf's finally.
+  test("PR-434: the nested session prints its own TIMING, under its own heading", async () => {
+    const warned: string[] = [];
+    const was = console.warn;
+    console.warn = (...a: unknown[]) => {
+      warned.push(a.map(String).join(" "));
+    };
+    try {
+      await wire(section).recheck?.runner({
+        targets: [target("M1")],
+        tests: ["T Codeunit.T1"],
+        budgetSeconds: 60,
+      });
+    } finally {
+      console.warn = was;
+    }
+    const block = warned.find((w) => w.startsWith("recheck (nested session) TIMING"));
+    expect(block).toBeDefined();
+    expect(block).toContain("generate 0.0 s");
+    expect(block).toContain("teardown 0.0 s");
+  });
+
+  // PR-434 build review F3. Red: move the print out of the runner's finally (after the session's return).
+  test("PR-434: a nested session that throws still prints its partial TIMING, and its own error surfaces", async () => {
+    const warned: string[] = [];
+    const was = console.warn;
+    console.warn = (...a: unknown[]) => {
+      warned.push(a.map(String).join(" "));
+    };
+    const boom = new Error("nested boom");
+    let caught: unknown;
+    try {
+      await wire(section, "al-runner-v3", undefined, boom).recheck?.runner({
+        targets: [target("M1")],
+        tests: ["T Codeunit.T1"],
+        budgetSeconds: 60,
+      });
+    } catch (err) {
+      caught = err;
+    } finally {
+      console.warn = was;
+    }
+    expect(caught).toBe(boom);
+    expect(
+      warned.some((w) =>
+        w.startsWith("recheck (nested session) TIMING (partial: the run did not finish)"),
+      ),
+    ).toBe(true);
+  });
+
+  // PR-402 review F1. Red: drop the `loginReplay: false` override in v3RecheckOf.
+  test("PR-402: the nested recheck never carries the login replay; a config without the key is unchanged", async () => {
+    const req = { targets: [target("M1")], tests: ["T Codeunit.T1"], budgetSeconds: 60 };
+    const on = wire({ ...section, loginReplay: true });
+    await on.recheck?.runner(req);
+    expect(
+      (on.built[0]?.config as { alRunnerV3: Record<string, unknown> }).alRunnerV3.loginReplay,
+    ).toBe(false);
+    const absent = wire(section);
+    await absent.recheck?.runner(req);
+    expect(
+      (absent.built[0]?.config as { alRunnerV3: Record<string, unknown> }).alRunnerV3,
+    ).not.toHaveProperty("loginReplay");
   });
 
   test("option off, or another backend: no recheck is built", () => {
@@ -1021,7 +1225,9 @@ describe("v3RecheckOf (cli wiring)", () => {
     });
     const nested = w.ran[0];
     expect(nested?.keepOnlyTests).toEqual(["T Codeunit.T1"]);
-    expect(nested?.timeBudgetSeconds).toBe(120);
+    // PR-621 (R1299): the configured 120 s starts at its upper bound, 2 × 120, until the nested baseline ends.
+    expect(nested?.timeBudgetSeconds).toBe(240);
+    expect(nested?.rescaleTimeBudget?.(0)).toBe(120);
     expect(nested?.lines).toEqual([{ file: "src/A.al", start: 3, end: 3 }]);
     expect(nested?.exactSites?.size).toBe(1);
     expect(nested?.instrumentedDir).toBe(join("/scratch", "recheck-instrumented"));

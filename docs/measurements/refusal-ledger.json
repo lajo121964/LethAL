@@ -1,5 +1,10 @@
 [
   {
+    "key": "session kind differs from your CI: <tests and session kinds>",
+    "state": "by-design",
+    "note": "PR-667 (R1168): LethAL's own note (PR-665), not an al-runner refusal: the mutant is covered only by tests that bind UI handlers and did not pass at baseline, in a session kind other than ciSessionKind"
+  },
+  {
     "key": "al-runner-vN transport failure: vN exited N: <stderr>",
     "state": "fixed",
     "issue": "#7853",
@@ -276,8 +281,8 @@
   },
   {
     "key": "NotRun: out-of-scope: an earlier test of this codeunit was refused while it ran (<test>: did not run (<refusal>",
-    "state": "fixed",
-    "note": "PR-05: 1 previously refused test(s) run on edge-a184cfc79 (PR-05 re-run), none still refused for it (0 now another refusal, 0 not reached) (was: R-983: not examined)",
+    "state": "unexamined",
+    "note": "PR-678 (R1342): stays unexamined; its 2 tests in BC.History row 44 now cascade from another earlier refusal (NavUserAccountHelper), so they are still not run. PR-497: 18 sightings on e5176a9fd (DOTests). A cascade key masks the earlier test's refusal, so it stands for every cause's cascade and one fixed cause cannot make it fixed; a cascade is costed by its earlier test's own family (v3-refusal-cost.ts, PR-492) (was: PR-05: 1 previously refused test(s) run on edge-a184cfc79 (PR-05 re-run), none still refused for it (0 now another refusal, 0 not reached); R-983: not examined)",
     "issue": "#7609, #7924"
   },
   {
@@ -300,9 +305,9 @@
   },
   {
     "key": "NotRun: out-of-scope: an earlier test of this codeunit was refused while it ran (<test>: did not run (<refusal>): part of its reach is not known (<reach>), so it may change anything, so the state it would have left is no",
-    "state": "fixed",
+    "state": "unexamined",
     "repro": "/coord/handoff/R-983/recheck",
-    "note": "R-983: fixed on current (re-run); Bank Deposits files re-run: cascade gone"
+    "note": "PR-497: 763 sightings on e5176a9fd (DOTests; mostly #8592 RelationFieldNo and #8172 GoToKey cascades, PR-492/493). A cascade key masks the earlier test's refusal, so it stands for every cause's cascade and one fixed cause cannot make it fixed; costed by the earlier test's family (v3-refusal-cost.ts) (was: R-983: fixed on current (re-run); Bank Deposits files re-run: cascade gone)"
   },
   {
     "key": "NotRun: out-of-scope: an earlier test of this codeunit was refused while it ran (<test>: did not run (<refusal>)): it can change session state the analysis does not follow, so the state it would have left is not BC's; th",
@@ -318,9 +323,9 @@
   },
   {
     "key": "NotRun: out-of-scope: an earlier test of this codeunit was refused while it ran (<test>: did not run (<refusal>)): part of its reach is not known (<reach>), so it may change anything, so the state it would have left is n",
-    "state": "fixed",
+    "state": "unexamined",
     "repro": "/coord/handoff/R-983/recheck",
-    "note": "R-983: fixed on current (re-run); Bank Deposits files re-run: cascade gone"
+    "note": "PR-497: 2 sightings on e5176a9fd (DOTests). A cascade key masks the earlier test's refusal, so it stands for every cause's cascade and one fixed cause cannot make it fixed; costed by the earlier test's family (v3-refusal-cost.ts) (was: R-983: fixed on current (re-run); Bank Deposits files re-run: cascade gone)"
   },
   {
     "key": "NotRun: out-of-scope: an earlier test of this codeunit, <test>, changed an isolated storage key or a number sequence that existed before it: what the rollback of TestIsolation = Function leaves of it is not measured (onl",
@@ -332,8 +337,8 @@
     "key": "NotRun: out-of-scope: an earlier test of this codeunit, <test>, changed number sequence <x> that existed before it: what the rollback of TestIsolation = Function leaves of it is not measured (only a new NumberSequence.In",
     "state": "open",
     "repro": "/coord/handoff/PR-389",
-    "note": "PR-389: open, not fixed. It is al-runner's deliberate narrowed rule (crates/al-testrun isolation.rs after_test): under TestIsolation = Function a later test that touches a pre-existing sequence an earlier test advanced is refused; other tests run. Seen on current main-bf3a3e863 and on edge (both carry the closing commits; PR-142's repros pass because their later tests do not reuse the sequence). y3 refused 180 tests with it, c3 198: not a regression. BC 29 on bc4 (bcdev's runner): a pre-existing sequence is never rolled back across tests or calls (C took 1, D took 2; alone: 3, then 4); a Function-isolation runner could not be measured (BC refuses nested test runners). LethAL's lever is DO's isolation, ruled by R1102 (stays test). BC answers sent to alrunner (was: PR-142: fixed in current (edge-4ebfe7913 contains both closing commits): #8002's and #6638's repros run every later test after a test that advanced an existing number sequence, with and without --isolation test (/coord/handoff/PR-142/repros/8002/, 6638/) (was: PR-05: seen on edge-a184cfc79 (R-993 stores) (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))))",
-    "issue": "#8002, #6638"
+    "note": "PR-678 (R1342): still refused on edge-2dc353892 for 338 of 338 previously refused test(s) (BC.History rows 87: 4, 47: 87, 53: 12, 55: 37; the DO baseline triage: 198). PR-389: open, not fixed. It is al-runner's deliberate narrowed rule (crates/al-testrun isolation.rs after_test): under TestIsolation = Function a later test that touches a pre-existing sequence an earlier test advanced is refused; other tests run. Seen on current main-bf3a3e863 and on edge (both carry the closing commits; PR-142's repros pass because their later tests do not reuse the sequence). y3 refused 180 tests with it, c3 198: not a regression. BC 29 on bc4 (bcdev's runner): a pre-existing sequence is never rolled back across tests or calls (C took 1, D took 2; alone: 3, then 4); a Function-isolation runner could not be measured (BC refuses nested test runners). LethAL's lever is DO's isolation, ruled by R1102 (stays test). BC answers sent to alrunner (was: PR-142: fixed in current (edge-4ebfe7913 contains both closing commits): #8002's and #6638's repros run every later test after a test that advanced an existing number sequence, with and without --isolation test (/coord/handoff/PR-142/repros/8002/, 6638/) (was: PR-05: seen on edge-a184cfc79 (R-993 stores) (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only)))). PR-668 (2026-12-04): #6638 dropped from the issue field. It is closed, and its repro passes on edge-c15a53a36; this row is #8002's shape. A Function-isolation reading now exists: BC 28.4 (bc2, RequiredTestIsolation = Function, with a guard row showing the per-test rollback) keeps a pre-existing sequence's Next in a later test of the same codeunit (101), and in a later codeunit too (filed as #10315). On edge-c15a53a36, --isolation test runs that same-codeunit reader and gives 101. (Was: PR-499's BC.History stores (projects 47, 53, 55, 87) are not re-run; PR-678 re-ran them.)",
+    "issue": "#8002"
   },
   {
     "key": "NotRun: out-of-scope: an error in a SaveAsXml run (what the handler sees is not pinned): <error>",
@@ -430,8 +435,8 @@
   },
   {
     "key": "NotRun: out-of-scope: Company Triggers OnCompanyOpen(Completed) subscriber codeunit <x>.InitCompany before the first test: CurrentClientType in a session without a client (--no-client): what BC does there is not pinned (",
-    "state": "open",
-    "note": "PR-05: still refused on edge-a184cfc79 for 68 test(s) (PR-05 re-run) (was: R-983: not examined)",
+    "state": "fixed",
+    "note": "PR-647: 0 on current main-10dd50ecb (main only, not yet edge or release; R-975 sweep row 8 re-run, the same 82 tests): its 68 tests now refused as ledger key 'the login: which login events BC raises ...' (#8273); #8028 stays open for the TestPage cells (was: PR-05: still refused on edge-a184cfc79 for 68 test(s) (PR-05 re-run) (was: R-983: not examined))",
     "issue": "#8028",
     "repro": "scripts/upstream-repros/u8028-no-client"
   },
@@ -506,8 +511,8 @@
   },
   {
     "key": "NotRun: out-of-scope: CurrentClientType in a session without a client (--no-client): what BC does there is not pinned (probe wanted, docs/probes-needed.md <x>)",
-    "state": "open",
-    "note": "PR-05: still refused on edge-a184cfc79 for 35 test(s) (PR-05 re-run) (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))",
+    "state": "fixed",
+    "note": "PR-647: 0 on current main-10dd50ecb (main only, not yet edge or release; R-975 sweep row 7 re-run, the same 75 tests): its 35 tests now refused by other no-client keys, joined per test: 30 by the TestPage keys of #8028 ('TestPage.Trap' 13, OpenEdit 1, a page handler that takes a TestPage 16), 4 by 'Notification.Send without a SendNotificationHandler', 1 by a request page key (was: PR-05: still refused on edge-a184cfc79 for 35 test(s) (PR-05 re-run) (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only)))",
     "issue": "#8028",
     "repro": "scripts/upstream-repros/u8028-no-client"
   },
@@ -918,7 +923,7 @@
   {
     "key": "NotRun: out-of-scope: DotNet System.Collections.Generic.Dictionary<x>",
     "state": "open",
-    "note": "PR-05: seen on edge-a184cfc79 (R-993 stores) (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))",
+    "note": "PR-678 (R1342): still refused on edge-2dc353892 for 12 of 12 previously refused test(s) (BC.History row 27). PR-05: seen on edge-a184cfc79 (R-993 stores) (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))",
     "issue": "#7833"
   },
   {
@@ -1228,8 +1233,8 @@
   {
     "key": "NotRun: out-of-scope: FieldRef.Value on a FieldRef that was never assigned: what BC does (an error, or a no-op) is not pinned (docs/probes-needed.md)",
     "state": "open",
-    "note": "PR-05: seen on edge-a184cfc79 (R-993 stores); family issue (unassigned FieldRef/RecordRef/Variant use), this instance not named in it (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))",
-    "issue": "#7964"
+    "note": "PR-05: seen on edge-a184cfc79 (R-993 stores); family issue (unassigned FieldRef/RecordRef/Variant use), this instance not named in it (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only)); PR-673: #7964 names only SetRange and SetFilter, and #7760 keeps 'FieldRef on a field that was never assigned' open; an invented Value cell runs on edge-2dc353892 (one repro run, not a re-run of the refused tests)",
+    "issue": "#7964, #7760"
   },
   {
     "key": "NotRun: out-of-scope: File.CreateOutStream on a file that is not open (error text not pinned)",
@@ -1270,7 +1275,7 @@
   {
     "key": "NotRun: out-of-scope: GetDotNetType of an unassigned DotNet variable declared as Microsoft.Dynamics.Nav.Runtime.Debugger.VNProfileContract.CpuProfile (not pinned; docs/probes-needed.md)",
     "state": "open",
-    "note": "PR-05: seen on edge-a184cfc79 (R-993 stores) (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))",
+    "note": "PR-678 (R1342): still refused on edge-2dc353892 for 16 of 16 previously refused test(s) (BC.History row 23). PR-05: seen on edge-a184cfc79 (R-993 stores) (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))",
     "issue": "#7819, #7833",
     "repro": "scripts/upstream-repros/u7819-refusals"
   },
@@ -1343,14 +1348,14 @@
   {
     "key": "NotRun: out-of-scope: install routine codeunit <x>.OnInstallAppPerCompany could not run: ReadFromYaml of a carriage return or a blank line in a nested, list or flow form (not pinned)",
     "state": "open",
-    "note": "PR-28: reduced: the AI Test Toolkit datasets the Copilot test apps' install reads use CRLF on every line; an invented CRLF document is still refused on edge-5a58a0f16; 451 standing sightings (10 stores); comment 6897716294 (was: PR-05: seen on edge-a184cfc79 (R-993 stores))",
+    "note": "PR-678 (R1342): not decided; none of the stores the sweep re-ran meets it (the datasets are the Copilot test apps', which are not among them). PR-28: reduced: the AI Test Toolkit datasets the Copilot test apps' install reads use CRLF on every line; an invented CRLF document is still refused on edge-5a58a0f16; 451 standing sightings (10 stores); comment 6897716294 (was: PR-05: seen on edge-a184cfc79 (R-993 stores))",
     "issue": "#8013, #8027",
     "repro": "scripts/upstream-repros/u8013-yaml-shapes"
   },
   {
     "key": "NotRun: out-of-scope: install routine codeunit <x>.OnInstallAppPerCompany could not run: ReadFromYaml of a line that is not <x> (the YAML form is not pinned)",
     "state": "open",
-    "note": "PR-28: on edge-5a58a0f16 the same datasets now meet 'a mapping item in a list at another indent than 4' (a list at its key's indent) and 'a number other than null and a whole number' (decimal values), both reduced; 2,384 standing sightings in 4 stores (older builds); comment 6897716294 (was: PR-05: not observed on edge-a184cfc79: its 4 test(s) stop earlier)",
+    "note": "PR-678 (R1342): not decided; none of the stores the sweep re-ran meets it (the datasets are the Copilot test apps', which are not among them). PR-28: on edge-5a58a0f16 the same datasets now meet 'a mapping item in a list at another indent than 4' (a list at its key's indent) and 'a number other than null and a whole number' (decimal values), both reduced; 2,384 standing sightings in 4 stores (older builds); comment 6897716294 (was: PR-05: not observed on edge-a184cfc79: its 4 test(s) stop earlier)",
     "issue": "#8013, #8027",
     "repro": "scripts/upstream-repros/u8013-yaml-shapes"
   },
@@ -1370,9 +1375,9 @@
   },
   {
     "key": "NotRun: out-of-scope: IsolatedStorage.Get of a missing Guid key as a statement (the Key of the error text is not pinned)",
-    "state": "fixed",
+    "state": "unexamined",
     "repro": "/coord/handoff/R-983/repro",
-    "note": "R-983: fixed on current (repro)"
+    "note": "PR-497: still refused on e5176a9fd in another shape (1 DOTests mutant), though R-983's repro cell passes on both 5a58a0f16 and e5176a9fd: the fix covers R-983's shape only; that shape not reduced yet (was: R-983: fixed on current (repro))"
   },
   {
     "key": "NotRun: out-of-scope: MCP Config Implementation.GetAPIQueryPublishers: column N of platform table <x> (N) is not pinned: no corpus test fixes its value (docs/probes-needed.md)",
@@ -1453,8 +1458,8 @@
   },
   {
     "key": "NotRun: out-of-scope: OnRegisterAssistedSetup raised to the login subscribers of the apps under test before the first test: CurrentClientType in a session without a client (--no-client): what BC does there is not pinned",
-    "state": "open",
-    "note": "PR-05: still refused on edge-a184cfc79 for 14 test(s) (PR-05 re-run) (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))",
+    "state": "fixed",
+    "note": "PR-647: 0 on current main-10dd50ecb (main only, not yet edge or release; R-975 sweep row 8 re-run): of its 14 tests, 12 now refused by the TestPage keys of #8028 (TestPage.Trap 9, OpenView 2, OpenEdit 1) and 2 pass (was: PR-05: still refused on edge-a184cfc79 for 14 test(s) (PR-05 re-run) (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))",
     "issue": "#8028",
     "repro": "scripts/upstream-repros/u8028-no-client"
   },
@@ -1486,14 +1491,14 @@
   {
     "key": "NotRun: out-of-scope: Page.Run with a record or a page name in a session without a client (--no-client): what BC does there is not pinned (probe wanted, docs/probes-needed.md <x>)",
     "state": "open",
-    "note": "PR-05: still refused on edge-a184cfc79 for 2 test(s) (PR-05 re-run); family issue (no-client session behaviour not pinned (page/request page)), this instance not named in it (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))",
+    "note": "PR-647: 0 on current main-10dd50ecb (row 7 re-run), but not shown fixed: its 2 tests are now refused earlier by #8028's TestPage keys (a page handler that takes a TestPage 1, TestPage.Trap 1). Was: PR-05: still refused on edge-a184cfc79 for 2 test(s) (PR-05 re-run); family issue (no-client session behaviour not pinned (page/request page)), this instance not named in it (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))",
     "issue": "#8028",
     "repro": "scripts/upstream-repros/u8028-no-client"
   },
   {
     "key": "NotRun: out-of-scope: Page.RunModal with a record or a page name in a session without a client (--no-client): what BC does there is not pinned (probe wanted, docs/probes-needed.md <x>)",
     "state": "open",
-    "note": "PR-05: still refused on edge-a184cfc79 for 1 test(s) (PR-05 re-run); family issue (no-client session behaviour not pinned (page/request page)), this instance not named in it (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))",
+    "note": "PR-647: 0 on current main-10dd50ecb (row 7 re-run), but not shown fixed: its 1 test is now refused earlier by #8028's TestPage key (a page handler that takes a TestPage). Was: PR-05: still refused on edge-a184cfc79 for 1 test(s) (PR-05 re-run); family issue (no-client session behaviour not pinned (page/request page)), this instance not named in it (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))",
     "issue": "#8028",
     "repro": "scripts/upstream-repros/u8028-no-client"
   },
@@ -1547,15 +1552,15 @@
   {
     "key": "NotRun: out-of-scope: RecordRef.CopyLinks on a RecordRef that is not open: BC's error text, and whether Get(RecordId) opens the table of the RecordId, are not pinned (docs/probes-needed.md)",
     "state": "open",
-    "note": "PR-39: still seen on edge-5a58a0f16 (2 mutant sighting(s); 0 run now; apps: recordlinkmana) (was: PR-05: not re-run on edge-a184cfc79 (its projects are outside the PR-05 re-run: sources cleaned or not a BC.History sweep project); family issue (unopened RecordRef), this instance not named in it (was: R-983: not examined))",
-    "issue": "#7819, #8036",
+    "note": "PR-39: still seen on edge-5a58a0f16 (2 mutant sighting(s); 0 run now; apps: recordlinkmana) (was: PR-05: not re-run on edge-a184cfc79 (its projects are outside the PR-05 re-run: sources cleaned or not a BC.History sweep project); family issue (unopened RecordRef), this instance not named in it (was: R-983: not examined)); PR-673: #8254 took the unopened-RecordRef family (its maintainer comment of 2026-11-17); an invented CopyLinks cell runs on edge-2dc353892 (one repro run, not a re-run of the refused tests)",
+    "issue": "#7819, #8036, #8254",
     "repro": "scripts/upstream-repros/u7819-refusals"
   },
   {
     "key": "NotRun: out-of-scope: RecordRef.FindSet on a RecordRef that is not open: BC's error text, and whether Get(RecordId) opens the table of the RecordId, are not pinned (docs/probes-needed.md)",
     "state": "fixed",
-    "note": "PR-39: fixed on edge-5a58a0f16: 3 mutant sighting(s) re-run on the same app now run, none shows it (apps: dataarchivetes, recordlinkmana; a re-score of their stored runs can count them) (was: PR-05: not re-run on edge-a184cfc79 (its projects are outside the PR-05 re-run: sources cleaned or not a BC.History sweep project); family issue (unopened RecordRef), this instance not named in it (was: R-983: not examined))",
-    "issue": "#7819, #8036",
+    "note": "PR-39: fixed on edge-5a58a0f16: 3 mutant sighting(s) re-run on the same app now run, none shows it (apps: dataarchivetes, recordlinkmana; a re-score of their stored runs can count them) (was: PR-05: not re-run on edge-a184cfc79 (its projects are outside the PR-05 re-run: sources cleaned or not a BC.History sweep project); family issue (unopened RecordRef), this instance not named in it (was: R-983: not examined)); PR-673: #8254 took the unopened-RecordRef family (its maintainer comment of 2026-11-17)",
+    "issue": "#7819, #8036, #8254",
     "repro": "scripts/upstream-repros/u7819-refusals"
   },
   {
@@ -1574,8 +1579,8 @@
   {
     "key": "NotRun: out-of-scope: RecordRef.ReadPermission on a RecordRef that is not open: BC's error text, and whether Get(RecordId) opens the table of the RecordId, are not pinned (docs/probes-needed.md)",
     "state": "open",
-    "issue": "#8036 §4",
-    "note": "R-983: filed"
+    "issue": "#8036 §4, #8254",
+    "note": "R-983: filed; PR-673: #8254's maintainer comment of 2026-11-28 serves ReadPermission on a not-open RecordRef; u8036-refusals' cell passes on edge-2dc353892 (one repro run, not a re-run of the refused tests)"
   },
   {
     "key": "NotRun: out-of-scope: RegisterTableConnection with a connection string other than @@test@@ (no Dataverse in the runtime)",
@@ -1585,8 +1590,8 @@
   },
   {
     "key": "NotRun: out-of-scope: relation target <x> is not declared in the workspace",
-    "state": "open",
-    "note": "PR-05: seen on edge-a184cfc79 (R-993 stores) (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))",
+    "state": "fixed",
+    "note": "PR-499: gone on edge e5176a9fd: 9 tests it refused in two BC.History projects pass, and no re-swept store holds it (103 projects); the kept repro u7819-refusals has no relation-target test, so it does not back this state. PR-05: seen on edge-a184cfc79 (R-993 stores) (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))",
     "issue": "#7819",
     "repro": "scripts/upstream-repros/u7819-refusals"
   },
@@ -1645,9 +1650,9 @@
   },
   {
     "key": "NotRun: out-of-scope: SetFilter: empty filter term",
-    "state": "fixed",
+    "state": "unexamined",
     "repro": "/coord/handoff/R-983/repro",
-    "note": "R-983: fixed on current (repro); BC error now"
+    "note": "PR-497: still refused on e5176a9fd in another shape (2 DOTests mutants, toggle-blank-string), though R-983's 'A|' cell gives BC's error on both 5a58a0f16 and e5176a9fd: the fix covers R-983's shape only; that shape not reduced yet (was: R-983: fixed on current (repro); BC error now)"
   },
   {
     "key": "NotRun: out-of-scope: SetFilter: filter value not evaluated: Integer <value>",
@@ -1682,8 +1687,8 @@
   },
   {
     "key": "NotRun: out-of-scope: store error Field: field <x> of table <x>: the related table <x> is not compiled",
-    "state": "open",
-    "note": "PR-05: seen on edge-a184cfc79 (R-993 stores) (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))",
+    "state": "fixed",
+    "note": "PR-499: gone on edge e5176a9fd: 7 tests it refused in two BC.History projects pass, and no re-swept store holds it (103 projects). PR-05: seen on edge-a184cfc79 (R-993 stores) (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))",
     "issue": "#8001, #8013"
   },
   {
@@ -1754,8 +1759,8 @@
   {
     "key": "NotRun: out-of-scope: the caption of a page whose DataCaptionExpression a page extension sets (not pinned)",
     "state": "open",
-    "note": "PR-05: still refused on edge-a184cfc79 for 2 test(s) (PR-05 re-run); family issue (DataCaptionExpression), this instance not named in it (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))",
-    "issue": "#8004"
+    "note": "PR-678 (R1342): still refused on edge-2dc353892 for 2 of 2 previously refused test(s) (BC.History row 15). PR-668: re-pointed from #8004 (the family issue, closed as a duplicate of #9508, which carries the DataCaptionExpression family now; this instance is named in neither). PR-05: still refused on edge-a184cfc79 for 2 test(s) (PR-05 re-run); family issue (DataCaptionExpression), this instance not named in it (was: R-983's stores, a baseline refusal row (R-983 mined error mutants only))",
+    "issue": "#9508"
   },
   {
     "key": "NotRun: out-of-scope: the CaptionClass expression of field Dimension N Filter of table Acc. Schedule Line calls Dialog.Message, and how many times BC runs it with an empty record during a page open is not pinned (al-runn",
@@ -1817,9 +1822,9 @@
   },
   {
     "key": "NotRun: out-of-scope: use of an OutStream that was never created",
-    "state": "fixed",
+    "state": "unexamined",
     "repro": "/coord/handoff/R-983/repro",
-    "note": "R-983: fixed on current (repro)"
+    "note": "PR-497: still refused on e5176a9fd in another shape (4 DOTests mutants, void-method-call), though R-983's cell passes on both 5a58a0f16 and e5176a9fd: the fix covers R-983's shape only; that shape not reduced yet (was: R-983: fixed on current (repro))"
   },
   {
     "key": "NotRun: out-of-scope: use of an unassigned XmlElement",
@@ -1955,8 +1960,8 @@
   {
     "key": "NotRun: out-of-scope: SetFilter: value expected after @",
     "state": "open",
-    "issue": "#8256",
-    "note": "PR-130: reproduced on edge-4ebfe7913 by an invented app: 'A|@' and '@..B' refuse while '@', '@*', '@ ' and '@%1' run; 2 DO mutants (dos4 x2). Was: PR-06: NEW on edge-a184cfc79, 1 sighting(s) from error mutants, in the scoring store of project 11"
+    "issue": "#8928",
+    "note": "PR-678 (R1342): not decided; not sighted in any store the sweep re-ran (18 BC.History stores, the DO baseline triage, code's full-DO store), and its 2 DO mutants are not re-run. PR-668: re-pointed from #8256, closed as a duplicate of #8928. PR-130: reproduced on edge-4ebfe7913 by an invented app: 'A|@' and '@..B' refuse while '@', '@*', '@ ' and '@%1' run; 2 DO mutants (dos4 x2). Was: PR-06: NEW on edge-a184cfc79, 1 sighting(s) from error mutants, in the scoring store of project 11"
   },
   {
     "key": "NotRun: out-of-scope: SetFilter: value expected after ..",
@@ -2079,8 +2084,8 @@
   {
     "key": "NotRun: out-of-scope: an error in a SaveAs of report <x>, which has a layout of this kind or an extension (whether SaveAs raises it or answers false is not pinned): <message>",
     "state": "open",
-    "issue": "#7760",
-    "note": "PR-130: named in #7760 and #7964 (an error in a SaveAs of a report with a layout of this kind); 3 DO mutants (dos4 x2). Was: PR-06: NEW on edge-a184cfc79, 1 sighting from error mutants, in the scoring store of project 982-9; withheld in PR-06 until the normaliser masked the raised message (code PR-13, 5fddfb6d); added by PR-10"
+    "issue": "#7760, #8486",
+    "note": "PR-673: #8486 §3 names this text verbatim. PR-130: named in #7760 and #7964 (an error in a SaveAs of a report with a layout of this kind); 3 DO mutants (dos4 x2). Was: PR-06: NEW on edge-a184cfc79, 1 sighting from error mutants, in the scoring store of project 982-9; withheld in PR-06 until the normaliser masked the raised message (code PR-13, 5fddfb6d); added by PR-10"
   },
   {
     "key": "NotRun: out-of-scope: a permission denial (read permission on object type N id N) whose error is not pinned yet (a page control over a FlowField the session cannot read: BC leaves the control off the page); the test is n",
@@ -2136,8 +2141,8 @@
   {
     "key": "NotRun: out-of-scope: RecordRef.FilterGroup on a RecordRef that is not open: BC's error text, and whether Get(RecordId) opens the table of the RecordId, are not pinned (docs/probes-needed.md)",
     "state": "open",
-    "issue": "#7819",
-    "note": "PR-130: named in #7819 (FilterGroupOnUnopenedRecordRef); 1 DO mutant (dos4 x2)"
+    "issue": "#7819, #8254",
+    "note": "PR-130: named in #7819 (FilterGroupOnUnopenedRecordRef); 1 DO mutant (dos4 x2); PR-673: #8254's maintainer comment of 2026-11-28 serves FilterGroup on a not-open RecordRef, but u7819-refusals' cell is still refused on edge-2dc353892"
   },
   {
     "key": "NotRun: out-of-scope: Page.Run with RecordRef as the record",
@@ -2166,14 +2171,14 @@
   {
     "key": "NotRun: out-of-scope: a parameters string without the XML declaration in this form, given to Report.SaveAs (which character BC's filter error names is not pinned)",
     "state": "open",
-    "issue": "#7908",
-    "note": "PR-130: #7908's family; its fix covers two measured layouts, and DO's string has another (not reproduced); 2 DO mutants (dos4 x2)"
+    "issue": "#9502",
+    "note": "PR-678 (R1342): a mutant-only row, still sighted 2 times in code's full-DO store (do1, edge-c15a53a36, a run stopped for heat; read as accepted). PR-668: re-pointed from #7908, closed as a duplicate of #9502. PR-130: #7908's family; its fix covers two measured layouts, and DO's string has another (not reproduced); 2 DO mutants (dos4 x2)"
   },
   {
     "key": "NotRun: out-of-scope: a parameters string without the XML declaration in this form, given to Report.RunRequestPage (which character BC's filter error names is not pinned)",
     "state": "open",
-    "issue": "#7908",
-    "note": "PR-130: reproduced on edge-4ebfe7913 with #7908's WriteTo form through RunRequestPage (SaveAs now runs it); commented on #7908; 1 DO mutant (dos4 x2)"
+    "issue": "#9502",
+    "note": "PR-668: re-pointed from #7908, closed as a duplicate of #9502. PR-130: reproduced on edge-4ebfe7913 with #7908's WriteTo form through RunRequestPage (SaveAs now runs it); commented on #7908; 1 DO mutant (dos4 x2)"
   },
   {
     "key": "NotRun: out-of-scope: XmlDocument.ReadFrom of something that is not an InStream",
@@ -2190,13 +2195,13 @@
     "key": "NotRun: out-of-scope: the ModalPageHandler GeneralJournalBatchesPageHandler, which takes a TestPage or TestRequestPage, in a session without a client (--no-client): BC fails a TestPage open there (al-runner issue N), and",
     "state": "open",
     "issue": "#8028",
-    "note": "PR-131: a TestPage handler under --no-client (PR-65's --no-client runs); al-runner's text cites #8028; 2080 error mutant(s) in non-DO/DC stores (PR-65/bd.new.sqlite=2080)"
+    "note": "PR-647: 26 on current main-10dd50ecb (R-975 sweep row 7 re-run), among them all 19 tests al-runner FAILED there on edge-a184cfc79 (15 with the client-callback Confirm text, 2 Assert.ExpectedError, 2 'UI handlers were not executed'): fewer cells measured, no wrong verdict (a refusal never scores). Was: PR-131: a TestPage handler under --no-client (PR-65's --no-client runs); al-runner's text cites #8028; 2080 error mutant(s) in non-DO/DC stores (PR-65/bd.new.sqlite=2080)"
   },
   {
     "key": "NotRun: out-of-scope: the login: which login events BC raises in a session without a client (--no-client) is not pinned, and this test codeunit can see what the login leaves",
     "state": "open",
     "issue": "#8273",
-    "note": "PR-135: reproduced on edge-4ebfe7913 (an OnAfterLogin subscriber, a test that reads its row; refused under --no-client only, an opt-in: V3_NO_CLIENT_DEFAULT is false). Was: PR-131, 1271 error mutant(s) (PR-65/vat.new.sqlite=1271)"
+    "note": "PR-647: 68 on current main-10dd50ecb (R-975 sweep row 8 re-run): the same 68 tests, joined per test, that ledger key 'Company Triggers OnCompanyOpen(Completed) ... CurrentClientType' (#8028, now fixed) refused on edge-a184cfc79; with that part fixed, this is what holds that project's baseline. Was: PR-135: reproduced on edge-4ebfe7913 (an OnAfterLogin subscriber, a test that reads its row; refused under --no-client only, an opt-in: V3_NO_CLIENT_DEFAULT is false). Was: PR-131, 1271 error mutant(s) (PR-65/vat.new.sqlite=1271)"
   },
   {
     "key": "NotRun: out-of-scope: a stale Audit File Export Line buffer from an Insert older than the last Commit but one, written after the new transaction touched the table",
@@ -2320,8 +2325,8 @@
   {
     "key": "NotRun: out-of-scope: A guarded Codeunit.Run ends a transaction while Consistent(false) marks table G/L Entry (only Commit() is pinned)",
     "state": "open",
-    "issue": "#7586",
-    "note": "PR-131: named in #7586; 4 error mutant(s) in non-DO/DC stores (R-902/vat.sqlite=4)"
+    "issue": "#7586, #9469",
+    "note": "PR-131: named in #7586; 4 error mutant(s) in non-DO/DC stores (R-902/vat.sqlite=4); PR-673: #9469 now lists the G/L Entry test (ERM-Purchase 134328) among its open items"
   },
   {
     "key": "NotRun: out-of-scope: a failing worker of a background task enqueued with ErrorLevel Error or Warning (not pinned)",
@@ -2356,8 +2361,8 @@
   {
     "key": "NotRun: out-of-scope: FieldRef.CalcField of a field that is not a FlowField (not pinned)",
     "state": "open",
-    "issue": "#8001",
-    "note": "PR-131: named in #8001; 4 error mutant(s) in non-DO/DC stores (R-940/blobst.run.sqlite=1, R-962/dataclass.run.sqlite=3)"
+    "issue": "#8001, #8486",
+    "note": "PR-131: named in #8001; 4 error mutant(s) in non-DO/DC stores (R-940/blobst.run.sqlite=1, R-962/dataclass.run.sqlite=3); PR-673: #8486 §1 names this text verbatim; an invented cell is still refused on edge-2dc353892"
   },
   {
     "key": "NotRun: out-of-scope: IsolatedStorage.Get of a missing key into a SecretText as a statement (error text not pinned)",
@@ -2440,8 +2445,8 @@
   {
     "key": "NotRun: out-of-scope: RecordRef.FieldCount on a RecordRef that is not open: BC's error text, and whether Get(RecordId) opens the table of the RecordId, are not pinned (docs/probes-needed.md)",
     "state": "open",
-    "issue": "#7760",
-    "note": "PR-131: named in #7760; 2 error mutant(s) in non-DO/DC stores (R-913/peppol.sqlite=1, R-961/uptags.run.sqlite=1)"
+    "issue": "#7760, #8254",
+    "note": "PR-131: named in #7760; 2 error mutant(s) in non-DO/DC stores (R-913/peppol.sqlite=1, R-961/uptags.run.sqlite=1); PR-673: #8254's maintainer comment of 2026-11-28 serves FieldCount on a not-open RecordRef; an invented cell runs on edge-2dc353892 (one repro run, not a re-run of the refused tests)"
   },
   {
     "key": "NotRun: out-of-scope: DotNet System.Security.Cryptography.XNCertificates.CertificateRequest.CreateSelfSigned raised the .NET exception System.ArgumentException: <message>; the text AL would see is not pinned (ADR-N secti",
@@ -2614,5 +2619,794 @@
     "state": "open",
     "note": "PR-161: refused on edge-4ebfe7913 for Format(Char 'a', 0, '<Number>'); BC 28.4 (bc3, dev-endpoint runner) answers 97, and Format(C) / Format(C, 0, 9) answer the character (invented probe /coord/handoff/PR-161/probe, codeunit 91564); met in a probe helper, no corpus sighting yet",
     "issue": "#8348"
+  },
+  {
+    "key": "NotRun: out-of-scope: the value of field <x> of platform table <x> is not known for field <x> of table <x>, a TableRelation without a field of a shape not measured: no corpus test pins it (docs/probes-needed.md)",
+    "state": "open",
+    "issue": "#8592",
+    "note": "PR-678 (R1342): still refused on edge-2dc353892 for 6 of 6 previously refused test(s) (the DO baseline triage, against PR-649's on main-10dd50ecb); 6 in code's full-DO store (edge-c15a53a36). PR-497: seen on e5176a9fd in DOTests' stores (14: (test 14)); family relationfieldno (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: RecordRef.KeyIndex on a RecordRef that is not open: BC's error text, and whether Get(RecordId) opens the table of the RecordId, are not pinned (docs/probes-needed.md)",
+    "state": "open",
+    "issue": "#8254",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (8: (mutant 8)); family recordref-not-open (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.IO.Compression.ZipArchive.Dispose: a .NET write over the bytes an AL OutStream held before the call (what the Blob then holds is not pinned)",
+    "state": "open",
+    "issue": "#7924",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (5: (test 4, mutant 1)); family zip-archive (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: Report.SaveAs as Pdf of report <x>: not measured on BC. Never measured: data items = another tree (measured: one; three top-level; two top-level). Nearest measured rows differ in: data items another",
+    "state": "open",
+    "issue": "#10378",
+    "note": "PR-683: re-pointed from #9266 (closed; it fixed chains) to #10378 (PR-682: DO's report is a tree that branches below the top; with no rows BC 28.4 raises the empty-report error, and #10378's repro passes on bc2). Its sightings now carry the newer wording, the next row. PR-678 (R1342): not sighted under this key on edge-2dc353892 (18 BC.History stores, the DO baseline triage) or in code's full-DO store (edge-c15a53a36); DO's report test is refused there under a newer wording of the same text, for a tree #9266's fix does not cover. PR-497: seen on e5176a9fd in DOTests' stores (5: (mutant 4, test 1)); family saveas-pdf-tree (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: Report.SaveAs as Pdf of report <x>: not measured on BC. Never measured: data items = another tree (measured: one; one inside one inside one, the top one breaks as measured; one inside one inside one",
+    "state": "open",
+    "issue": "#10378",
+    "note": "PR-683: the newer wording of the row above (al-runner's measured list now names chains). Seen on main-10dd50ecb (PR-649's DO baseline triage: 1 test) and edge-2dc353892 (PR-678's: 1 test), and in code's full-DO store (do1, edge-c15a53a36: 5, mutant 4 and test 1, PR-497's counts for the row above). PR-682 reduced it to a parent with two child data items and no rows and filed #10378 (BC 28.4 on bc2: the empty-report error; its repro passes there)"
+  },
+  {
+    "key": "NotRun: out-of-scope: an action left another row (another primary key) in Rec with changes to save (not pinned)",
+    "state": "open",
+    "issue": "#7821",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (4: (mutant 4)); family page-row-state (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: GoToKey on a list that opened on the last row of its descending view, with more rows above the rows it holds than a window (not pinned)",
+    "state": "open",
+    "issue": "#9500",
+    "note": "PR-678 (R1342): still refused on edge-2dc353892 for 2 of 2 previously refused test(s) (the DO baseline triage, against PR-649's). PR-668: re-pointed from #8172, closed as a duplicate of #9500. PR-497: seen on e5176a9fd in DOTests' stores (4: (test 4)); family gotokey-descending (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: SetRange or SetFilter of Code <x> into a BigInteger field in a shape no cell measures (assumption setrange-other-type-convert)",
+    "state": "open",
+    "issue": "#9263",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (4: (mutant 4)); family filter-number-field (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: The test result of an error whose text is not pinned (probe wanted: the missing-object text: it ends with the emit version of the run's BC build, which is not known (the run has no BC build to read",
+    "state": "by-design",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (4: (mutant 4)); unpinned-error-text: by design"
+  },
+  {
+    "key": "NotRun: out-of-scope: SystemRowVersion of a row of Service Invoice Header that the open transaction inserted before a row version sent ahead of it: BC gives the row its row version when it sends it, this runtime the Inse",
+    "state": "open",
+    "issue": "#10074",
+    "note": "PR-678 (R1342): a mutant-only row, still sighted 3 times in code's full-DO store (do1, edge-c15a53a36, a run stopped for heat; read as accepted, one pin behind 2dc353892). PR-668: re-pointed from #8993, closed as a duplicate of #10074. PR-497: seen on e5176a9fd in DOTests' stores (3: (mutant 3)); family rowversion (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: CopyStream from an untouched handle into a DotNet stream",
+    "state": "open",
+    "issue": "#7760",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (2: (mutant 2)); family untouched-handle (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet Newtonsoft.Json.JsonTextWriter.WritePropertyName: <x> is an instance member and the variable holds no object",
+    "state": "open",
+    "issue": "#8219",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (2: (mutant 2)); family json-writer (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: event getprintername: codeunit <x>.OnAfterFindPrinter subscribes to its publisher by the id N; that BC binds it as it binds the name is measured for other publisher kinds and events only (al-runner",
+    "state": "open",
+    "issue": "#8470",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (2: (mutant 2)); family subscriber-by-id (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: event onafterreleasepurchasedoc: codeunit <x>.OnAfterReleasePurchaseDoc subscribes to its publisher by the id N; that BC binds it as it binds the name is measured for other publisher kinds and event",
+    "state": "open",
+    "issue": "#8470",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (2: (test 2)); family subscriber-by-id (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: Record.SetFilter(): a record handed by value whose view the probe did not measure (a filter in filter group N or in a group other than -N, N, N and N, the caller standing in a group other than N and",
+    "state": "open",
+    "issue": "#8596",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (2: (mutant 1, test 1)); family by-value-view (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: SetFilter: a Boolean filter value under GlobalLanguage N (the words of that language are not pinned)",
+    "state": "by-design",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (2: (test 2)); culture-dependent, answered from Linux BC's culture data, not filed (R1210)"
+  },
+  {
+    "key": "NotRun: out-of-scope: the caption of a page with DataCaptionExpression and no source table (not pinned)",
+    "state": "open",
+    "issue": "#9508",
+    "note": "PR-678 (R1342): still refused on edge-2dc353892 for 1 of 1 previously refused test(s) (the DO baseline triage, against PR-649's). PR-668: re-pointed from #8004, closed as a duplicate of #9508. PR-497: seen on e5176a9fd in DOTests' stores (2: (test 2)); family datacaption-no-source (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: a list without the new-row line that lost its only row to an action (not pinned)",
+    "state": "open",
+    "issue": "#7821",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (1: (mutant 1)); family page-row-state (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: a read of the content of a placeholder Pdf of report Standard Statement (the runtime writes a placeholder, not BC's rendering: only that the output exists and is not empty, and that a PDF starts wit",
+    "state": "by-design",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (1: (mutant 1)); placeholder-pdf: by design"
+  },
+  {
+    "key": "NotRun: out-of-scope: conversion of Integer N to Date",
+    "state": "unexamined",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (1: (mutant 1)); no family or issue yet (one sighting; no BC check)"
+  },
+  {
+    "key": "NotRun: out-of-scope: ordering of the character U+NC (no collation weight)",
+    "state": "open",
+    "issue": "#8203",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (1: (mutant 1)); family collation-no-weight (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: Report.SaveAs#N to an untouched handle, which is not an OutStream",
+    "state": "open",
+    "issue": "#7760",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (1: (mutant 1)); family untouched-handle (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: SystemRowVersion of a row of Service Header that the open transaction inserted before a row version sent ahead of it: BC gives the row its row version when it sends it, this runtime the Insert's",
+    "state": "open",
+    "issue": "#10074",
+    "note": "PR-678 (R1342): not decided. Its one mutant (an Email-area store) has no mutant at the same site in code's full-DO store (do1, edge-c15a53a36), so nothing re-ran it. PR-668: re-pointed from #8993, closed as a duplicate of #10074. PR-497: seen on e5176a9fd in DOTests' stores (1: (mutant 1)); family rowversion (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: the test ends while the error of a duplicate-key Insert into table CDO Setup is deferred: whether the test runner raises it at the end of the test is measured only for the default TransactionModel",
+    "state": "open",
+    "issue": "#10317",
+    "note": "PR-678 (R1342): not decided. In code's full-DO store (do1, edge-c15a53a36) the mutant's site (the setup wizard page, remove-not) is no-coverage, so no test reached it; #10317 is open. PR-669: filed as #10317 (2026-12-04). #8267 is closed as not planned, and #8289 covers only leaving an asserterror body. BC 28.4 (bc2) PASSES a TransactionModel AutoRollback test that ends with a deferred duplicate-key Insert (2 runs): the held insert rolls back with its error. al-runner edge-c15a53a36 refuses that test with this key. The default model, AutoCommit and None agree with BC. Which TransactionModel the sighted test used is not re-checked (PR-497's DOTests stores). PR-668: #8267 is closed (not planned, 'answered'). PR-497: seen on e5176a9fd in DOTests' stores (1: (mutant 1)); family deferred-duplicate-insert (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: view condition <x>",
+    "state": "unexamined",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (1: (mutant 1)); no family or issue yet (one sighting; no BC check)"
+  },
+  {
+    "key": "NotRun: out-of-scope: XmlAttributeCollection method on something else",
+    "state": "open",
+    "issue": "#8486",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (1: (mutant 1)); family xml-attribute-collection (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: XmlNode as XML content (only XML nodes and text are pinned)",
+    "state": "open",
+    "issue": "#8084",
+    "note": "PR-497: seen on e5176a9fd in DOTests' stores (1: (mutant 1)); family xml-node (v3-refusal-cost.ts, PR-492/493)"
+  },
+  {
+    "key": "NotRun: out-of-scope: the decimalformatter of a report column: AutoFormatType N while codeunit <x>.ResolveAutoFormatTypes subscribes to OnResolveAutoFormat of Auto Format and can set its result (BC resolves the format th",
+    "state": "open",
+    "issue": "#8011",
+    "note": "PR-498: seen on e5176a9fd in BC.History Base Application 28.6 x Tests-Fixed Asset's baseline (43: (test 43)); #8011 step 2 (the AutoFormatTranslate event); here Base Application runs as an app under test, so its own Amount Auto Format subscriber counts as an outside subscriber (the maintainer, #8011, 2026-11-17)"
+  },
+  {
+    "key": "NotRun: out-of-scope: a permission denial (modify permission on object type N id N) where an inherent permission is not read: an indirect [InherentPermissions] attribute",
+    "state": "open",
+    "issue": "#8066",
+    "note": "PR-498: seen on e5176a9fd in BC.History Base Application 28.6 x Tests-Fixed Asset's baseline (42: (test 42)); #8066's text"
+  },
+  {
+    "key": "NotRun: out-of-scope: a permission denial (read permission on object type N id N) whose error is not pinned yet (a read other than FindFirst that finds no row on a table that has rows); the test is not run",
+    "state": "unexamined",
+    "note": "PR-498: seen on e5176a9fd in BC.History Base Application 28.6 x Tests-Fixed Asset's baseline (25: (test 25)); not searched or reduced yet (outside PR-498's top three)"
+  },
+  {
+    "key": "NotRun: out-of-scope: AutoFormatType N while codeunit <x>.ResolveAutoFormatTypes subscribes to OnResolveAutoFormat of Auto Format and can set its result (BC resolves the format through that event, which the runtime does",
+    "state": "open",
+    "issue": "#8011",
+    "note": "PR-498: seen on e5176a9fd in BC.History Base Application 28.6 x Tests-Fixed Asset's baseline (24: (test 24)); #8011 step 2 (the AutoFormatTranslate event); here Base Application runs as an app under test, so its own Amount Auto Format subscriber counts as an outside subscriber (the maintainer, #8011, 2026-11-17)"
+  },
+  {
+    "key": "NotRun: out-of-scope: SetValue of a text into a Text page variable with a TableRelation (whether BC takes the related row's stored value is not pinned)",
+    "state": "open",
+    "issue": "#9336",
+    "note": "PR-678 (R1342): still refused on edge-2dc353892 for 1 of 1 previously refused test(s) (BC.History row 2). PR-667/668: #9336 is closed (completed). On edge-c15a53a36 its invented repro matches BC in all 4 cells (exact key, lower case, prefix, no row) and in the comment cells it defines. The 2 comment cells it leaves undefined (a relation with a filter, a relation to a non-key field) are not reproduced. A passing repro is not a re-run, so this row stays open until the Fixed Asset baseline (PR-499 project 2) is re-run. PR-498: seen on e5176a9fd in BC.History Base Application 28.6 x Tests-Fixed Asset's baseline (20: (test 20)); filed by PR-498: BC 28.4 (bc1) takes the related row's key (case, prefix) or raises its does-not-exist error"
+  },
+  {
+    "key": "NotRun: out-of-scope: a permission denial (insert permission on object type N id N) whose error is not pinned yet (made by the runtime for a page, report, xmlport or validation; ADR-N probes PN-PN); the test is not run",
+    "state": "unexamined",
+    "note": "PR-498: seen on e5176a9fd in BC.History Base Application 28.6 x Tests-Fixed Asset's baseline (2: (test 2)); not searched or reduced yet (outside PR-498's top three)"
+  },
+  {
+    "key": "NotRun: out-of-scope: an earlier test of this codeunit was refused before it started (HideAllowPaymentExportForNonPaymentBatches: not run (handler GeneralJournalBatchesModalPageHandler: Cryptography Managem): part of its",
+    "state": "unexamined",
+    "note": "PR-498: seen on e5176a9fd in BC.History Base Application 28.6 x Tests-Fixed Asset's baseline (2: (test 2)); not searched or reduced yet (outside PR-498's top three)"
+  },
+  {
+    "key": "NotRun: out-of-scope: Fin. Charge Comment Sheet.__datacaption_N: <x> beside a page procedure named Caption, in a form BC was not measured on (the pinned forms are on Card and List pages, one procedure of a measured signa",
+    "state": "unexamined",
+    "note": "PR-498: seen on e5176a9fd in BC.History Base Application 28.6 x Tests-Fixed Asset's baseline (2: (test 2)); not searched or reduced yet (outside PR-498's top three)"
+  },
+  {
+    "key": "NotRun: out-of-scope: handler GeneralJournalBatchesModalPageHandler: Cryptography Management Impl..GetEncryptionKeyAsStream: builtin System.ExportEncryptionKey#N is not implemented",
+    "state": "unexamined",
+    "note": "PR-498: seen on e5176a9fd in BC.History Base Application 28.6 x Tests-Fixed Asset's baseline (2: (test 2)); not searched or reduced yet (outside PR-498's top three)"
+  },
+  {
+    "key": "NotRun: out-of-scope: a request page handler error with an OnQueryClosePage that answers false (close not pinned)",
+    "state": "unexamined",
+    "note": "PR-498: seen on e5176a9fd in BC.History Base Application 28.6 x Tests-Fixed Asset's baseline (1: (test 1)); not searched or reduced yet (outside PR-498's top three)"
+  },
+  {
+    "key": "NotRun: out-of-scope: an error raised by OnNewRecord or OnAfterGetCurrRecord at the open of a page over an empty view, or at a read of it after a filter emptied it (what BC does with the error is not pinned)",
+    "state": "unexamined",
+    "note": "PR-498: seen on e5176a9fd in BC.History Base Application 28.6 x Tests-Fixed Asset's baseline (1: (test 1)); not searched or reduced yet (outside PR-498's top three)"
+  },
+  {
+    "key": "NotRun: out-of-scope: conversion of TestPage control to Code[N]",
+    "state": "unexamined",
+    "note": "PR-498: seen on e5176a9fd in BC.History Base Application 28.6 x Tests-Fixed Asset's baseline (1: (test 1)); not searched or reduced yet (outside PR-498's top three)"
+  },
+  {
+    "key": "NotRun: out-of-scope: report column Ins__Coverage_Ledger_Entry__Amount: column Ins__Coverage_Ledger_Entry__Amount reads a field of the data item Ins. Coverage Ledger Entry nested below its own (when BC reads it is not im",
+    "state": "unexamined",
+    "note": "PR-498: seen on e5176a9fd in BC.History Base Application 28.6 x Tests-Fixed Asset's baseline (1: (test 1)); not searched or reduced yet (outside PR-498's top three)"
+  },
+  {
+    "key": "NotRun: out-of-scope: report column Maintenance_Ledger_Entry__Amount: column Maintenance_Ledger_Entry__Amount reads a field of the data item Maintenance Ledger Entry nested below its own (when BC reads it is not implemen",
+    "state": "unexamined",
+    "note": "PR-498: seen on e5176a9fd in BC.History Base Application 28.6 x Tests-Fixed Asset's baseline (1: (test 1)); not searched or reduced yet (outside PR-498's top three)"
+  },
+  {
+    "key": "NotRun: out-of-scope: RecordRef.GetTable of a record: a record handed by value whose view the probe did not measure (a filter in filter group N or in a group other than -N, N, N and N, the caller standing in a group othe",
+    "state": "fixed",
+    "issue": "#8596",
+    "note": "PR-678 (R1342): 81 previously refused test(s) run on edge-2dc353892 (BC.History re-sweep, rows 1 and 102; PR-499's stores hold 81 sightings of this key, 69 and 12, not the 83 its note said, a count this sweep could not reproduce from them), none still refused for it (4 now another refusal, Text into a Guid field #9656; 0 not reached); 0 sightings in any of the 18 stores or the DO stores (was: PR-499: 83 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'Record.SetFilter(): a record handed by value whose view the probe did not measure')"
+  },
+  {
+    "key": "NotRun: out-of-scope: Database.CurrentTransactionType after a test method of the codeunit that did not run to its end and could set it (the type it left is not known)",
+    "state": "fixed",
+    "issue": "#8800",
+    "note": "PR-678 (R1342): 74 previously refused test(s) run on edge-2dc353892 (BC.History re-sweep, rows 10 and 53), none still refused for it (71 now another refusal: 58 xRec in a table procedure #9498 and 4 cascades after it, 7 Api Web Service has no provider #8259 and 1 cascade after it, 1 number sequence #8002; 0 not reached); 0 sightings in any of the 18 stores or the DO stores (was: PR-499: 74 on the BC.History re-sweep (edge e5176a9fd); nearest: issue #8800 'CurrentTransactionType: probe the write paths that still refuse' and #9491 'CurrentTransactionType saved and set back'; exact shape not named (confirm). PR-668: #9491 dropped (closed as a duplicate of #8800))"
+  },
+  {
+    "key": "NotRun: out-of-scope: xRec in a table procedure called through other code on a record whose trigger or procedure runs: real BC hands it the running call's xRec in the shapes XRecTableProcThroughCodeunit.al and XRecTableP",
+    "state": "open",
+    "issue": "#9498",
+    "note": "PR-499: 66 on the BC.History re-sweep (edge e5176a9fd); issue #9498"
+  },
+  {
+    "key": "NotRun: out-of-scope: GetUrl(ClientType::ODataVN) of an object published as a web service: the address with its service name is not built",
+    "state": "open",
+    "issue": "#7586",
+    "note": "PR-499: 41 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'GetUrl(ClientType::ODataVN; the call had N arguments)'; cause differs (web-service object), no exact issue found"
+  },
+  {
+    "key": "NotRun: out-of-scope: SetRange or SetFilter of Integer N into a Code[N] field in a shape no cell measures (assumption setrange-other-type-convert)",
+    "state": "unexamined",
+    "issue": "#7775",
+    "note": "PR-499: 35 on the BC.History re-sweep (edge e5176a9fd); nearest #9263 is the other direction (a Code value on a BigInteger or Integer field)"
+  },
+  {
+    "key": "NotRun: out-of-scope: SetRange or SetFilter of Text <x> into a Guid field in a shape no cell measures (assumption setrange-other-type-convert)",
+    "state": "open",
+    "issue": "#9656",
+    "note": "PR-678 (R1342): 4 on edge-2dc353892 (BC.History row 1, tests the GetTable row #8596 held on e5176a9fd); #9656 names it as an open item (SetFilter on a Guid field with a Text literal as the %1 value)"
+  },
+  {
+    "key": "NotRun: out-of-scope: an Option variable handed directly to an event publisher's <x> Option parameter with another member list, which a subscriber hears, from a place the probe does not measure (assumption var-option-hea",
+    "state": "open",
+    "issue": "#9458",
+    "note": "PR-499: 31 on the BC.History re-sweep (edge e5176a9fd); issue #9458 title 'Carried Option member lists: open shapes, probes and cleanups after the var Option fix' (closed relatives #8384, #8971)"
+  },
+  {
+    "key": "NotRun: out-of-scope: store error the value of field <x> of platform table <x> is not known for field <x> of table <x>, a TableRelation without a field of a shape not measured: no corpus test pins it (docs/probes-needed.",
+    "state": "open",
+    "issue": "#8592",
+    "note": "PR-499: 22 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'the value of field <x> of platform table <x> is not known for field <x> of table <x>, a TableRelation without...'. PR-678 (R1342): still refused on edge-2dc353892 for 22 of 22 previously refused test(s) (BC.History row 9)"
+  },
+  {
+    "key": "NotRun: out-of-scope: Report <x>: report property maximumdatasetsize is not supported yet",
+    "state": "unexamined",
+    "issue": "#7775",
+    "note": "PR-499: 20 on the BC.History re-sweep (edge e5176a9fd); nearest #8080 is the same catch-all for other report properties (InherentPermissions, InherentEntitlements)"
+  },
+  {
+    "key": "NotRun: out-of-scope: the request page of report <x> (only a static Report.Run or RunModal in a test method of a processing-only report with one empty data item and an empty request page, without a handler or Report.Run",
+    "state": "open",
+    "issue": "#8084, #8976",
+    "note": "PR-499: 19 on the BC.History re-sweep (edge e5176a9fd); nearest: ledger key '[ReportHandler] for report <x>, which is not a processing-only report' (#8084) and issue #8976 (processing-only report, no request page)"
+  },
+  {
+    "key": "NotRun: out-of-scope: install routine codeunit <x>.OnInstallAppPerCompany could not run: a raw control character inside a JSON string where it was not measured (not pinned) [in codeunit N <x>.ParseDataInputsJsonl at Test",
+    "state": "unexamined",
+    "issue": "#7775",
+    "note": "PR-499: 18 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'install routine codeunit <x>.OnInstallAppPerCompany could not run: a raw control character inside a JSON string' (ledger row exists, open, no issue number)"
+  },
+  {
+    "key": "NotRun: out-of-scope: A guarded Codeunit.Run ends a transaction while Consistent(false) marks table Sequence No. Preview State (only Commit() is pinned)",
+    "state": "open",
+    "issue": "#7586, #9469",
+    "note": "PR-499: 15 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'A guarded Codeunit.Run ends a transaction while Consistent(false) marks table G/L Entry'; also issue #9469 'Guarded Codeunit.Run with Consistent(false): open mark and filter shapes'"
+  },
+  {
+    "key": "NotRun: out-of-scope: a Worksheet with DataCaptionExpression that AL code opened with a handler or a Trap, outside the measured cells: AL code handed no record; BC runs the expression at the open, main does not (the expr",
+    "state": "open",
+    "issue": "#9508",
+    "note": "PR-499: 15 on the BC.History re-sweep (edge e5176a9fd); issue #9508"
+  },
+  {
+    "key": "NotRun: out-of-scope: OnRegisterAssistedSetup raised to the login subscribers of the apps under test before the first test: CurrentClientType outside a test method in a session without a client (--no-client): what BC doe",
+    "state": "open",
+    "issue": "#8028",
+    "note": "PR-499: 14 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'the ModalPageHandler GeneralJournalBatchesPageHandler, which takes a TestPage ... in a session without a client (--no-client)'; issue #8028 (--no-client)"
+  },
+  {
+    "key": "NotRun: out-of-scope: TestPage.Trap in a session without a client (--no-client): BC fails it there (al-runner issue N), and its error is not measured",
+    "state": "open",
+    "issue": "#8028",
+    "note": "PR-499: 14 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'the ModalPageHandler GeneralJournalBatchesPageHandler, which takes a TestPage ... in a session without a client (--no-client)'; issue #8028 (--no-client)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Xml.XmlTextWriter.WriteEndElement raised the .NET exception System.InvalidOperationException: <message>; the text AL would see is not pinned (ADR-N section N)",
+    "state": "open",
+    "issue": "#7924",
+    "note": "PR-499: 12 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlTextWriter.WriteEndDocument raised the .NET exception' (#7924)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Xml.XmlDocument.Validate raised the .NET exception System.InvalidOperationException: <message>; the text AL would see is not pinned (ADR-N section N)",
+    "state": "open",
+    "issue": "#7924",
+    "note": "PR-499: 10 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlTextWriter.WriteEndDocument raised the .NET exception' (#7924)"
+  },
+  {
+    "key": "NotRun: out-of-scope: SystemRowVersion of a row of Sustainability Jnl. Batch that the open transaction inserted before a row version sent ahead of it: BC gives the row its row version when it sends it, this runtime the I",
+    "state": "open",
+    "issue": "#10074",
+    "note": "PR-499: 10 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'SystemRowVersion of a row of Service Header that the open transaction inserted before a row version sent ahead'. PR-668: re-pointed from #8993, closed as a duplicate of #10074. PR-678 (R1342): still refused on edge-2dc353892 for 10 of 10 previously refused test(s) (BC.History row 15)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.TimeZoneInfo.GetUtcOffset: refused by policy: member <x> (the Windows zone data BC reads differs from the IANA data of a non-Windows .NET host); off Windows it runs only for one DateTi",
+    "state": "open",
+    "issue": "#9646, #8012",
+    "note": "PR-499: 9 on the BC.History re-sweep (edge e5176a9fd); nearest: issue #9480 'DotNet DateTime kind, TimeZoneInfo and AM/PM text: open shapes' and #8012 'TimeZoneInfo.SupportsDaylightSavingTime is true on Linux for Windows time zones that have none'; ledger TimeZoneInfo.Local is by-design but its policy text differs. PR-668: re-pointed from #9480, closed as a duplicate of #9646. PR-678 (R1342): still refused on edge-2dc353892 for 9 of 9 previously refused test(s) (BC.History rows 94: 8, 80: 1)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.TimeZoneInfo.FindSystemTimeZoneById raised the .NET exception System.TimeZoneNotFoundException: <message>; the text AL would see is not pinned (ADR-N section N)",
+    "state": "open",
+    "issue": "#7924",
+    "note": "PR-499: 7 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlTextWriter.WriteEndDocument raised the .NET exception' (#7924)"
+  },
+  {
+    "key": "NotRun: out-of-scope: FindSet on the Company table: the database may hold companies this runtime does not know; name them with --companies NAME[,NAME...] (serve: the <x> field); <x> needs test data (ADR-N decision Na)",
+    "state": "open",
+    "issue": "#7775",
+    "note": "PR-499: 6 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'FindSet on the Company table: the database may hold companies this runtime does not know'"
+  },
+  {
+    "key": "NotRun: out-of-scope: a page opened on a record: a record handed by value whose view the probe did not measure (a filter in filter group N or in a group other than -N, N, N and N, the caller standing in a group other tha",
+    "state": "open",
+    "issue": "#8596",
+    "note": "PR-499: 6 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'Record.SetFilter(): a record handed by value whose view the probe did not measure'. PR-678 (R1342): still refused on edge-2dc353892 for 6 of 6 previously refused test(s) (BC.History row 40)"
+  },
+  {
+    "key": "NotRun: out-of-scope: Record.SetCurrentKey(): a record handed by value whose view the probe did not measure (a filter in filter group N or in a group other than -N, N, N and N, the caller standing in a group other than N",
+    "state": "fixed",
+    "issue": "#8596",
+    "note": "PR-678 (R1342): 5 previously refused test(s) run on edge-2dc353892 (BC.History re-sweep, row 98), none still refused for it (0 now another refusal, 0 not reached) (was: PR-499: 5 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'Record.SetFilter(): a record handed by value whose view the probe did not measure')"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.DateTimeOffset.Parse raised the .NET exception System.FormatException: <message>; the text AL would see is not pinned (ADR-N section N)",
+    "state": "open",
+    "issue": "#7924",
+    "note": "PR-499: 4 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlTextWriter.WriteEndDocument raised the .NET exception' (#7924)"
+  },
+  {
+    "key": "NotRun: out-of-scope: Notification.Send without a SendNotificationHandler in a session without a client (--no-client): what BC does there is not pinned (probe wanted, docs/probes-needed.md <x>)",
+    "state": "open",
+    "issue": "#8028",
+    "note": "PR-499: 4 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'the ModalPageHandler GeneralJournalBatchesPageHandler, which takes a TestPage ... in a session without a client (--no-client)'; issue #8028 (--no-client)"
+  },
+  {
+    "key": "NotRun: out-of-scope: Record.SetRecFilter(): a record handed by value whose view the probe did not measure (a filter in filter group N or in a group other than -N, N, N and N, the caller standing in a group other than N",
+    "state": "open",
+    "issue": "#8596",
+    "note": "PR-499: 4 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'Record.SetFilter(): a record handed by value whose view the probe did not measure'"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Data.DataTable.Columns: <x> is an instance member and the variable holds no object",
+    "state": "open",
+    "issue": "#8036 §1",
+    "note": "PR-499: 3 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlNode.InnerXml: ... instance member and the variable holds no object' (#8036 §1)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Security.Cryptography.Xml.EncryptedXml.EncryptData raised the .NET exception System.ArgumentNullException: <message>; the text AL would see is not pinned (ADR-N section N)",
+    "state": "open",
+    "issue": "#7924",
+    "note": "PR-499: 3 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlTextWriter.WriteEndDocument raised the .NET exception' (#7924)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.TimeZoneInfo.IsDaylightSavingTime: refused by policy: member <x> (the Windows zone data BC reads differs from the IANA data of a non-Windows .NET host)",
+    "state": "open",
+    "issue": "#9646, #8012",
+    "note": "PR-499: 3 on the BC.History re-sweep (edge e5176a9fd); nearest: issue #9480 'DotNet DateTime kind, TimeZoneInfo and AM/PM text: open shapes' and #8012 'TimeZoneInfo.SupportsDaylightSavingTime is true on Linux for Windows time zones that have none'; ledger TimeZoneInfo.Local is by-design but its policy text differs. PR-668: re-pointed from #9480, closed as a duplicate of #9646. PR-678 (R1342): still refused on edge-2dc353892 for 3 of 3 previously refused test(s) (BC.History row 94)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Xml.XmlTextWriter.WriteProcessingInstruction: <x> is an instance member and the variable holds no object",
+    "state": "open",
+    "issue": "#8036 §1",
+    "note": "PR-499: 3 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlNode.InnerXml: ... instance member and the variable holds no object' (#8036 §1)"
+  },
+  {
+    "key": "NotRun: out-of-scope: FieldRef.Value of BigInteger N into a Blob (not pinned)",
+    "state": "open",
+    "issue": "#8213",
+    "note": "PR-499: 3 on the BC.History re-sweep (edge e5176a9fd); nearest: ledger key 'conversion of Text <x> to Blob' (#8213, FieldRef into a Blob); no exact issue found"
+  },
+  {
+    "key": "NotRun: out-of-scope: Record.SetRange(): a record handed by value whose view the probe did not measure (a filter in filter group N or in a group other than -N, N, N and N, the caller standing in a group other than N and",
+    "state": "open",
+    "issue": "#8596",
+    "note": "PR-499: 3 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'Record.SetFilter(): a record handed by value whose view the probe did not measure'. PR-678 (R1342): still refused on edge-2dc353892 for 3 of 3 previously refused test(s) (BC.History row 2)"
+  },
+  {
+    "key": "NotRun: out-of-scope: call <x>: an Option variable handed to a <x> Option parameter with another member list, from a caller the probe does not measure (not pinned)",
+    "state": "open",
+    "issue": "#9458",
+    "note": "PR-499: 3 on the BC.History re-sweep (edge e5176a9fd); issue #9458 title 'Carried Option member lists: open shapes, probes and cleanups after the var Option fix' (closed relatives #8384, #8971)"
+  },
+  {
+    "key": "NotRun: out-of-scope: the ModalPageHandler DimensionSetEntriesPageHandler, which takes a TestPage or TestRequestPage, in a session without a client (--no-client): BC fails a TestPage open there (al-runner issue N), and w",
+    "state": "open",
+    "issue": "#8028",
+    "note": "PR-499: 3 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'the ModalPageHandler GeneralJournalBatchesPageHandler, which takes a TestPage ... in a session without a client (--no-client)'; issue #8028 (--no-client)"
+  },
+  {
+    "key": "NotRun: out-of-scope: AutoFormatType N (a type outside the pinned ones; BC resolves it through the AutoFormatTranslate event of UI Helper Triggers, which the runtime does not raise; only types N, N, N, N, N, N and N are",
+    "state": "open",
+    "issue": "#8011",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); issue #8011"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet <no last error>.InnerException: a member the runtime does not implement for a registry type (never forwarded to .NET, ADR-N section N)",
+    "state": "open",
+    "issue": "#7997",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); nearest: ledger key 'DotNet ...NavUserAccountHelper.GetAllowedCompanies: a member the runtime do[es not implement]' (#7997)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet Microsoft.Dynamics.Platform.Integration.Office.FilterCollectionNode.Collection: <x> is an instance member and the variable holds no object",
+    "state": "open",
+    "issue": "#8036 §1",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlNode.InnerXml: ... instance member and the variable holds no object' (#8036 §1)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Data.DataTable.Clear: <x> is an instance member and the variable holds no object",
+    "state": "open",
+    "issue": "#8036 §1",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlNode.InnerXml: ... instance member and the variable holds no object' (#8036 §1)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.IO.Compression.ZipArchiveEntry.Open: <x> is an instance member and the variable holds no object",
+    "state": "open",
+    "issue": "#8036 §1",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlNode.InnerXml: ... instance member and the variable holds no object' (#8036 §1)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.TimeZoneInfo.GetUtcOffset: an undefined Date or DateTime passed to .NET (what BC sends is not pinned)",
+    "state": "open",
+    "issue": "#9646",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); issue #9480. PR-668: re-pointed from #9480, closed as a duplicate of #9646. PR-678 (R1342): still refused on edge-2dc353892 for 2 of 2 previously refused test(s) (BC.History row 94)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.TimeZoneInfo.SupportsDaylightSavingTime: refused by policy: member <x> (the Windows zone data BC reads differs from the IANA data of a non-Windows .NET host)",
+    "state": "open",
+    "issue": "#9646, #8012",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); nearest: issue #9480 'DotNet DateTime kind, TimeZoneInfo and AM/PM text: open shapes' and #8012 'TimeZoneInfo.SupportsDaylightSavingTime is true on Linux for Windows time zones that have none'; ledger TimeZoneInfo.Local is by-design but its policy text differs. PR-668: re-pointed from #9480, closed as a duplicate of #9646. PR-678 (R1342): still refused on edge-2dc353892 for 2 of 2 previously refused test(s) (BC.History row 94)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Xml.Schema.XmlSchemaSet.Add raised the .NET exception System.Xml.Schema.XmlSchemaException: <message>; the text AL would see is not pinned (ADR-N section N)",
+    "state": "open",
+    "issue": "#7924",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlTextWriter.WriteEndDocument raised the .NET exception' (#7924)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Xml.Schema.XmlSchemaSet.Add raised the .NET exception System.Xml.XmlException: <message>; the text AL would see is not pinned (ADR-N section N)",
+    "state": "open",
+    "issue": "#7924",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlTextWriter.WriteEndDocument raised the .NET exception' (#7924)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Xml.XmlDocument.Load: an AL library value (an untouched handle) passed to .NET",
+    "state": "open",
+    "issue": "#7997",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet new System.IO.BinaryReader: an AL library value (an untouched handle) passed to .NET'"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Xml.XmlNode.InnerXml: <x> is an instance member and the variable holds no object",
+    "state": "open",
+    "issue": "#8036 §1",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlNode.InnerXml: ... instance member and the variable holds no object' (#8036 §1)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Xml.XmlReader.Create: an AL library value (an untouched handle) passed to .NET",
+    "state": "open",
+    "issue": "#7997",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet new System.IO.BinaryReader: an AL library value (an untouched handle) passed to .NET'"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Xml.XmlTextWriter.WriteStartElement raised the .NET exception System.IndexOutOfRangeException: <message>; the text AL would see is not pinned (ADR-N section N)",
+    "state": "open",
+    "issue": "#7924",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlTextWriter.WriteEndDocument raised the .NET exception' (#7924)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet new System.IO.Compression.ZipArchive: new System.IO.Compression.ZipArchive has no overload taking N argument(s) of the given types (Bridge, null, Boolean, UTFNEncodingSealed)",
+    "state": "open",
+    "issue": "#8268, #7997",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet new ...XNCertificates.CertificateRequest: new ... has no overload taking N argument(s)' (#8268); PR-673: the open #7997 quotes this text for new ZipArchive; #8268 is closed, yet an invented cell still gives it on edge-2dc353892. PR-678 (R1342): still refused on edge-2dc353892 for 2 of 2 previously refused test(s) (BC.History row 46)"
+  },
+  {
+    "key": "NotRun: out-of-scope: GetBySystemId of Upgrade Tags while the error of an Insert into it is deferred (a duplicate key, or a value its SQL column cannot hold): whether the read raises it is not pinned (docs/probes-needed.",
+    "state": "unexamined",
+    "issue": "#7775",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); none found; nearest closed #8288 'Reads that do not send the insert queue: GetBySystemId...' is a different cause"
+  },
+  {
+    "key": "NotRun: out-of-scope: GetLastErrorText of an error whose text is not pinned (probe wanted: the missing-object text: it ends with the emit version of the run's BC build, which is not known (the run has no BC build to read",
+    "state": "open",
+    "issue": "#8578, #7924",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); issue #8578 title 'Emit version from the artifact: XmlPort cell, failed-read cache key, flag only on a text read'; ledger key 'GetLastErrorText of an error whose text is not pinned' (#7924)"
+  },
+  {
+    "key": "NotRun: out-of-scope: GetUrl(ClientType::OData) of an object published as a web service: the address with its service name is not built",
+    "state": "open",
+    "issue": "#7586",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'GetUrl(ClientType::OData; the call had N arguments)'; cause differs (web-service object), no exact issue found"
+  },
+  {
+    "key": "NotRun: out-of-scope: Media.ExportStream of the Layout of a Report Layout List row: the layout file src/Reports/StandardESGSalesInvoice.docx of layout <x> is not held by its app (the runner read no file at the path as wr",
+    "state": "open",
+    "issue": "#5712",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'Media.ExportStream of the Layout of a Report Layout List row: the layout file src/Reports/StandardESGSalesInvoice.docx'"
+  },
+  {
+    "key": "NotRun: out-of-scope: Media.ExportStream of the Layout of a Report Layout List row: the layout file src/Reports/StandardESGSalesQuote.docx of layout <x> is not held by its app (the runner read no file at the path as writ",
+    "state": "open",
+    "issue": "#5712",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'Media.ExportStream of the Layout of a Report Layout List row: the layout file src/Reports/StandardESGSalesInvoice.docx'"
+  },
+  {
+    "key": "NotRun: out-of-scope: an Insert of a valid row into Statistical Ledger Entry that sends the insert queue (its Nth row) while a duplicate-key Insert is pending: not pinned (docs/probes-needed.md)",
+    "state": "unexamined",
+    "issue": "#7775",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); none found (insert queue with a pending duplicate-key Insert)"
+  },
+  {
+    "key": "NotRun: out-of-scope: the ModalPageHandler ApplyCustEntriesOKPageHandler, which takes a TestPage or TestRequestPage, in a session without a client (--no-client): BC fails a TestPage open there (al-runner issue N), and wh",
+    "state": "open",
+    "issue": "#8028",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'the ModalPageHandler GeneralJournalBatchesPageHandler, which takes a TestPage ... in a session without a client (--no-client)'; issue #8028 (--no-client)"
+  },
+  {
+    "key": "NotRun: out-of-scope: the ModalPageHandler EditDimensionSetEntriesPageHandler, which takes a TestPage or TestRequestPage, in a session without a client (--no-client): BC fails a TestPage open there (al-runner issue N), a",
+    "state": "open",
+    "issue": "#8028",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'the ModalPageHandler GeneralJournalBatchesPageHandler, which takes a TestPage ... in a session without a client (--no-client)'; issue #8028 (--no-client)"
+  },
+  {
+    "key": "NotRun: out-of-scope: the ModalPageHandler GeneralJournalTemplateListPageHandler, which takes a TestPage or TestRequestPage, in a session without a client (--no-client): BC fails a TestPage open there (al-runner issue N)",
+    "state": "open",
+    "issue": "#8028",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'the ModalPageHandler GeneralJournalBatchesPageHandler, which takes a TestPage ... in a session without a client (--no-client)'; issue #8028 (--no-client)"
+  },
+  {
+    "key": "NotRun: out-of-scope: the delete of a Tenant Permission Set with App ID zero that Tenant Permission or Tenant Permission Set Rel. rows name, while one of its Rel. rows is not an Include relation between tenant sets with",
+    "state": "open",
+    "issue": "#7854",
+    "note": "PR-499: 2 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'the delete of a Tenant Permission Set with App ID zero that Tenant Permission or Tenant Permission Set Rel. rows name'"
+  },
+  {
+    "key": "NotRun: out-of-scope: AutoFormatType N while codeunit <x>.DoResolveAutoFormat subscribes to AutoFormatTranslate of UI Helper Triggers and can set its result (BC resolves the format through that event, which the runtime d",
+    "state": "open",
+    "issue": "#8011",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); issue #8011"
+  },
+  {
+    "key": "NotRun: out-of-scope: DeleteAll with delete events, database triggers or OnDelete over two or more rows of a record sorted descending: the order of the row code is not pinned",
+    "state": "open",
+    "issue": "#9439",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); issue #9439 title 'Descending DeleteAll: row code that reads a table is refused; probe the read cells' (closed relative #9401)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet Microsoft.Dynamics.Nav.Client.BusinessChart.BusinessChartData member on something that is not a Microsoft.Dynamics.Nav.Client.BusinessChart.BusinessChartData the runtime made",
+    "state": "open",
+    "issue": "#7934",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet Microsoft.Dynamics.Nav.AzureKeyVault.AzureKeyVaultClientHelper member on something the runtime did not make'"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet Microsoft.Dynamics.Nav.Client.Capabilities.Location.Status: refused by policy: server class <x> is neither registered nor classified pure",
+    "state": "open",
+    "issue": "#7934",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet Microsoft.Dynamics.Nav.Client.Capabilities.Location.Coordinate: refused by policy'"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet Microsoft.Dynamics.Platform.Integration.Office.FilterBinaryNode.Left: <x> is an instance member and the variable holds no object",
+    "state": "open",
+    "issue": "#8036 §1",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlNode.InnerXml: ... instance member and the variable holds no object' (#8036 §1)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet Microsoft.Dynamics.Platform.Integration.Office.FilterCollectionNode.ToString raised the .NET exception System.NullReferenceException: <message>; the text AL would see is not pinned (ADR-N sec",
+    "state": "open",
+    "issue": "#7924",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlTextWriter.WriteEndDocument raised the .NET exception' (#7924)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet Microsoft.Dynamics.Platform.Integration.Office.FilterLeftOperand.Field: <x> is an instance member and the variable holds no object",
+    "state": "open",
+    "issue": "#8036 §1",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlNode.InnerXml: ... instance member and the variable holds no object' (#8036 §1)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Data.DataTable.Locale: <x> is an instance member and the variable holds no object",
+    "state": "open",
+    "issue": "#8036 §1",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlNode.InnerXml: ... instance member and the variable holds no object' (#8036 §1)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.IO.Compression.ZipArchive.CreateEntry raised the .NET exception System.ArgumentException: <message>; the text AL would see is not pinned (ADR-N section N)",
+    "state": "open",
+    "issue": "#7924",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlTextWriter.WriteEndDocument raised the .NET exception' (#7924)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.IO.Compression.ZipArchiveEntry.Delete raised the .NET exception System.NotSupportedException: <message>; the text AL would see is not pinned (ADR-N section N)",
+    "state": "open",
+    "issue": "#7924",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlTextWriter.WriteEndDocument raised the .NET exception' (#7924)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.IO.Stream.CopyTo: <x> is an instance member and the variable holds no object",
+    "state": "open",
+    "issue": "#8036 §1",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlNode.InnerXml: ... instance member and the variable holds no object' (#8036 §1)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Security.Cryptography.RSA.Create raised the .NET exception System.Security.Cryptography.CryptographicException: <message>; the text AL would see is not pinned (ADR-N section N)",
+    "state": "open",
+    "issue": "#7924",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlTextWriter.WriteEndDocument raised the .NET exception' (#7924)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Security.Cryptography.RfcNDeriveBytes.GetBytes raised the .NET exception System.ArgumentOutOfRangeException: <message>",
+    "state": "open",
+    "issue": "#7924",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlTextWriter.WriteEndDocument raised the .NET exception' (#7924)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Text.Encoding.CodePage: <x> is an instance member and the variable holds no object",
+    "state": "open",
+    "issue": "#8036 §1",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlNode.InnerXml: ... instance member and the variable holds no object' (#8036 §1)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Text.StringBuilder.ToString: <x> is an instance member and the variable holds no object",
+    "state": "open",
+    "issue": "#8036 §1",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlNode.InnerXml: ... instance member and the variable holds no object' (#8036 §1)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.UriBuilder.Uri raised the .NET exception System.UriFormatException: <message>; the text AL would see is not pinned (ADR-N section N)",
+    "state": "open",
+    "issue": "#7924",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlTextWriter.WriteEndDocument raised the .NET exception' (#7924)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Xml.Schema.XmlSchemaSet.Add raised the .NET exception System.ArgumentNullException: <message>; the text AL would see is not pinned (ADR-N section N)",
+    "state": "open",
+    "issue": "#7924",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlTextWriter.WriteEndDocument raised the .NET exception' (#7924)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Xml.XmlDocument.Load: <x> is an instance member and the variable holds no object",
+    "state": "open",
+    "issue": "#8036 §1",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlNode.InnerXml: ... instance member and the variable holds no object' (#8036 §1)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Xml.XmlTextWriter.WriteProcessingInstruction raised the .NET exception System.ArgumentException: <message>; the text AL would see is not pinned (ADR-N section N)",
+    "state": "open",
+    "issue": "#7924",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlTextWriter.WriteEndDocument raised the .NET exception' (#7924)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet System.Xml.XmlTextWriter.WriteStartDocument: <x> is an instance member and the variable holds no object",
+    "state": "open",
+    "issue": "#8036 §1",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlNode.InnerXml: ... instance member and the variable holds no object' (#8036 §1)"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet member <x> on an unassigned DotNet value (the error BC raises is not pinned)",
+    "state": "open",
+    "issue": "#8036 §1",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); issue #8036"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet new System.IO.Compression.ZipArchive: an AL library value (an untouched handle) passed to .NET",
+    "state": "open",
+    "issue": "#7997",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet new System.IO.BinaryReader: an AL library value (an untouched handle) passed to .NET'"
+  },
+  {
+    "key": "NotRun: out-of-scope: DotNet new System.Xml.XmlTextWriter raised the .NET exception System.NullReferenceException: <message>; the text AL would see is not pinned (ADR-N section N)",
+    "state": "open",
+    "issue": "#7924",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'DotNet System.Xml.XmlTextWriter.WriteEndDocument raised the .NET exception' (#7924)"
+  },
+  {
+    "key": "NotRun: out-of-scope: GZipStream.CopyTo on a stream that compresses (not pinned)",
+    "state": "open",
+    "issue": "#7997",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); issue #7997 title mentions GZip ('Refusals from Microsoft System Application module tests (R-961): ... GZi...'); nearest only"
+  },
+  {
+    "key": "NotRun: out-of-scope: Modify(true) of a stale committed-read Usage Data Import buffer from a Find (not pinned)",
+    "state": "unexamined",
+    "issue": "#7775",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); none found"
+  },
+  {
+    "key": "NotRun: out-of-scope: SetView: value expected after ..",
+    "state": "open",
+    "issue": "#8213",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'SetFilter: value expected after ..'"
+  },
+  {
+    "key": "NotRun: out-of-scope: TestPage.OpenEdit in a session without a client (--no-client): BC fails it there (al-runner issue N), and its error is not measured",
+    "state": "open",
+    "issue": "#8028",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'the ModalPageHandler GeneralJournalBatchesPageHandler, which takes a TestPage ... in a session without a client (--no-client)'; issue #8028 (--no-client)"
+  },
+  {
+    "key": "NotRun: out-of-scope: TransactionType = Update report <x> run without its request page at a moment no corpus cell measures (they run it at the test method's start, or after a Commit with at most one CurrentTransactionTyp",
+    "state": "open",
+    "issue": "#8976",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); issue #8976"
+  },
+  {
+    "key": "NotRun: out-of-scope: a denied read (read permission on object type N id N) by code whose Permissions property grants it: YNInherentAttrIndirect.al measures <x> for Get and FindFirst in one shape only",
+    "state": "open",
+    "issue": "#8093",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); nearest: issue #8093 'A table extension trigger ... which Permissions property applies is not pinned'; exact shape not found"
+  },
+  {
+    "key": "NotRun: out-of-scope: an error in OnClosePage at a close by an action or a handler while the page closes (not pinned)",
+    "state": "unexamined",
+    "issue": "#7775",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); none found; nearest #7480 (Confirm in OnClosePage) is a different cause"
+  },
+  {
+    "key": "NotRun: out-of-scope: conversion of Blob to BigInteger",
+    "state": "open",
+    "issue": "#7934",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'conversion of Blob to Integer'"
+  },
+  {
+    "key": "NotRun: out-of-scope: the ModalPageHandler ApplyCustomerEntriesPageHandler, which takes a TestPage or TestRequestPage, in a session without a client (--no-client): BC fails a TestPage open there (al-runner issue N), and",
+    "state": "open",
+    "issue": "#8028",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'the ModalPageHandler GeneralJournalBatchesPageHandler, which takes a TestPage ... in a session without a client (--no-client)'; issue #8028 (--no-client)"
+  },
+  {
+    "key": "NotRun: out-of-scope: the PageHandler BankDepositHandler, which takes a TestPage or TestRequestPage, in a session without a client (--no-client): BC fails a TestPage open there (al-runner issue N), and what it does with",
+    "state": "open",
+    "issue": "#8028",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); same family as ledger key 'the ModalPageHandler GeneralJournalBatchesPageHandler, which takes a TestPage ... in a session without a client (--no-client)'; issue #8028 (--no-client)"
+  },
+  {
+    "key": "NotRun: out-of-scope: a Worksheet with DataCaptionExpression that AL code opened with a handler or a Trap, outside the measured cells: the handed record's fields hold values (the probe handed a fresh record); the express",
+    "state": "open",
+    "issue": "#9508",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); issue #9508 (its second open item: a record whose fields hold values)"
+  },
+  {
+    "key": "NotRun: out-of-scope: a stale Audit File Export Line buffer from its own write, after a rollback of a transaction that held a lock (not pinned)",
+    "state": "unexamined",
+    "issue": "#7775",
+    "note": "PR-499: 1 on the BC.History re-sweep (edge e5176a9fd); none found (a stale buffer after a rollback, as the Usage Data Import key)"
   }
 ]

@@ -12,6 +12,7 @@ figures, what they mean, and how they came to be.
 | bcdev | `LETHAL_ITEST_BCDEV=1 bun run itest:bcdev` | [bcdev.md](bcdev.md) | `bcdev.baseline.json` |
 | bcdev-names | `LETHAL_ITEST_BCDEV=1 bun run itest:bcdev-names` | [bcdev-names.md](bcdev-names.md) | `bcdev.names.baseline.json` |
 | bcdev-wrapped | `LETHAL_ITEST_BCDEV=1 bun run itest:bcdev-wrapped` | [bcdev-wrapped.md](bcdev-wrapped.md) | `bcdev.wrapped.baseline.json` |
+| bcdev-prune | `LETHAL_ITEST_BCDEV_PRUNE=1 bun run itest:bcdev-prune` | [bcdev-prune.md](bcdev-prune.md) | `bcdev.prune.baseline.json` (PR-671 step 5; recorded on bc1 2026-12-06) |
 | alrunner-v3 | `LETHAL_ITEST_ALRUNNER_V3=1 bun run itest:alrunner-v3` | [alrunner-v3.md](alrunner-v3.md) | `al-runner-v3.tables.baseline.json`; the `al-runner-v3.layout` and `al-runner-v3.symbols-lethala`/`-lethalb` baselines (R654 S2); `al-runner-v3.tailcut.baseline.json` (leg TC, PR-347; not recorded yet) |
 | alrunner-v3-carry | `LETHAL_ITEST_ALRUNNER_V3_CARRY=1 bun run itest:alrunner-v3-carry` | [alrunner-v3-carry.md](alrunner-v3-carry.md) | `al-runner-v3.carry.baseline.json` (PR-340; not recorded yet) |
 | envtool | `LETHAL_ITEST_ENVTOOL=1 bun run itest:envtool` | [envtool.md](envtool.md) | `envtool.baseline.json` |
@@ -151,3 +152,22 @@ reaches a full ttl ahead (no lock on the lease row during a run), the claim's ru
 `operation-busy` for up to that bound plus 35 s. 1.0.0.29 is the minimum: no client path
 falls back to an older control app any more, so a 404 from any of these actions, a `HarnessInfo`
 without `databaseId`, or an answer that ran a method without `workDate`, is a plain failure.
+From 1.0.0.30 (R1170, PR-462) "LC Mutation Active" carries a `Generation` counter that every tuple write bumps, and a
+session that runs no op itself (a future client session) reloads the active tuple when it moves. A session inside its own
+op, or after its phase 3, never reloads, so the headless path is unchanged; the wire surface is unchanged, and the minimum
+stays 1.0.0.29. `bc4` stays on 1.0.0.29 (the setup script's per-server pin, also read by `bc-republish.ts control`) while
+lethal-bugs' DOTests series runs there, and so does `bc-demo` (`DEMO_CONTROL`, so the owner's laptop mode needs no new build).
+From 1.0.0.31 (R1170, PR-478) the control app carries the control-app half of a client-session backend. The headless path is
+unchanged, and so is the minimum (1.0.0.29). It adds:
+- a `client-run` op kind, which the stops refuse;
+- `ActivateForClient` and `DeactivateForClient`;
+- the self-binding `LC Client Bind` page and `BindCallerSession`;
+- the self-marked end (`EndCallerSession`, `LC Ended Session`);
+- gated attestation rows (`LC Client Attestation`, read by `ReadClientAttestation`).
+
+From 1.0.0.32 (R1244, PR-479 amendment 8) `ReadClientAttestation` is paged: `FromIndex` and `MaxRows` (1-10) pick one page,
+and the answer is `{read, total, from, rows}`. A client run needs 1.0.0.32 (`CLIENT_MIN_CONTROL_VERSION`); the headless
+path and its minimum (1.0.0.29) are unchanged.
+
+No `client-run` op is ever opened on `bc1`-`bc5`: an op bound from an OData session could never be ended there (the PR-478
+pre-commitment, amendment 6). `bc4`, `bc5` and `bc-demo` stay on 1.0.0.29.

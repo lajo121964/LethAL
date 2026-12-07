@@ -1,9 +1,10 @@
 import { compareCodeUnits } from "@lethal/schemata";
-import { type BackendCapabilities, type TestMethodRef, isBcdev } from "./backend";
+import { type BackendCapabilities, type TestMethodRef, isBcServer } from "./backend";
+import { pruneUncheckedNote } from "./bc-reach-prune";
 import type { ConfirmGiven, ConfirmRecord } from "./confirm";
 import type { DependencyReportSourceRecord } from "./dependency-report-source";
 import type { EquivalenceMark } from "./equivalence-marks";
-import type { RunEvent } from "./events";
+import type { PruneAuditReport, RunEvent } from "./events";
 import {
   type ExcludedSites,
   type HangRefusedFile,
@@ -11,23 +12,28 @@ import {
   type RefusedExcludedFile,
   buildExcludedSites,
 } from "./excluded-sites";
+import type { HybridBatchDecision, HybridGiven, HybridRecord } from "./hybrid-run";
 import type { IsolationChoiceRow } from "./isolation-auto";
 import type { ChangedSinceSource, LineRange } from "./line-filter";
 import { isBcdevNotRunBaselineRow, isNotRunBaselineRow } from "./not-run-survivors";
 import type { PermissionCanaryResult } from "./permission-canary";
 import {
+  type BaselineWarmUpRecord,
   type CostlyTestRow,
   type CostlyTests,
   type DeclarativeSiteFile,
   type ExcludedTestRecord,
   type NotInstrumentedFile,
+  type ResumeBaselineDrift,
   type SessionOutcome,
+  type ShapedRecheckSummary,
   type TestMethodRecord,
   mutantRef,
   withheldKillOf,
 } from "./report";
 import type { BatchArtifact, CarryHidden } from "./store";
 import { describeRequestPageRefusal, describeTestPageUnsupported } from "./testpage-unsupported";
+import { TIER_SLOWDOWN_REASON_PREFIX, type TierSlowdownWouldStop } from "./tier-slowdown";
 
 /** R443: this run's numbering facts, from `mutation-set-generated`. All three or none. */
 export interface FoldedNumbering {
@@ -100,6 +106,8 @@ export interface FoldStatics {
   /** PR-171: the `--confirm-from` narrowing this run was GIVEN, if any. Its excluded site count is
    *  LEARNED from `mutation-set-generated.excludedByConfirm`. */
   readonly confirm?: ConfirmGiven;
+  /** PR-556 (R1279): the `--hybrid-from` run this was GIVEN, if any. Its decisions are LEARNED (`hybrid-batch-gated`). */
+  readonly hybrid?: HybridGiven;
   /** R45: the `--tests-only` narrowing this run was GIVEN, if any. */
   readonly testsOnly?: readonly string[];
   /** R53: whether this run was allowed to end BC sessions to score a non-terminating mutant. */
@@ -184,6 +192,21 @@ export interface FoldedReport {
   };
   /** PR-171: the confirm narrowing, with the LEARNED site count reunited onto it. */
   readonly confirm?: ConfirmRecord;
+  /** PR-556 (R1279): see `SessionReport.hybrid`. */
+  readonly hybrid?: HybridRecord;
+  /** PR-671 §9: the `prune-qualification` and `prune-audit` events, in stream order (`on` runs only). */
+  readonly prune?: {
+    readonly qualification: readonly (Extract<
+      RunEvent,
+      { type: "prune-qualification" }
+    >["files"][number] & {
+      readonly batchIndex: number;
+    })[];
+    readonly audits: readonly (PruneAuditReport & {
+      readonly batchIndex: number;
+      readonly mutantId: string;
+    })[];
+  };
   readonly testsOnly?: readonly string[];
   readonly staleTestApp?: { readonly missingTests: readonly string[] };
   readonly permissionsRefusedTests?: readonly string[];
@@ -219,17 +242,31 @@ export interface FoldedReport {
    * same `baseline-batch-finished`, so a resumed run's carried batches are counted too.
    */
   readonly notRunAtBaseline: readonly string[];
+  /** PR-556 (R1279): see `SessionReport.baselinePassed`. */
+  readonly baselinePassed: readonly string[];
   readonly runnerDisagreementTests?: readonly string[];
   /** R403 phase C: from the `tests-discovered` event, each only when non-empty. */
   readonly testBuildSymbols?: readonly string[];
   readonly excludedTests?: readonly ExcludedTestRecord[];
+  /** PR-583 (R1292): from the `baseline-warm-up` events, in order; absent when none ran. */
+  readonly baselineWarmUps?: readonly BaselineWarmUpRecord[];
+  /** PR-595 (R1298): from the `resume-baseline-drift` events, merged over batches; absent when none. */
+  readonly resumeBaselineDrift?: ResumeBaselineDrift;
   readonly testSymbolsUnverifiedFiles?: readonly string[];
   readonly stopHungSessions?: boolean;
   readonly resumedFrom?: {
     readonly runId: number;
     readonly carriedMutants: number;
     readonly skippedStranded: number;
+    readonly bcBuild?: string;
+    readonly controlVersion?: string;
   };
+  /**
+   * PR-456: present when at least one `mutant-carried` event had `acrossRestart` (a survivor measured on a
+   * database the server has since lost). The caveat `resumed-across-restart` is derived from this, which is
+   * derived from the carried ROWS, never from the `resume-across-restart` warning's code.
+   */
+  readonly carriedAcrossRestart?: number;
   readonly timings: {
     readonly totalMs: number;
     readonly generateMutationSetMs: number;
@@ -248,6 +285,16 @@ export interface FoldedReport {
   readonly numbering?: FoldedNumbering;
   /** R274 — see `SessionReport.sourceSha256`. Absent for an older stream. */
   readonly sourceSha256?: string;
+  /** PR-556 — see `SessionReport.testSourceSha256`. */
+  readonly testSourceSha256?: string;
+  /** PR-559 — see `SessionReport.bcBuild` / `controlVersion`. */
+  readonly bcBuild?: string;
+  readonly controlVersion?: string;
+  /** PR-558 — see `SessionReport.testAlSetSha256` and `publishedTestAlSetSha256`. */
+  readonly testAlSetSha256?: string;
+  readonly publishedTestAlSetSha256?: string;
+  /** PR-556 — see `SessionReport.v3Settings`. */
+  readonly v3Settings?: Readonly<Record<string, string | boolean>>;
   /** R565 — see `SessionReport.dependencyReportSources`. Absent for an older stream. */
   readonly dependencyReportSources?: readonly DependencyReportSourceRecord[];
   /** R565 — see `SessionReport.dependencySourceSha256`. Absent for an older stream. */
@@ -283,11 +330,25 @@ export interface FoldedReport {
       readonly source: string;
     };
     readonly stoppedByDaemonChurn?: { readonly lane: number; readonly closes: number };
+    readonly stoppedByTierSlowdown?: {
+      readonly median: number;
+      readonly rows: number;
+      readonly spanMs: number;
+      readonly psi: number;
+      readonly afterMutantId: number;
+      readonly afterSeq: number;
+      readonly droppedSuspended?: number;
+      readonly droppedSleepUnknown?: number;
+    };
     readonly afterMainPass?: true;
   };
+  /** PR-466 (r5): see `SessionReport.tierSlowdownWouldStop`. Absent unless the shadow monitor triggered. */
+  readonly tierSlowdownWouldStop?: TierSlowdownWouldStop;
   readonly permissionCanary?: PermissionCanaryResult;
   /** R896 — see `SessionReport.isolation`. */
   readonly isolation?: { readonly mode: "auto"; readonly codeunits: readonly IsolationChoiceRow[] };
+  /** PR-537 — see `SessionReport.shapedRecheck`. */
+  readonly shapedRecheck?: ShapedRecheckSummary;
 }
 
 interface BatchInvalidation {
@@ -305,22 +366,150 @@ interface BatchInvalidation {
 // in emission order after full accumulation (rather than inline, mid-loop) is what makes this
 // correct regardless of whether a `batch-invalidated` event happens to arrive before or after the
 // mutant events it invalidates: see `foldEvents`'s doc comment for the order-independence note.
+/** What an invalidation or a degraded window leaves: a caused error (but `prune-unchecked`, spec r8), a known survivor. */
+const keepsOver = (o: SessionOutcome): boolean =>
+  (o.cause !== undefined && o.cause !== "prune-unchecked") || o.verdict === "known-survivor";
+
+/**
+ * PR-671 §9: a batch-end audit (a `prune-audit` after its mutant's `mutant-scored`) joins its outcome's `prune`, keyed
+ * by (batch, mutant code). The replaced outcome keeps its seq and its pruned-survivor mark (the passes below read both).
+ */
+export function attachBatchEndAudits(
+  outcomes: SessionOutcome[],
+  audits: readonly (PruneAuditReport & {
+    readonly batchIndex: number;
+    readonly mutantId: string;
+  })[],
+  scoredSeq: WeakMap<SessionOutcome, number>,
+  pruned: WeakSet<SessionOutcome>,
+): void {
+  const byKey = new Map<string, PruneAuditReport>();
+  for (const { batchIndex, mutantId, ...a } of audits)
+    if (a.kind === "batch-end") byKey.set(`${batchIndex}|${mutantId}`, a);
+  if (byKey.size === 0) return;
+  for (let i = 0; i < outcomes.length; i++) {
+    const o = outcomes[i];
+    if (o === undefined || o.carried === true || o.prune === undefined) continue;
+    const a = byKey.get(`${o.batchIndex}|${o.mutant.mutantId}`);
+    if (a === undefined) continue;
+    const next: SessionOutcome = { ...o, prune: { ...o.prune, audit: a } };
+    const seq = scoredSeq.get(o);
+    if (seq !== undefined) scoredSeq.set(next, seq);
+    if (pruned.has(o)) pruned.add(next);
+    outcomes[i] = next;
+  }
+}
+
+/**
+ * PR-671 §5: after a `prune-audit-mismatch`, every outcome a `mutant-scored` with `pruneMarker.prunedSurvivor` made, and
+ * still `survived`, is `error` / `prune-unchecked` with the FIRST mismatch's note (the store's `markPruneUnchecked`).
+ * Runs BEFORE the invalidation and window passes, which override it (spec r8), so event order does not matter.
+ */
+export function applyPruneUnchecked(
+  outcomes: SessionOutcome[],
+  pruned: WeakSet<SessionOutcome>,
+  note: string | undefined,
+  scoredSeq: WeakMap<SessionOutcome, number>,
+): void {
+  if (note === undefined) return;
+  for (let i = 0; i < outcomes.length; i++) {
+    const o = outcomes[i];
+    if (o === undefined || !pruned.has(o) || o.verdict !== "survived") continue;
+    const next: SessionOutcome = {
+      mutant: o.mutant,
+      verdict: "error",
+      batchIndex: o.batchIndex,
+      failureNote: note,
+      cause: "prune-unchecked",
+      ...(o.prune !== undefined ? { prune: o.prune } : {}), // §9: what was dropped is why it is unchecked
+    };
+    // Review 3d B1: the window pass finds its rows by this map, so the new object keeps the old one's seq.
+    const seq = scoredSeq.get(o);
+    if (seq !== undefined) scoredSeq.set(next, seq);
+    outcomes[i] = next;
+  }
+}
+
+/**
+ * Every outcome of an invalidated batch (a lost lease, an unattested artifact) becomes `error` with the
+ * invalidation's reason, under `keepsOver`. R1358: the replaced outcome keeps its seq, so the window pass after
+ * this one still finds it, and skips it on purpose (the lost batch wins), rather than missing it by accident.
+ */
 export function applyBatchInvalidations(
   outcomes: SessionOutcome[],
   invalidations: readonly BatchInvalidation[],
+  scoredSeq?: WeakMap<SessionOutcome, number>,
 ): void {
   for (const inv of invalidations) {
     for (let i = 0; i < outcomes.length; i++) {
       const o = outcomes[i];
       if (o === undefined || o.batchIndex !== inv.batchIndex) continue;
-      if (o.cause !== undefined || o.verdict === "known-survivor") continue;
-      outcomes[i] = {
+      if (keepsOver(o)) continue;
+      const next: SessionOutcome = {
         mutant: o.mutant,
         verdict: "error",
         batchIndex: o.batchIndex,
         failureNote: inv.reason,
+        // PR-671 §9: how the walk ran is a fact of the walk (R1289 item 6 counts an all-unattested batch's E0 walks).
+        ...(o.prune !== undefined ? { prune: o.prune } : {}),
       };
+      const seq = scoredSeq?.get(o);
+      if (seq !== undefined) scoredSeq?.set(next, seq);
+      outcomes[i] = next;
     }
+  }
+}
+
+interface DegradedWindow {
+  readonly afterSeq: number;
+  readonly reason: string;
+}
+
+/**
+ * R1227: every outcome a `mutant-scored` event with a `seq` after the window's `afterSeq` made
+ * becomes an `error` carrying the window's reason, under the rule `applyBatchInvalidations` has: an
+ * error that already has a cause, and a known survivor, are kept. A kill scored before the window
+ * stays a kill. The EARLIER window wins, like the store's (PR-466): the smallest `afterSeq`; on a tie the
+ * renew note (one not beginning `TIER_SLOWDOWN_REASON_PREFIX`) wins, else the first.
+ *
+ * R1358: an outcome of an invalidated batch is left as `applyBatchInvalidations` made it: the lost batch's note
+ * wins over the window's, as in the store (`invalidateBatch` overwrites a window-noted row; `markDegradedWindow`
+ * skips an `error`). It is the narrower, more specific claim (this batch, this cause), and both are `error`, so no
+ * verdict or score moves. (A stopped run's `--resume` read can still show the window's note: see `invalidateBatch`.)
+ */
+export function applyDegradedWindows(
+  outcomes: SessionOutcome[],
+  scoredSeq: WeakMap<SessionOutcome, number>,
+  windows: readonly DegradedWindow[],
+  invalidations: readonly BatchInvalidation[] = [],
+): void {
+  const invalidated = new Set(invalidations.map((v) => v.batchIndex));
+  let w: DegradedWindow | undefined;
+  for (const c of windows) {
+    if (
+      w === undefined ||
+      c.afterSeq < w.afterSeq ||
+      (c.afterSeq === w.afterSeq &&
+        w.reason.startsWith(TIER_SLOWDOWN_REASON_PREFIX) &&
+        !c.reason.startsWith(TIER_SLOWDOWN_REASON_PREFIX))
+    ) {
+      w = c;
+    }
+  }
+  if (w === undefined) return;
+  for (let i = 0; i < outcomes.length; i++) {
+    const o = outcomes[i];
+    if (o === undefined) continue;
+    const seq = scoredSeq.get(o);
+    if (seq === undefined || seq <= w.afterSeq) continue;
+    if (keepsOver(o) || invalidated.has(o.batchIndex)) continue;
+    outcomes[i] = {
+      mutant: o.mutant,
+      verdict: "error",
+      batchIndex: o.batchIndex,
+      failureNote: w.reason,
+      ...(o.prune !== undefined ? { prune: o.prune } : {}), // PR-671 §9: a fact of the walk
+    };
   }
 }
 
@@ -402,6 +591,16 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
   let excludedByConfirm = 0;
   let numbering: FoldedNumbering | undefined;
   let sourceSha256: string | undefined;
+  let testSourceSha256: string | undefined;
+  let bcBuild: string | undefined; // PR-559
+  let controlVersion: string | undefined;
+  let testAlSetSha256: string | undefined;
+  let publishedTestAlSetSha256: string | undefined;
+  // PR-556: the hybrid gate's decisions (`hybrid-batch-gated`).
+  let hybridTests: readonly string[] | undefined;
+  let hybridConfiguration: HybridRecord["configuration"];
+  const hybridDecisions: HybridBatchDecision[] = [];
+  let v3Settings: Readonly<Record<string, string | boolean>> | undefined;
   let dependencyReportSources: readonly DependencyReportSourceRecord[] | undefined;
   let dependencySourceSha256: string | undefined;
 
@@ -409,6 +608,9 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
   // `orchestrator.ts`'s `baselineGreenOverall`, which starts true and is never reset once false.
   let baselineGreen = true;
   const unsupportedTests = new Set<string>();
+  // PR-556 (R1279): `baselinePassed` = passed (with a known R907 flag state) in EVERY baseline batch it ran in.
+  const passedTests = new Set<string>();
+  const notPassedTests = new Set<string>();
   const staleTestApp = new Set<string>();
   const permissionsRefusedTests = new Set<string>();
   const testPageUnsupportedTests = new Set<string>();
@@ -431,6 +633,14 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
   const runnerDisagreementTests = new Set<string>();
   let testBuildSymbols: readonly string[] = [];
   let excludedTests: readonly ExcludedTestRecord[] = [];
+  const baselineWarmUps: BaselineWarmUpRecord[] = [];
+  // PR-595 (R1298): `resume-baseline-drift`, merged over batches.
+  const driftTests: ResumeBaselineDrift["tests"][number][] = [];
+  const driftMutants = new Set<string>();
+  const driftCoverageUnknown = new Set<string>();
+  const driftUnknownRuns = new Set<number>();
+  let driftChainCut = false;
+  let sawDrift = false;
   let unverifiedTestFiles: readonly string[] = [];
 
   let baselineTests: readonly { readonly codeunitName: string; readonly file?: string }[] = [];
@@ -506,12 +716,27 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
         stoppedBySignal?: true;
         stoppedByMemory?: { usedBytes: number; boundBytes: number; source: string };
         stoppedByDaemonChurn?: { lane: number; closes: number };
+        stoppedByTierSlowdown?: {
+          median: number;
+          rows: number;
+          spanMs: number;
+          psi: number;
+          afterMutantId: number;
+          afterSeq: number;
+          droppedSuspended?: number;
+          droppedSleepUnknown?: number;
+        };
         afterMainPass?: true;
       }
     | undefined;
+  let tierSlowdownWouldStop: TierSlowdownWouldStop | undefined;
   let permissionCanary: PermissionCanaryResult | undefined;
   let isolationRows: IsolationChoiceRow[] | undefined;
+  let shapedRecheck: ShapedRecheckSummary | undefined;
+  let shapedKills = 0;
   let resumeFromRunId: number | undefined;
+  let resumePriorBcBuild: string | undefined; // PR-559
+  let resumePriorControlVersion: string | undefined;
 
   // PR-247: `test-costs` totals per test, the scored mutants' covering/killing facts, and the session
   // (stream-started runId) each `test-costs` and each carried verdict belongs to.
@@ -522,7 +747,17 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
   const carriedFromRunIds: number[] = [];
   const outcomes: SessionOutcome[] = [];
   const invalidations: BatchInvalidation[] = [];
+  const degradedWindows: DegradedWindow[] = [];
+  const scoredSeq = new WeakMap<SessionOutcome, number>();
+  const prunedSurvivors = new WeakSet<SessionOutcome>(); // PR-671 §5
+  // PR-671 §9: the run's prune rows, and each scored outcome by (batch, mutant code) for its batch-end audit.
+  type FoldedPrune = NonNullable<FoldedReport["prune"]>;
+  const pruneQualification: FoldedPrune["qualification"][number][] = [];
+  const pruneAudits: FoldedPrune["audits"][number][] = [];
+  let sawPrune = false;
+  let pruneUnchecked: string | undefined;
   let carriedCount = 0;
+  let carriedAcrossRestartCount = 0;
   let strandedSkipCount = 0;
 
   for (const e of events) {
@@ -541,6 +776,12 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
         excludedByLines = e.excludedByLines ?? 0;
         excludedByConfirm = e.excludedByConfirm ?? 0;
         sourceSha256 = e.sourceSha256;
+        testSourceSha256 = e.testSourceSha256;
+        bcBuild = e.bcBuild;
+        controlVersion = e.controlVersion;
+        testAlSetSha256 = e.testAlSetSha256;
+        publishedTestAlSetSha256 = e.publishedTestAlSetSha256;
+        v3Settings = e.v3Settings;
         // R565: written together by the producer, so a stream with only one is corrupt.
         if ((e.dependencyReportSources === undefined) !== (e.dependencySourceSha256 === undefined))
           throw new Error(
@@ -587,6 +828,9 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
           // `didNotPassAtBaseline` (orchestrator.ts) applies; deadline-exceeded/timeout are
           // infra/timing, not a test-type verdict, and skip/pass are legitimate.
           if (v.outcome === "fail" || v.outcome === "error") unsupportedTests.add(v.name);
+          // PR-556: a pass whose flag state is unknown (R949) is not a known pass (spec amendment 2 item 1).
+          if (v.outcome === "pass" && v.flaggedUnknown !== true) passedTests.add(v.name);
+          else notPassedTests.add(v.name);
           // Classification is orthogonal to outcome (events.ts's own doc comment: computed over
           // ALL baseline verdicts, not just the non-passing ones) — read independently here.
           if (v.classification.includes("stale-test-app")) staleTestApp.add(v.name);
@@ -636,6 +880,9 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
           ...(e.stoppedByDaemonChurn !== undefined
             ? { stoppedByDaemonChurn: e.stoppedByDaemonChurn }
             : {}),
+          ...(e.stoppedByTierSlowdown !== undefined
+            ? { stoppedByTierSlowdown: e.stoppedByTierSlowdown }
+            : {}),
           ...(e.afterMainPass === true ? { afterMainPass: true as const } : {}),
         };
         break;
@@ -673,6 +920,18 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
         testBuildSymbols = e.testBuildSymbols ?? [];
         excludedTests = e.excludedTests ?? [];
         unverifiedTestFiles = e.unverifiedTestFiles ?? [];
+        break;
+      case "baseline-warm-up":
+        // PR-583 (R1292): listed only; nothing that scores reads it.
+        baselineWarmUps.push({
+          batchIndex: e.batchIndex,
+          test: e.test,
+          outcome: e.outcome,
+          durationMs: e.durationMs,
+          ...(e.failureMessage !== undefined ? { failureMessage: e.failureMessage } : {}),
+          ...(e.stopped === true ? { stopped: true as const } : {}),
+          ...(e.stoppedByUs === true ? { stoppedByUs: true as const } : {}),
+        });
         break;
       case "phase-entered":
         if (e.phase === "deploy") deployPhaseEntries += 1;
@@ -714,6 +973,25 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
         else if (e.phase === "deploy") deployMs += e.elapsedMs;
         else if (e.phase === "baseline") baselineMs += e.elapsedMs;
         break;
+      case "hybrid-batch-gated": {
+        // PR-556: one test table for the whole run (every batch carries v3's same list); a change is a broken producer.
+        if (hybridTests !== undefined && JSON.stringify(hybridTests) !== JSON.stringify(e.tests)) {
+          throw new Error(
+            "foldEvents: hybrid-batch-gated carried two different test tables (PR-556)",
+          );
+        }
+        hybridTests = e.tests;
+        for (const d of e.decisions) hybridDecisions.push({ batchIndex: e.batchIndex, ...d });
+        break;
+      }
+      case "hybrid-configured":
+        // PR-558: the configuration and the test table, recorded before any batch (so an all-red run has both).
+        if (hybridTests !== undefined && JSON.stringify(hybridTests) !== JSON.stringify(e.tests)) {
+          throw new Error("foldEvents: hybrid-configured carried another test table (PR-558)");
+        }
+        hybridConfiguration = e.configuration;
+        hybridTests = e.tests;
+        break;
       case "coverage-split":
         sawCoverageSplit = true;
         untargetedTriggerCount += e.untargetedTriggerCount;
@@ -734,6 +1012,16 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
         break;
       case "resume-resolved":
         resumeFromRunId = e.fromRunId;
+        resumePriorBcBuild = e.priorBcBuild; // PR-559
+        resumePriorControlVersion = e.priorControlVersion;
+        break;
+      case "resume-baseline-drift":
+        sawDrift = true;
+        for (const t of e.tests) driftTests.push({ batchIndex: e.batchIndex, ...t });
+        for (const m of e.mutants) driftMutants.add(m);
+        for (const t of e.coverageUnknown) driftCoverageUnknown.add(t);
+        for (const r of e.unknownRuns) driftUnknownRuns.add(r);
+        if (e.chainCut) driftChainCut = true;
         break;
       case "stream-started":
         currentRunId = e.runId;
@@ -749,6 +1037,8 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
           verdict: e.verdict,
           batchIndex: e.batchIndex,
           durationMs: e.durationMs,
+          ...(e.costMs !== undefined ? { costMs: e.costMs } : {}), // PR-599
+          ...(e.prune !== undefined ? { prune: e.prune } : {}), // PR-671 §9
           coveringTests: e.coveringTests,
           ...(e.coverageAttribution !== undefined
             ? { coverageAttribution: e.coverageAttribution }
@@ -768,6 +1058,11 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
           ...(e.cause !== undefined ? { cause: e.cause } : {}),
           ...(e.runner !== undefined ? { runner: e.runner } : {}),
         });
+        // R1227: which stream position scored it, for `degraded-window`.
+        for (const pushed of outcomes.slice(-1)) {
+          scoredSeq.set(pushed, e.seq);
+          if (e.pruneMarker?.prunedSurvivor === true) prunedSurvivors.add(pushed);
+        }
         // R206: a warm kill is a kill whose position is KNOWN and greater than 1; a kill without a
         // position is never counted (it predates the field), so this cannot read a default.
         if (isKill(e.verdict) && e.killPosition !== undefined && e.killPosition > 1) warmKills += 1;
@@ -783,6 +1078,7 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
         break;
       case "mutant-carried":
         carriedCount += 1;
+        if (e.acrossRestart === true) carriedAcrossRestartCount += 1;
         carriedFromRunIds.push(e.fromRunId);
         outcomes.push({
           mutant: e.mutant,
@@ -807,6 +1103,12 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
           ...(e.killReproduced === true ? { killReproduced: true as const } : {}),
           ...(e.reproducedFailure !== undefined ? { reproducedFailure: e.reproducedFailure } : {}),
           ...(e.runner !== undefined ? { runner: e.runner } : {}),
+          // R1317: the carried reach and the run that measured it.
+          ...(e.guardReached !== undefined ? { guardReached: e.guardReached } : {}),
+          ...(e.reachedBy !== undefined ? { reachedBy: e.reachedBy } : {}),
+          ...(e.reachMeasuredInRun !== undefined
+            ? { reachMeasuredInRun: e.reachMeasuredInRun }
+            : {}),
         });
         if (isKill(e.verdict) && e.killPosition !== undefined && e.killPosition > 1) warmKills += 1;
         break;
@@ -821,6 +1123,40 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
         break;
       case "batch-invalidated":
         invalidations.push({ batchIndex: e.batchIndex, reason: e.reason });
+        break;
+      case "prune-qualification":
+        sawPrune = true;
+        for (const f of e.files) pruneQualification.push({ batchIndex: e.batchIndex, ...f });
+        break;
+      case "prune-audit":
+        sawPrune = true;
+        pruneAudits.push({ batchIndex: e.batchIndex, mutantId: e.mutantId, ...e.audit });
+        break;
+      case "prune-audit-mismatch":
+        pruneUnchecked ??= pruneUncheckedNote(e);
+        break;
+      case "degraded-window":
+        degradedWindows.push({ afterSeq: e.afterSeq, reason: e.reason });
+        break;
+      case "tier-slowdown-would-stop":
+        // PR-466 (r5): the shadow monitor's one record. It moves no verdict, window or exit code.
+        tierSlowdownWouldStop ??= {
+          atMs: e.atMs,
+          median: e.median,
+          rows: e.rows,
+          spanMs: e.spanMs,
+          psi: e.psi,
+          load1: e.load1,
+          onsetMutantId: e.onsetMutantId,
+          onsetSeq: e.onsetSeq,
+          ...(e.droppedSuspended !== undefined ? { droppedSuspended: e.droppedSuspended } : {}),
+          ...(e.droppedSleepUnknown !== undefined
+            ? { droppedSleepUnknown: e.droppedSleepUnknown }
+            : {}),
+        };
+        break;
+      case "tier-slowdown-guarded":
+        // PR-466 r5 amendment 1: an event only, never a report field: nothing to fold.
         break;
       case "recheck-baseline-finished":
         // PR-144: the recheck's own baseline. Deliberately read into NOTHING: the session's baseline
@@ -880,6 +1216,91 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
           ...(r.killPosition !== undefined ? { killPosition: r.killPosition } : {}),
           ...(r.reproducedFailure !== undefined ? { reproducedFailure: r.reproducedFailure } : {}),
           isolatedRecheck: r.isolatedRecheck,
+        };
+        break;
+      }
+      case "mutant-shaped-rechecked": {
+        // PR-537: replaces a SURVIVED row only, by (batchIndex, mutantId); any other row is a caller-contract violation.
+        const at = outcomes.findIndex(
+          (o) => o.batchIndex === e.batchIndex && o.mutant.mutantId === e.mutant.mutantId,
+        );
+        const prior = at < 0 ? undefined : outcomes[at];
+        if (prior === undefined || prior.verdict !== "survived") {
+          throw new Error(
+            `foldEvents: mutant-shaped-rechecked for ${e.mutant.mutantId} (batch ${e.batchIndex}) names no survived row of this session; refusing to replace another row (PR-537).`,
+          );
+        }
+        // The kills come before their one finished event, which counts them.
+        if (shapedRecheck !== undefined)
+          throw new Error(
+            `foldEvents: mutant-shaped-rechecked for ${e.mutant.mutantId} after shaped-recheck-finished (PR-537).`,
+          );
+        shapedKills += 1;
+        // The main-pass survivor's note is stale on a kill; the covering set keeps both passes' tests.
+        const {
+          cause: _cause,
+          failureNote: _failureNote,
+          killingTest: _killingTest,
+          killingTestFailure: _killingTestFailure,
+          killPosition: _killPosition,
+          reproducedFailure: _reproducedFailure,
+          stopEvidence: _stopEvidence,
+          killingTestRef: _killingTestRef,
+          ...rest
+        } = prior;
+        outcomes[at] = {
+          ...rest,
+          verdict: "killed",
+          durationMs: (prior.durationMs ?? 0) + e.durationMs,
+          coveringTests: [...new Set([...(prior.coveringTests ?? []), ...e.coveringTests])].sort(),
+          killingTest: e.killingTest,
+          killReproduced: true as const,
+          ...(e.killingTestFailure !== undefined
+            ? { killingTestFailure: e.killingTestFailure }
+            : {}),
+          ...(e.killPosition !== undefined ? { killPosition: e.killPosition } : {}),
+          ...(e.reproducedFailure !== undefined ? { reproducedFailure: e.reproducedFailure } : {}),
+          shapedRecheck: { shapedCodeunits: e.shapedCodeunits },
+        };
+        break;
+      }
+      case "mutant-alone-rechecked": {
+        // PR-538: marks the row its walk just recorded; it changes no field but the mark.
+        const at = outcomes.findIndex(
+          (o) => o.batchIndex === e.batchIndex && o.mutant.mutantId === e.mutant.mutantId,
+        );
+        const prior = at < 0 ? undefined : outcomes[at];
+        if (prior === undefined || prior.aloneRecheck !== undefined) {
+          throw new Error(
+            `foldEvents: mutant-alone-rechecked for ${e.mutant.mutantId} (batch ${e.batchIndex}) names ${prior === undefined ? "no row of this session" : "a row already marked"} (PR-538).`,
+          );
+        }
+        if (e.tests.length === 0) {
+          throw new Error(
+            `foldEvents: mutant-alone-rechecked for ${e.mutant.mutantId} names no test (PR-538).`,
+          );
+        }
+        outcomes[at] = { ...prior, aloneRecheck: { tests: e.tests } };
+        break;
+      }
+      case "shaped-recheck-finished": {
+        // PR-537: once per session; a second one is a caller-contract violation, never merged.
+        if (shapedRecheck !== undefined)
+          throw new Error("foldEvents: a second shaped-recheck-finished event (PR-537).");
+        if (e.killed !== shapedKills)
+          throw new Error(
+            `foldEvents: shaped-recheck-finished says ${e.killed} kill(s), the stream holds ${shapedKills} mutant-shaped-rechecked (PR-537).`,
+          );
+        shapedRecheck = {
+          shapedCodeunits: e.shapedCodeunits,
+          unparsed: e.unparsed,
+          targets: e.targets,
+          killed: e.killed,
+          baselineTests: e.baselineTests,
+          elapsedMs: e.elapsedMs,
+          ...(e.skipped !== undefined ? { skipped: e.skipped } : {}),
+          ...(e.onMethod !== undefined ? { onMethod: e.onMethod } : {}),
+          ...(e.onMethodSurvivors !== undefined ? { onMethodSurvivors: e.onMethodSurvivors } : {}),
         };
         break;
       }
@@ -957,7 +1378,10 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
 
   // See `applyBatchInvalidations`'s doc comment for the rule and why order-independence depends
   // on applying it in a second pass, after full accumulation.
-  applyBatchInvalidations(outcomes, invalidations);
+  attachBatchEndAudits(outcomes, pruneAudits, scoredSeq, prunedSurvivors);
+  applyPruneUnchecked(outcomes, prunedSurvivors, pruneUnchecked, scoredSeq); // first: the two below override it (spec r8)
+  applyBatchInvalidations(outcomes, invalidations, scoredSeq);
+  applyDegradedWindows(outcomes, scoredSeq, degradedWindows, invalidations); // R1358: the lost batch wins
 
   // The final sort — `orchestrator.ts` used to sort its in-memory `outcomes[]` before handing it to
   // `buildReport`; that array is gone, so this is where determinism now lives. Events arrive in
@@ -1030,6 +1454,17 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
     ...(statics.confirm !== undefined
       ? { confirm: { ...statics.confirm, excludedSiteCount: excludedByConfirm } }
       : {}),
+    ...(statics.hybrid !== undefined
+      ? {
+          hybrid: {
+            ...statics.hybrid,
+            ...(hybridConfiguration !== undefined ? { configuration: hybridConfiguration } : {}),
+            tests: hybridTests ?? [],
+            decisions: hybridDecisions,
+          },
+        }
+      : {}),
+    ...(sawPrune ? { prune: { qualification: pruneQualification, audits: pruneAudits } } : {}),
     ...(statics.testsOnly !== undefined && statics.testsOnly.length > 0
       ? { testsOnly: statics.testsOnly }
       : {}),
@@ -1052,7 +1487,10 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
         }
       : {}),
     ...(sessionKindSensitive !== undefined ? { sessionKindSensitive } : {}),
-    notRunAtBaseline: [...(isBcdev(statics.caps.kind) ? bcdevNotRunTests : v3NotRunTests)].sort(),
+    notRunAtBaseline: [
+      ...(isBcServer(statics.caps.kind) ? bcdevNotRunTests : v3NotRunTests),
+    ].sort(),
+    baselinePassed: [...passedTests].filter((t) => !notPassedTests.has(t)).sort(),
     ...(baselineStoppedTests.size > 0
       ? {
           baselineStopped: {
@@ -1066,6 +1504,18 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
       : {}),
     ...(testBuildSymbols.length > 0 ? { testBuildSymbols: [...testBuildSymbols] } : {}),
     ...(excludedTests.length > 0 ? { excludedTests } : {}),
+    ...(baselineWarmUps.length > 0 ? { baselineWarmUps } : {}),
+    ...(sawDrift
+      ? {
+          resumeBaselineDrift: {
+            tests: driftTests,
+            mutants: [...driftMutants].sort(),
+            coverageUnknown: [...driftCoverageUnknown].sort(),
+            unknownRuns: [...driftUnknownRuns].sort((a, b) => a - b),
+            chainCut: driftChainCut,
+          },
+        }
+      : {}),
     ...(unverifiedTestFiles.length > 0
       ? { testSymbolsUnverifiedFiles: [...unverifiedTestFiles] }
       : {}),
@@ -1080,9 +1530,14 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
             runId: resumeFromRunId,
             carriedMutants: carriedCount,
             skippedStranded: strandedSkipCount,
+            ...(resumePriorBcBuild !== undefined ? { bcBuild: resumePriorBcBuild } : {}),
+            ...(resumePriorControlVersion !== undefined
+              ? { controlVersion: resumePriorControlVersion }
+              : {}),
           },
         }
       : {}),
+    ...(carriedAcrossRestartCount > 0 ? { carriedAcrossRestart: carriedAcrossRestartCount } : {}),
     timings: { totalMs, generateMutationSetMs, deployMs, baselineMs },
     baselineTests,
     ...(testMethods !== undefined ? { testMethods } : {}),
@@ -1107,12 +1562,20 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
     artifacts: [...artifactsByBatch.values()].sort((a, b) => a.batchIndex - b.batchIndex),
     ...(quarantinedReason !== undefined ? { quarantined: { reason: quarantinedReason } } : {}),
     ...(timeBudget !== undefined ? { timeBudget } : {}),
+    ...(tierSlowdownWouldStop !== undefined ? { tierSlowdownWouldStop } : {}),
     ...(permissionCanary !== undefined ? { permissionCanary } : {}),
     ...(isolationRows !== undefined
       ? { isolation: { mode: "auto" as const, codeunits: isolationRows } }
       : {}),
+    ...(shapedRecheck !== undefined ? { shapedRecheck } : {}),
     ...(numbering !== undefined ? { numbering } : {}),
     ...(sourceSha256 !== undefined ? { sourceSha256 } : {}),
+    ...(testSourceSha256 !== undefined ? { testSourceSha256 } : {}),
+    ...(bcBuild !== undefined ? { bcBuild } : {}),
+    ...(controlVersion !== undefined ? { controlVersion } : {}),
+    ...(testAlSetSha256 !== undefined ? { testAlSetSha256 } : {}),
+    ...(publishedTestAlSetSha256 !== undefined ? { publishedTestAlSetSha256 } : {}),
+    ...(v3Settings !== undefined ? { v3Settings } : {}),
     ...(dependencyReportSources !== undefined ? { dependencyReportSources } : {}),
     ...(dependencySourceSha256 !== undefined ? { dependencySourceSha256 } : {}),
     ...(baselineWorkDate !== undefined ? { baselineWorkDate } : {}),

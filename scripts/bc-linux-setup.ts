@@ -1,11 +1,11 @@
 /**
- * R589: bring one or more of the BC on Linux servers on server1 (bc1, bc2, bc3 on BC 28.4; bc4 on
- * BC 29) to the state the LethAL BC gates need, and check it with `lethal doctor`. `all` means
- * bc1-bc3 only: bc4 is always named on its own.
+ * R589: bring one or more of the BC on Linux servers on server1 (bc1, bc2, bc3 on BC 28.4; bc4, bc5
+ * and bc6 on BC 29) to the state the LethAL BC gates need, and check it with `lethal doctor`. `all`
+ * means bc1-bc3 only: bc4, bc5 and bc6 are always named on their own.
  *
- *   bun scripts/bc-linux-setup.ts --server bc1|bc2|bc3|bc4|all [--lane <lane>] [--dry-run | --predict]
+ *   bun scripts/bc-linux-setup.ts --server bc1|bc2|bc3|bc4|bc5|bc6|all [--lane <lane>] [--dry-run | --predict]
  *                                 [--with-continia] [--accept-build <v>] [--held-lease <token>]
- *   bun scripts/bc-linux-setup.ts --server bc1|bc2|bc3|bc4|all --write-config-only
+ *   bun scripts/bc-linux-setup.ts --server bc1|bc2|bc3|bc4|bc5|bc6|all --write-config-only
  *
  * `--predict` (R599) runs (a) to (d) under the lease and stops: it may fill the shared symbol cache
  * (a read from the server into the write-once cache, ruling (b)), and it writes no config or launch
@@ -75,6 +75,7 @@ import {
   DEMO_SERVER,
   type Decided,
   HOST,
+  PublishOutcomeUnknownError,
   type ResidentPair,
   SERVERS,
   type ServerName,
@@ -119,10 +120,40 @@ export {
 const REPO = join(import.meta.dir, "..");
 export const SECRET_PATH = "/coord/secrets/bc-linux.env";
 export const EXPECTED_KEYS = ["BC_DEV_USER", "BC_DEV_PASSWORD"] as const;
-// PR-309 (R1138): the 1.0.0.29 build (a lease renew that does not lock during a run), compiled clean
-// with alc 18.1.43 (errors 0, warnings 0).
-export const CONTROL_APP = "/coord/handoff/PR-309/control/LethAL_LethAL Control_1.0.0.29.app";
-export const CONTROL_SHA256 = "545efbeaad6d050ea768a257d20a7612c22cd17c3d25567b0b7ab4d5726df578";
+// PR-478 (R1170): 1.0.0.31 added the client-run op, the self-marked End and the attestation rows (headless
+// unchanged). PR-479 amendment 8 (R1244): the 1.0.0.32 build pages ReadClientAttestation (10 rows a page;
+// headless unchanged), compiled clean (errors 0, warnings 0). No client-run op is ever opened on bc1-bc3
+// (PR-478 pre-commitment, amendment 6). PR-590 (PR-585 spec §3.1, §5): 1.0.0.34 adds RunMutantManyWithCoverage
+// (per-method coverage with a sentinel), `elapsedMs` on every RunMany answer and a 960 s RunMany run runway
+// (single calls stay at 600 s); compiled clean (no diagnostics). 1.0.0.33 (bc2 only, step 0) dropped elapsedMs.
+export const CONTROL_APP =
+  "/coord/handoff/PR-590/control/pinned/LethAL_LethAL Control_1.0.0.34.app";
+export const CONTROL_SHA256 = "72ae681bd74b0f924ee1b9bbf8a97f8a39f58c5aabaa8d327e5132d60a5ec1c2";
+/**
+ * PR-462: servers kept on another build. bc4 stays on PR-309's 1.0.0.29 (R1138) while lethal-bugs'
+ * DOTests pinned series (PR-427) runs there: it records "LethAL Control: 1.0.0.29" as a pin. Remove
+ * the entry when that series ends, in the change that publishes CONTROL_APP to bc4 (R1170's trigger).
+ * bc5 (2026-11-27) carries the same series' second half of each file, so it is pinned with bc4 and moves with it.
+ */
+const PR309_CONTROL = {
+  path: "/coord/handoff/PR-309/control/LethAL_LethAL Control_1.0.0.29.app",
+  sha256: "545efbeaad6d050ea768a257d20a7612c22cd17c3d25567b0b7ab4d5726df578",
+} as const;
+export const CONTROL_PINS: Partial<
+  Record<ServerName, { readonly path: string; readonly sha256: string }>
+> = {
+  bc4: PR309_CONTROL,
+  bc5: PR309_CONTROL,
+};
+/**
+ * PR-462: bc-demo (the owner's demo server, `bc-demo-setup.ts`, kraken and laptop mode) stays on
+ * PR-309's 1.0.0.29 too: 1.0.0.30 to 1.0.0.32 add nothing without a client session, and moving it would make the
+ * owner's laptop mode refuse until a new build is copied there. Move it with bc4.
+ */
+export const DEMO_CONTROL: { readonly path: string; readonly sha256: string } = {
+  path: "/coord/handoff/PR-309/control/LethAL_LethAL Control_1.0.0.29.app",
+  sha256: "545efbeaad6d050ea768a257d20a7612c22cd17c3d25567b0b7ab4d5726df578",
+};
 const TOKEN_DIR = "/coord/handoff/R-589";
 const STATE_ROOT = join(REPO, ".kraken-local", "bc-linux");
 const BC_DEV_MCP = "/home/dev/src/bc-dev-mcp";
@@ -131,7 +162,7 @@ const HEARTBEAT_MS = 60_000;
 /**
  * The fixtures whose config directory a BC gate reads (`itestConfigPath(<dir>)` in
  * packages/runner/itest), with the pair each one needs published. `sandbox-app` also serves
- * `itest:bcdev-names`, `-wrapped`, `:verify`, `:lease`, `:stale-publish` and `:testapp`;
+ * `itest:bcdev-names`, `-wrapped`, `-prune`, `:verify`, `:lease`, `:stale-publish` and `:testapp`;
  * `sandbox-data` serves `:tables`, `:chunked` and `:verify-scale`; `sandbox-harden` also serves
  * `:verify-agreement`. What each gate needs PUBLISHED is `PUBLISH_PLAN`, which is longer.
  */
@@ -181,6 +212,8 @@ export interface PublishStep {
  * - `sandbox-wrapped` with `/define:WRAPDEF` for `itest:bcdev-wrapped` (fixtures/README.md: the
  *   tests app must be compiled against the WRAPDEF build, or the run refuses `StaleTestAppError`).
  * - `sandbox-names` for `itest:bcdev-names`.
+ * - NOT `sandbox-prune` for `itest:bcdev-prune`: its pair is published by hand, once, until it has a symbol tar
+ *   (R1364; docs/gates/bcdev-prune.md).
  * `itest:chunked` and `:verify-scale` use the `sandbox-data` pair, `:verify`, `:lease`,
  * `:stale-publish` and `:testapp` the `sandbox-app` pair, `:agreement` the `sandbox-harden` pair.
  */
@@ -482,7 +515,8 @@ export async function withLease<T>(
     result = { ok: false, error };
   }
   if (timer !== undefined) clearInterval(timer);
-  if (!result.ok && keepOnFailure) {
+  // R1295 (PR-623): a publish with an unknown outcome may still be running on the server (R44): never released then.
+  if (!result.ok && (keepOnFailure || result.error instanceof PublishOutcomeUnknownError)) {
     console.error(
       `  lease KEPT: ${token}\n  release it when the server is known healthy: kraken coord release ${server} ${token}`,
     );
@@ -829,16 +863,16 @@ export interface SetupArgs {
   readonly predict?: boolean;
 }
 
-/** What `--server all` means: the BC 28.4 servers. bc4 (BC 29) is never reached by `all`. */
+/** What `--server all` means: the BC 28.4 servers. bc4, bc5 and bc6 (BC 29) are never reached by `all`. */
 export const ALL_SERVERS: readonly ServerName[] = ["bc1", "bc2", "bc3"];
 
 const isServerName = (s: string | undefined): s is ServerName =>
   s !== undefined && Object.hasOwn(SERVERS, s);
 
 const USAGE =
-  "usage: bun scripts/bc-linux-setup.ts --server bc1|bc2|bc3|bc4|all [--lane <lane>] [--dry-run | --predict] [--with-continia [--accept-build <version>]] [--held-lease <token>]\n" +
-  "       bun scripts/bc-linux-setup.ts --server bc1|bc2|bc3|bc4|all --write-config-only\n" +
-  "       `all` is bc1, bc2 and bc3 (BC 28.4). bc4 (BC 29) is named on its own; --with-continia is bc3 only.";
+  "usage: bun scripts/bc-linux-setup.ts --server bc1|bc2|bc3|bc4|bc5|bc6|all [--lane <lane>] [--dry-run | --predict] [--with-continia [--accept-build <version>]] [--held-lease <token>]\n" +
+  "       bun scripts/bc-linux-setup.ts --server bc1|bc2|bc3|bc4|bc5|bc6|all --write-config-only\n" +
+  "       `all` is bc1, bc2 and bc3 (BC 28.4). bc4, bc5 and bc6 (BC 29) are named on their own; --with-continia is bc3 only.";
 
 export function parseArgs(argv: readonly string[]): SetupArgs {
   let server: string | undefined;
@@ -877,9 +911,9 @@ export function parseArgs(argv: readonly string[]): SetupArgs {
   )
     throw new Error(`--write-config-only takes only --server\n${USAGE}`);
   if (predict && dryRun) throw new Error(`--predict and --dry-run exclude each other\n${USAGE}`);
-  // bc3's Continia stack is 28.x only: bc4 (BC 29) takes no `--with-continia`.
-  if (withContinia && server === "bc4")
-    throw new Error(`--with-continia is for bc3 only (bc4 is BC 29)\n${USAGE}`);
+  // bc3's Continia stack is 28.x only: bc4, bc5 and bc6 (BC 29) take no `--with-continia`.
+  if (withContinia && (server === "bc4" || server === "bc5" || server === "bc6"))
+    throw new Error(`--with-continia is for bc3 only (${server} is BC 29)\n${USAGE}`);
   if (writeConfigOnly && (isServerName(server) || server === "all"))
     return {
       servers: server === "all" ? [...ALL_SERVERS] : [server],
@@ -1156,8 +1190,8 @@ export interface RunDeps {
   readonly serverOps: (c: Conn) => ServerOps;
   readonly continiaOps: (c: Conn) => ContiniaOps;
   readonly continiaFiles: () => { readonly bytes: Buffer }[];
-  /** The pinned LethAL Control build, sha256-checked. */
-  readonly controlBytes: () => Buffer;
+  /** The pinned LethAL Control build for this server (`controlFor`), sha256-checked. */
+  readonly controlBytes: (server: ServerName) => Buffer;
   /** Compiles one `PUBLISH_PLAN` step; publishes nothing. */
   readonly compile: (
     c: Conn,
@@ -1179,13 +1213,28 @@ export interface RunDeps {
 export function pinnedControl(
   path: string = CONTROL_APP,
   read: (p: string) => Buffer = (p) => readFileSync(p),
+  expected: string = CONTROL_SHA256,
 ): Buffer {
   const control = read(path);
   const sha = sha256Of(control);
-  if (sha !== CONTROL_SHA256) {
-    throw new Error(`${path}: sha256 ${sha}, expected ${CONTROL_SHA256}; refusing to publish it`);
+  if (sha !== expected) {
+    throw new Error(`${path}: sha256 ${sha}, expected ${expected}; refusing to publish it`);
   }
   return control;
+}
+
+/** PR-462: the control build a server gets: its entry in `CONTROL_PINS`, else `CONTROL_APP`. */
+export function controlFor(server: ServerName): { readonly path: string; readonly sha256: string } {
+  return CONTROL_PINS[server] ?? { path: CONTROL_APP, sha256: CONTROL_SHA256 };
+}
+
+/** PR-462: this server's pinned control bytes, sha256-checked (setup and `bc-republish control`). */
+export function controlBytesFor(
+  server: ServerName,
+  read: (p: string) => Buffer = (p) => readFileSync(p),
+): Buffer {
+  const pin = controlFor(server);
+  return pinnedControl(pin.path, read, pin.sha256);
 }
 
 /** `root` holds the step's app dirs: `fixtures/` for the gates, `examples/` for R663's demo. */
@@ -1222,7 +1271,7 @@ export const REAL_DEPS: RunDeps = {
   serverOps: realOps,
   continiaOps: realContiniaOps,
   continiaFiles: () => CONTINIA_APPS.map((app) => ({ bytes: readContinia(app) })),
-  controlBytes: pinnedControl,
+  controlBytes: controlBytesFor,
   compile: realCompile,
   checkResident: async (c, target, pkg) => {
     const tools = await defaultAlToolPaths();
@@ -1265,7 +1314,7 @@ function writeServerConfigs(
 ): void {
   const paths: ConfigPaths = {
     mcpCommand: deps.mcpCommand(),
-    controlSymbolPath: CONTROL_APP,
+    controlSymbolPath: controlFor(server).path,
     packageCachePath,
   };
   for (const { fixture, path, launch } of configTargets(deps.repo, server)) {
@@ -1337,7 +1386,7 @@ async function setupServer(
     return true;
   }
 
-  const control = deps.controlBytes();
+  const control = deps.controlBytes(server);
   const conn = deps.connect(server, login);
   const log = (s: string) => summary.push(s);
   return await withLease(server, deps.lease(lane, args.heldLease), async () => {

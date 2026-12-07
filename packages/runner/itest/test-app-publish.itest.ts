@@ -23,8 +23,9 @@
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { hostname, tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
+import { cp, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { IDENTITY_SCHEME } from "@lethal/schemata";
@@ -62,6 +63,14 @@ import {
 } from "./config-path";
 import { emitFailed, emitPassed, emitSkipped } from "./gate-receipt";
 import {
+  finishGateRoot,
+  gateRoot,
+  legRecorder,
+  liveSkips,
+  readSavedLeg,
+  replayRootsOf,
+} from "./gate-scratch";
+import {
   type WarningCollector,
   checkGateWarnings,
   collectWarnings,
@@ -73,11 +82,19 @@ import {
   printObserved,
   settleThrown,
 } from "./gate-warnings";
-import { assertKillsReproduced } from "./kill-reproduction";
+import { assertKillsReproduced, latestRunId } from "./kill-reproduction";
 import { diffMutants, keyOf, normalizeForComparison } from "./mutant-equality";
 import { expectedTestAppVersion } from "./test-app-version";
 
-if (!process.env.LETHAL_ITEST_TESTAPP) {
+/**
+ * Replay (R1372): `LETHAL_ITEST_TESTAPP_REPLAY=<root>` (the root a failed run kept) runs steps 1-3 (the full run's
+ * checks, the installed artifact's load, the frozen kill and survivor) on what step 1 saved, through the same
+ * `gateChecks` as a live run. Steps 4-7 compile, publish and run against the server: skipped by name, and the replay
+ * ends PARTIAL, never a pass. No server, no receipt.
+ */
+const REPLAY = process.env.LETHAL_ITEST_TESTAPP_REPLAY;
+
+if (!process.env.LETHAL_ITEST_TESTAPP && REPLAY === undefined) {
   console.log(
     "skipped (set LETHAL_ITEST_TESTAPP=1 and populate the gitignored launch.local.json / " +
       "lethal.config.local.json fixture files to run against a live dev server)",
@@ -163,9 +180,108 @@ async function quarantineRecords(dir: string): Promise<string[]> {
   }
 }
 
+const OWN_RUN_FILE = "own-run.json";
+
+/**
+ * Steps 1-3, the gate's offline checks, in order (R1372): ONE sequence for a live run and a replay. It reads step 1's
+ * saved report and warnings, `store` (step 1's run, by the id `runIdOf` gives) and the artifact files under `scratch`,
+ * and returns what the live steps 4-7 use. `tests/r1372-replay-order.test.ts` pins this order.
+ */
+async function gateChecks(scratch: string, store: ResultsStore, runIdOf: () => number) {
+  const { report, warnings } = await readSavedLeg(join(scratch, "leg"), "testapp/run");
+  const fromRunId = runIdOf();
+  // R582: every kill of the full run was re-run under the mutant.
+  assertKillsReproduced("testapp", report, store, fromRunId);
+  checkGateWarnings("testapp", "run", warnings);
+  assert.equal(report.quarantined, undefined, "step 1: the full run must not quarantine");
+  const committed = (await readGateBaseline(BASELINE_PATH)).entries;
+  const diffs = diffMutants(committed, normalizeForComparison(report));
+  assert.equal(
+    diffs.length,
+    0,
+    `step 1: per-mutant difference from ${BASELINE_PATH}:\n${diffs.join("\n")}`,
+  );
+  console.log(
+    `step 1 PASS: runSession ${report.counts.killed} killed / ${report.counts.survived} survived / ${report.counts.noCoverage} no-coverage, per mutant equal to bcdev.baseline.json`,
+  );
+
+  // ---- 2. The installed artifact loads from the trusted record.
+  const last = store.db
+    .query(
+      "SELECT batch_index, artifact_id, artifact_sha256 FROM batch_artifacts WHERE run_id = ? ORDER BY batch_index DESC LIMIT 1",
+    )
+    .get(fromRunId) as {
+    batch_index: number;
+    artifact_id: string;
+    artifact_sha256: string;
+  } | null;
+  if (last === null) throw new Error(`step 2: run ${fromRunId} recorded no batch artifacts`);
+  const installed = {
+    fromRunId,
+    batchIndex: last.batch_index,
+    appPath: join(
+      scratch,
+      "publish",
+      `${last.artifact_sha256.slice(0, 16)}-${last.artifact_id}.app`,
+    ),
+    instrumentedDir: join(scratch, "instrumented", `run-${fromRunId}-batch-${last.batch_index}`),
+  };
+  const { artifact } = await loadInstalledArtifact(store, installed);
+  console.log(
+    `step 2 PASS: loadInstalledArtifact run ${fromRunId} batch ${installed.batchIndex}, artifact ${artifact.artifactId}`,
+  );
+
+  // ---- 3. One frozen kill and one frozen survivor, by identity key.
+  const pick = (suffix: string, verdict: string): MutantOutcome => {
+    const rows = committed.filter((b) => b.key.includes(suffix));
+    const [row] = rows;
+    assert.ok(row !== undefined && rows.length === 1, `step 3: one baseline row for ${suffix}`);
+    assert.equal(row.verdict, verdict, `step 3: ${suffix} is frozen ${verdict}`);
+    const hits = report.mutants.filter((m) => keyOf(m) === row.key);
+    const [hit] = hits;
+    assert.ok(hit !== undefined && hits.length === 1, `step 3: one report mutant for ${suffix}`);
+    assert.equal(hit.batchIndex, installed.batchIndex, `step 3: ${suffix} is in the batch`);
+    assert.ok((hit.coveringTests ?? []).length > 0, `step 3: ${suffix} has covering tests`);
+    return hit;
+  };
+  const kill = pick(KILL_KEY, "killed");
+  const survivor = pick(SURVIVOR_KEY, "survived");
+  assert.ok(
+    (kill.coveringTests ?? []).includes(`${TEST_CODEUNIT.codeunitName}.OverBudgetDetected`),
+    "step 3: the kill is covered by OverBudgetDetected",
+  );
+  const survivorMethods = (survivor.coveringTests ?? []).map(refOf);
+  console.log(
+    `step 3 PASS: kill ${kill.mutantCode} (${kill.coveringTests?.join(", ")}), survivor ${survivor.mutantCode} (${survivor.coveringTests?.join(", ")})`,
+  );
+  return { artifact, installed, kill, survivor, survivorMethods };
+}
+
+/** R1372: steps 1-3 on a kept root (`LETHAL_ITEST_TESTAPP_REPLAY=<root>`); steps 4-7 skipped by name. */
+async function replay(value: string): Promise<void> {
+  const [root] = replayRootsOf(value, 1, "testapp");
+  if (root === undefined) throw new Error("testapp replay: one root");
+  const { runId } = JSON.parse(await readFile(join(root, "leg", OWN_RUN_FILE), "utf8")) as {
+    runId: number;
+  };
+  const store = new ResultsStore(join(root, "testapp.sqlite"));
+  const skips = liveSkips("testapp");
+  try {
+    await gateChecks(root, store, () => runId);
+  } finally {
+    store.close();
+  }
+  skips.skip("step 4 (a bad reference refused by a real alc compile of the test app)");
+  skips.skip("step 5 (StaleTestAppError from named mutant runs)");
+  skips.skip("step 6 (the marker build published under the lease, read back by bytes, run green)");
+  skips.skip("step 7 (the repo's test app published back, read back, the marker absent)");
+  skips.done([root]);
+}
+
 async function main(): Promise<void> {
   preflightObserve();
   preflightReadOnlyBaseline(BASELINE_PATH, "testapp itest");
+  if (REPLAY !== undefined) return replay(REPLAY);
   const alpackages = join(TEST_DIR, ".alpackages");
   const symbols = await readdir(alpackages).catch(() => [] as string[]);
   if (!symbols.some((n) => n.toLowerCase().endsWith(".app"))) {
@@ -188,7 +304,8 @@ async function main(): Promise<void> {
   }
   const testAppVersion = await expectedTestAppVersion(TEST_DIR);
 
-  const scratch = await mkdtemp(join(tmpdir(), "lethal-itest-testapp-"));
+  const scratch = await gateRoot("itest-testapp");
+  let passed = false;
   const outputDir = join(scratch, "publish");
   await mkdir(outputDir, { recursive: true });
   const compiler = new ArtifactCompiler(
@@ -254,6 +371,8 @@ async function main(): Promise<void> {
   };
   const instrumentedDir = join(scratch, "instrumented");
   const store = new ResultsStore(join(scratch, "testapp.sqlite"));
+  // R1370: what step 1's session checks lands in the root, so a failed run keeps it (read by hand).
+  const rec = await legRecorder(join(scratch, "leg"));
 
   try {
     // Printed first, as the other gates do: which control app and BC build this ran against.
@@ -264,7 +383,7 @@ async function main(): Promise<void> {
     // ---- 1. The gate-equivalent run: leaves a guarded build installed with a trusted record.
     const warnings = collectWarnings();
     const report = await runSession({
-      emit: [warnings.subscriber],
+      emit: [warnings.subscriber, rec.subscriber],
       backend,
       store,
       projectDir: PROJECT_DIR,
@@ -272,70 +391,23 @@ async function main(): Promise<void> {
       instrumentedDir,
       selectorIds: SELECTOR_IDS,
       ...shared,
-    }).catch((e: unknown) => {
+    }).catch(async (e: unknown) => {
+      await rec.saveWarnings(warnings).catch(() => {}); // the session's error wins
       settleThrown("testapp", "run", warnings);
       throw e;
     });
-    // R582: every kill of the full run was re-run under the mutant.
-    assertKillsReproduced("testapp", report, store);
-    checkGateWarnings("testapp", "run", warnings);
-    assert.equal(report.quarantined, undefined, "step 1: the full run must not quarantine");
-    const committed = (await readGateBaseline(BASELINE_PATH)).entries;
-    const diffs = diffMutants(committed, normalizeForComparison(report));
-    assert.equal(
-      diffs.length,
-      0,
-      `step 1: per-mutant difference from ${BASELINE_PATH}:\n${diffs.join("\n")}`,
-    );
-    console.log(
-      `step 1 PASS: runSession ${report.counts.killed} killed / ${report.counts.survived} survived / ${report.counts.noCoverage} no-coverage, per mutant equal to bcdev.baseline.json`,
-    );
-
-    // ---- 2. The installed artifact loads from the trusted record.
-    const fromRunId = (store.db.query("SELECT MAX(id) AS id FROM runs").get() as { id: number }).id;
-    const last = store.db
-      .query(
-        "SELECT batch_index, artifact_id, artifact_sha256 FROM batch_artifacts WHERE run_id = ? ORDER BY batch_index DESC LIMIT 1",
-      )
-      .get(fromRunId) as {
-      batch_index: number;
-      artifact_id: string;
-      artifact_sha256: string;
-    } | null;
-    if (last === null) throw new Error(`step 2: run ${fromRunId} recorded no batch artifacts`);
-    const installed = {
-      fromRunId,
-      batchIndex: last.batch_index,
-      appPath: join(outputDir, `${last.artifact_sha256.slice(0, 16)}-${last.artifact_id}.app`),
-      instrumentedDir: join(instrumentedDir, `run-${fromRunId}-batch-${last.batch_index}`),
-    };
-    const { artifact } = await loadInstalledArtifact(store, installed);
-    console.log(
-      `step 2 PASS: loadInstalledArtifact run ${fromRunId} batch ${installed.batchIndex}, artifact ${artifact.artifactId}`,
-    );
-
-    // ---- 3. One frozen kill and one frozen survivor, by identity key.
-    const pick = (suffix: string, verdict: string): MutantOutcome => {
-      const rows = committed.filter((b) => b.key.includes(suffix));
-      const [row] = rows;
-      assert.ok(row !== undefined && rows.length === 1, `step 3: one baseline row for ${suffix}`);
-      assert.equal(row.verdict, verdict, `step 3: ${suffix} is frozen ${verdict}`);
-      const hits = report.mutants.filter((m) => keyOf(m) === row.key);
-      const [hit] = hits;
-      assert.ok(hit !== undefined && hits.length === 1, `step 3: one report mutant for ${suffix}`);
-      assert.equal(hit.batchIndex, installed.batchIndex, `step 3: ${suffix} is in the batch`);
-      assert.ok((hit.coveringTests ?? []).length > 0, `step 3: ${suffix} has covering tests`);
-      return hit;
-    };
-    const kill = pick(KILL_KEY, "killed");
-    const survivor = pick(SURVIVOR_KEY, "survived");
-    assert.ok(
-      (kill.coveringTests ?? []).includes(`${TEST_CODEUNIT.codeunitName}.OverBudgetDetected`),
-      "step 3: the kill is covered by OverBudgetDetected",
-    );
-    const survivorMethods = (survivor.coveringTests ?? []).map(refOf);
-    console.log(
-      `step 3 PASS: kill ${kill.mutantCode} (${kill.coveringTests?.join(", ")}), survivor ${survivor.mutantCode} (${survivor.coveringTests?.join(", ")})`,
+    rec.close();
+    await rec.saveReport(report);
+    await rec.saveWarnings(warnings);
+    const { artifact, installed, kill, survivor, survivorMethods } = await gateChecks(
+      scratch,
+      store,
+      () => {
+        // A scratch store (R1241): step 1's run is the latest here; later steps add runs, so it is saved for a replay.
+        const runId = latestRunId(store);
+        writeFileSync(join(scratch, "leg", OWN_RUN_FILE), `${JSON.stringify({ runId })}\n`);
+        return runId;
+      },
     );
 
     // ---- 4. A bad reference fails in real alc, before any lease.
@@ -573,10 +645,17 @@ async function main(): Promise<void> {
         ].join("\n"),
       );
     }
+    passed = true;
   } finally {
+    rec.close();
     store.close();
     await backend.close();
-    await rm(scratch, { recursive: true, force: true }).catch(() => {});
+    await finishGateRoot(
+      scratch,
+      passed,
+      "testapp",
+      `LETHAL_ITEST_TESTAPP_REPLAY=${scratch} bun run itest:testapp`,
+    ).catch(() => {});
   }
 
   console.log(gateEndLine("testapp"));
@@ -589,6 +668,7 @@ main().catch(async (err: unknown) => {
   // R332: print the reason before any await, so an operator sees it on the console even when
   // the following receipt write is slow or the process is killed before it finishes.
   console.error(formatFailure(err));
+  if (REPLAY !== undefined) process.exit(1); // a replay writes no receipt
   await emitFailed("testapp", err instanceof Error ? err.message : String(err));
   process.exit(nonPassExit(err, 1));
 });

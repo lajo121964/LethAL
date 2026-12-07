@@ -35,21 +35,21 @@ import {
   AlRunnerV3RowMissingError,
   AlRunnerV3SelectionError,
   AlRunnerV3UnprovenBatchError,
+  V3_NOT_RUN_SUFFIX,
   V3_REFUSED_NEARBY_TAG,
+  V3_STALE_BUFFER_NOTE,
+  V3_STALE_BUFFER_TEXT,
   V3_STATE_NOTE_TAG,
   WINDOW_BOUND_CAVEAT,
   decodeV3Rows,
   exit6Kind,
   resolveDotnetSidecar,
+  staleBufferGuard,
   stopSecondsOf,
   v3CallArgv,
   v3CallDeadlineMs,
   v3CompileRefusal,
   v3MissingDependencies,
-  V3_NOT_RUN_SUFFIX,
-  V3_STALE_BUFFER_NOTE,
-  V3_STALE_BUFFER_TEXT,
-  staleBufferGuard,
   v3RowVerdict,
   v3TestDataOffNote,
 } from "../src/al-runner-v3-backend";
@@ -1004,8 +1004,16 @@ describe("R-762 B: the §6 Sleep rule is retired only on a pinned build whose pr
     });
 
   // PR-281: the details line names the unit-order knob only when the order is `costliest` (opt-in).
-  for (const unitOrder of ["costliest", "manifest", undefined] as const)
-    test(`PR-281: status() details ${unitOrder === "costliest" ? "name" : "do not name"} the unit-order knob (unitOrder ${unitOrder ?? "unset"})`, async () => {
+  // PR-592: and the look-ahead knob only when it is not the default 1.
+  for (const [unitOrder, lookAhead] of [
+    ["costliest", undefined],
+    ["manifest", undefined],
+    [undefined, undefined],
+    [undefined, 1],
+    [undefined, 3],
+    [undefined, Number.POSITIVE_INFINITY],
+  ] as const)
+    test(`PR-281/PR-592: status() details for unitOrder ${unitOrder ?? "unset"}, lookAhead ${lookAhead ?? "unset"}`, async () => {
       const VERSION = "al-runner 3.0.0-alpha.5+edge.20261024 (dcdf9e821)";
       const versionOnly: SpawnFn = async () => ({
         exitCode: 0,
@@ -1033,6 +1041,7 @@ describe("R-762 B: the §6 Sleep rule is retired only on a pinned build whose pr
       const b = backendOf(l, versionOnly, fakeAlc().io, {
         alRunnerPath: bin,
         ...(unitOrder !== undefined ? { unitOrder } : {}),
+        ...(lookAhead !== undefined ? { lookAhead } : {}),
       });
       (b as unknown as { contract: V3ContractResult }).contract = { facts: [] };
       const warn = spyOn(console, "warn").mockImplementation(() => {});
@@ -1044,6 +1053,15 @@ describe("R-762 B: the §6 Sleep rule is retired only on a pinned build whose pr
             "procedure scopes handed out costliest first by LETHAL_V3_UNIT_ORDER=costliest (PR-281)",
           );
         else expect(s.details).not.toContain("LETHAL_V3_UNIT_ORDER");
+        if (lookAhead === 3)
+          expect(s.details).toContain(
+            "; split look-ahead 3 windows by LETHAL_V3_LOOKAHEAD (PR-592)",
+          );
+        else if (lookAhead === Number.POSITIVE_INFINITY)
+          expect(s.details).toContain(
+            "; split look-ahead unbounded by LETHAL_V3_LOOKAHEAD (PR-592)",
+          );
+        else expect(s.details).not.toContain("LETHAL_V3_LOOKAHEAD");
       } finally {
         warn.mockRestore();
       }
@@ -1055,6 +1073,8 @@ describe("PR-117: status() reads baseline batching from the build's own .gated",
   const VERSION = "al-runner 3.0.0-alpha.5+edge.20261024 (dcdf9e821)";
   const COMMIT = "a1".repeat(20);
   let lastStatus: { ok: boolean; details: string } | undefined;
+  /** PR-402: what the last `batching` call's `status()` printed through console.warn. */
+  let lastWarns: string[] = [];
   async function batching(
     batchFacts: Record<string, string> | undefined,
     extra: Partial<AlRunnerV3Config> = {},
@@ -1108,6 +1128,8 @@ describe("PR-117: status() reads baseline batching from the build's own .gated",
     try {
       const s = await b.status();
       lastStatus = s;
+      if (wantOk) await b.status(); // PR-402: a second call must not print the notice again
+      lastWarns = warn.mock.calls.map((c) => String(c[0]));
       expect(s.ok).toBe(wantOk);
       return b;
     } finally {
@@ -1140,6 +1162,32 @@ describe("PR-117: status() reads baseline batching from the build's own .gated",
     await batching({ ...eight, "stop-groups": "matches" }, { stopGroups: true }, true);
     await batching(eight, { stopGroups: false }, true);
     await batching(eight, {}, true);
+  });
+
+  // PR-402 (R1182). Red: remove the `loginReplayFor` refusal in status() (refusal test), or the notice (notice test),
+  // or print it with the flag off / on every status() call.
+  const NOTICE =
+    "[lethal] al-runner-v3 login replay ON: ALRUNNER_LOGIN_REPLAY=1 on mutant daemons only (R1182; experimental, opt-in)";
+  test("PR-402: loginReplay on a build whose gate record lacks login-replay is refused by name, with no notice", async () => {
+    const eight = Object.fromEntries(V3_CAPABILITY_FACTS.map((n) => [n, "matches"]));
+    await batching(eight, { loginReplay: true }, false);
+    expect(lastStatus?.details).toContain("al-runner-v3-login-replay-unsupported");
+    expect(lastStatus?.details).toContain(COMMIT);
+    expect(lastWarns).not.toContain(NOTICE);
+    await batching({ ...eight, "login-replay": "diverged" }, { loginReplay: true }, false);
+    expect(lastStatus?.details).toContain("al-runner-v3-login-replay-unsupported");
+  });
+
+  test("PR-402: with the fact `matches` the flag is allowed and the notice prints once per session; flag off prints nothing", async () => {
+    const eight = Object.fromEntries(V3_CAPABILITY_FACTS.map((n) => [n, "matches"]));
+    await batching({ ...eight, "login-replay": "matches" }, { loginReplay: true }, true);
+    expect(lastWarns.filter((w) => w === NOTICE)).toHaveLength(1); // two status() calls, one notice
+    await batching({ ...eight, "login-replay": "matches" }, { loginReplay: false }, true);
+    expect(lastWarns.filter((w) => w.includes("login replay"))).toEqual([]);
+    await batching({ ...eight, "login-replay": "matches" }, {}, true);
+    expect(lastWarns.filter((w) => w.includes("login replay"))).toEqual([]);
+    await batching(eight, {}, true);
+    expect(lastWarns.filter((w) => w.includes("login replay"))).toEqual([]);
   });
 
   test("PR-256 amendment 1 item 1: the fact present but the §6 Sleep rule in force (probe reads sleep-is-noop present): refused by name", async () => {
@@ -1637,6 +1685,24 @@ describe("R885: demo data, on the one-shot path", () => {
     expect(await resolveDotnetSidecar(false, bin, row)).toEqual({});
     // No sidecar in the row: nothing.
     expect(await resolveDotnetSidecar(undefined, bin, gated)).toEqual({});
+    // R1254 (PR-517): a row that says WHY it has none (its sidecar build failed) is said by name, never run silently.
+    // Red: drop the note's warning (the old silent `{}`).
+    const noted = await resolveDotnetSidecar(undefined, bin, {
+      ...gated,
+      dotnetSidecarNote: "sidecar build failed: dotnet publish: exit 1",
+    });
+    expect(noted.path).toBeUndefined();
+    expect(noted.warning).toContain(
+      "this al-runner build has no .NET sidecar (.gated: sidecar build failed: dotnet publish: exit 1)",
+    );
+    expect(noted.warning).toContain('"alRunnerV3.dotnetSidecar"');
+    // ...and a configured sidecar still wins over the note, with no warning (the user named one).
+    expect(
+      await resolveDotnetSidecar(other, bin, {
+        ...gated,
+        dotnetSidecarNote: "sidecar build failed: x",
+      }),
+    ).toEqual({ path: other });
     // A changed file is warned about, never passed.
     await writeFile(dll, "tampered");
     const changed = await resolveDotnetSidecar(undefined, bin, row);
@@ -3313,6 +3379,29 @@ describe("T24 (I1) and I3: the notes", () => {
     expect(note).not.toContain("not run");
   });
 
+  // PR-452 (PR-256 amendment 6, bugs' condition 1; amendment 7 form (a)): flag off, the cascade killer F after an
+  // earlier covering test P that FAILED in the same codeunit run carries the note naming P with outcome fail.
+  // Red: in stateNote, print anything but `r.status` for a plain row (e.g. "ran"), or skip stateNote on a fail verdict.
+  test("PR-452: flag off, F after an earlier FAILED covering P carries [v3-codeunit-state-possible] naming P (fail)", async () => {
+    const l = await layout();
+    const rows = () => [
+      { method: "P", status: "fail" as const, message: "P's own assertion" },
+      { method: "F", status: "fail" as const, message: "The TestPage is already open." },
+    ];
+    const b = backendOf(l, fakeV3(rows, { coverage: plainCoverage }).spawn, fakeAlc().io);
+    await b.deploy(l.batch);
+    await b.activate("M0001");
+    b.useCoveringBudgets("M0001", [
+      { ref: ref("P"), budgetMs: 1000 },
+      { ref: ref("F"), budgetMs: 1000 },
+    ]);
+    const v = await b.run(ref("F"), { coverage: "none", timeoutMs: 1000 });
+    expect(v.outcome).toBe("fail");
+    expect(v.backendNote).toBe(
+      `${V3_STATE_NOTE_TAG} F ran after covering test(s) P (fail) in the same v3 codeunit run (#5611), so their state may have reached it`,
+    );
+  });
+
   test("a first-row kill gets no note", async () => {
     const l = await layout();
     const rowsBA = () => [
@@ -3392,6 +3481,32 @@ describe("T24 (I1) and I3: the notes", () => {
     ]);
     expect(b.survivorNote([ref("A")])).toStartWith(`${V3_REFUSED_NEARBY_TAG} Tests.B:`);
     expect(b.survivorNote([ref("Q", 1)])).toBeUndefined();
+  });
+
+  test("PR-635 amendment 4 (review): a reused ran-after verdict with its head note still notes a survivor", async () => {
+    const l = await layout();
+    const b = backendOf(l, fakeV3(() => []).spawn, fakeAlc().io);
+    await b.deploy(l.batch);
+    const verdict = v3RowVerdict(
+      ref("B"),
+      {
+        codeunit: CU,
+        name: `Codeunit${CU}.B`,
+        method: "B",
+        status: "error",
+        message:
+          "NotRun: out-of-scope: ran after refused test A (x); m; this failure is not trusted: f",
+        notRun: true,
+        ranAfterRefused: "ran after refused test A (x); m",
+        ranAfterHead: "A",
+      },
+      1,
+      5,
+      undefined,
+    );
+    expect(verdict.failureMessage?.endsWith("A]")).toBe(true);
+    b.noteReusedBaseline([{ ref: ref("B"), verdict }]);
+    expect(b.survivorNote([ref("A")])).toStartWith(`${V3_REFUSED_NEARBY_TAG} Tests.B:`);
   });
 
   test("R678: a reused snapshot with no v3 refusal notes nothing (a timeout, a contract error, a .NET-shaped refusal, a pass)", async () => {

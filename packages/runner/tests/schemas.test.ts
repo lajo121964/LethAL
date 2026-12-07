@@ -1030,6 +1030,58 @@ describe("generated JSON Schemas — report and stream (R152)", () => {
     expect(conformsTo(reportSchema, doc)).toEqual([]);
   });
 
+  test("PR-466 r5: tierSlowdownWouldStop is additive under v3: optional and absent unless the shadow monitor triggered", () => {
+    const without = JSON.parse(
+      readFileSync(
+        join(REPO_ROOT, "docs/campaign/2026-08-16-gift-card/rehearsal.report.json"),
+        "utf8",
+      ),
+    ) as Record<string, unknown>;
+    // the committed sample has no such field and still validates unchanged; the root required list does not name it
+    expect("tierSlowdownWouldStop" in without).toBe(false);
+    expect((reportSchema as { required: string[] }).required).not.toContain(
+      "tierSlowdownWouldStop",
+    );
+    expect(conformsTo(reportSchema, without)).toEqual([]);
+    const field = {
+      atMs: 5_940_000,
+      median: 6,
+      rows: 61,
+      spanMs: 3_600_000,
+      psi: 5,
+      load1: null,
+      onsetMutantId: 1039,
+      onsetSeq: 10390,
+    };
+    expect(conformsTo(reportSchema, { ...without, tierSlowdownWouldStop: field })).toEqual([]);
+    expect(
+      conformsTo(reportSchema, { ...without, tierSlowdownWouldStop: { ...field, median: "6" } })
+        .length,
+    ).toBeGreaterThan(0);
+    const { load1: _l, ...noLoad } = field;
+    expect(
+      conformsTo(reportSchema, { ...without, tierSlowdownWouldStop: noLoad }).length,
+    ).toBeGreaterThan(0);
+  });
+
+  test("PR-466 r5: the tier-slowdown-would-stop event validates against the stream schema, and a bad one does not", () => {
+    const event = {
+      type: "tier-slowdown-would-stop",
+      seq: 9,
+      atMs: 5_940_000,
+      median: 6,
+      rows: 61,
+      spanMs: 3_600_000,
+      psi: 5,
+      load1: 1.5,
+      onsetMutantId: 1039,
+      onsetSeq: 10390,
+    } as Record<string, unknown>;
+    expect(conformsTo(streamSchema, event)).toEqual([]);
+    expect(conformsTo(streamSchema, { ...event, median: "6" }).length).toBeGreaterThan(0);
+    expect(conformsTo(streamSchema, { ...event, surprise: 1 }).length).toBeGreaterThan(0);
+  });
+
   test("PR-247: costlyTests is additive under v3: optional; a report WITH it validates, a bad one does not", () => {
     const without = JSON.parse(
       readFileSync(
@@ -1564,6 +1616,42 @@ describe("generated JSON Schemas — report and stream (R152)", () => {
         "survivors",
         "toolConditions",
       ],
+      "explain-v38.schema.json": [
+        "caveats",
+        "contract",
+        "derivedFromReportSchemaVersion",
+        "explainSchemaVersion",
+        "markIdentityScheme",
+        "notMeasured",
+        "score",
+        "survivorSelection",
+        "survivors",
+        "toolConditions",
+      ],
+      "explain-v37.schema.json": [
+        "caveats",
+        "contract",
+        "derivedFromReportSchemaVersion",
+        "explainSchemaVersion",
+        "markIdentityScheme",
+        "notMeasured",
+        "score",
+        "survivorSelection",
+        "survivors",
+        "toolConditions",
+      ],
+      "explain-v36.schema.json": [
+        "caveats",
+        "contract",
+        "derivedFromReportSchemaVersion",
+        "explainSchemaVersion",
+        "markIdentityScheme",
+        "notMeasured",
+        "score",
+        "survivorSelection",
+        "survivors",
+        "toolConditions",
+      ],
       "explain-v35.schema.json": [
         "caveats",
         "contract",
@@ -1839,6 +1927,16 @@ describe("generated JSON Schemas — report and stream (R152)", () => {
         "timings",
         "verifySchemaVersion",
       ],
+      // PR-650: the same seven; v10 only changed what results[].invalidBaseline means.
+      "verify-v10.schema.json": [
+        "counts",
+        "exitCode",
+        "newTests",
+        "ok",
+        "results",
+        "timings",
+        "verifySchemaVersion",
+      ],
     });
   });
 
@@ -1897,6 +1995,7 @@ describe("generated JSON Schemas — report and stream (R152)", () => {
         "stop-hung-sessions",
         "stop-answer-400",
         "resumed",
+        "resume-baseline-drift",
         "untargeted-triggers",
         "attribution-unplaceable",
         "platform-artifact-kills",
@@ -1909,6 +2008,10 @@ describe("generated JSON Schemas — report and stream (R152)", () => {
         "tests-compiled-out",
         "test-symbols-unverified",
         "project-symlink-skipped",
+        // PR-584: added to v38 while it is unreleased, as PR-537 and PR-538 did
+        "run-timings-void",
+        // PR-658: added to v38 while it is unreleased
+        "run-froze",
         "baseline-test-stopped",
         "al-runner-v3-serve-default-fallback",
         "al-runner-v3-serve-default-fallback-warmup",
@@ -1917,8 +2020,21 @@ describe("generated JSON Schemas — report and stream (R152)", () => {
         "nondebuggable-no-coverage",
         "withheld-kills",
         "isolated-recheck-kills",
+        "recheck-budget-exhausted",
+        // PR-537: added to v38 while it is unreleased, as PR-511 added client-mode-risks
+        "shaped-recheck-kills",
+        // PR-538: likewise
+        "alone-recheck-verdicts",
         "workdate-changed",
         "survivors-beside-unrun-tests",
+        "kill-ledger-off",
+        "resumed-across-restart",
+        "client-no-coverage",
+        "client-mode-risks",
+        "client-suite-restore-failed",
+        // PR-671: added to v38 while it is unreleased
+        "prune-audit-mismatch",
+        "bc-reach-prune-sampled",
       ],
       "#/properties/survivorSelection/properties/rankedBy": ["report-order", "actionability"],
       "#/properties/survivors/items/properties/attribution": [
@@ -1974,6 +2090,12 @@ describe("generated JSON Schemas — report and stream (R152)", () => {
         "test-discovery-failed",
         "workdate-changed",
         "left-out-test-reach",
+        // PR-479 round 3b: the client causes, in v38 (unreleased) beside the client caveat.
+        "client-kill-unreached",
+        "client-activation-unknown",
+        "client-run-failed",
+        // PR-671: added to v38 while it is unreleased
+        "prune-unchecked",
       ],
       "#/properties/toolConditions/items/properties/condition": [
         "quarantined",
@@ -2080,6 +2202,12 @@ describe("generated JSON Schemas — report and stream (R152)", () => {
     expect(required("explain-v34.schema.json")).toEqual(required("explain-v33.schema.json"));
     // PR-381's v35 added a caveat value and an optional `score` block, not a required field.
     expect(required("explain-v35.schema.json")).toEqual(required("explain-v34.schema.json"));
+    // PR-456's v36 added a caveat value, not a required field.
+    expect(required("explain-v36.schema.json")).toEqual(required("explain-v35.schema.json"));
+    // PR-472's v37 added a caveat value, not a required field.
+    expect(required("explain-v37.schema.json")).toEqual(required("explain-v36.schema.json"));
+    // PR-479's v38 added a caveat value, not a required field.
+    expect(required("explain-v38.schema.json")).toEqual(required("explain-v37.schema.json"));
     expect(v6).toEqual([
       "attribution",
       "codeunitName",

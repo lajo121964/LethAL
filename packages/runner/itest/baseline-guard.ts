@@ -24,7 +24,9 @@ import { readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { IDENTITY_SCHEME } from "@lethal/schemata";
+import { BCDEV_CLIENT } from "../src/backend";
 import type { CoverageMode } from "../src/backend";
+import { COVERAGE_MODE_SET } from "../src/backend";
 import type { SessionReport } from "../src/report";
 import { bareHashRows, canonical, compareMutants, normalizeForComparison } from "./mutant-equality";
 import type { MutantComparison, NormalizedMutant } from "./mutant-equality";
@@ -54,10 +56,12 @@ function sortedForDisk(mutants: readonly NormalizedMutant[]): NormalizedMutant[]
 export interface GateBaseline {
   readonly identityScheme?: number | undefined;
   readonly coverageMode?: CoverageMode | undefined;
+  /** PR-479: the backend a stage was frozen on. Absent: frozen before PR-479 (a headless bcdev stage, never a client one). */
+  readonly backend?: string | undefined;
   readonly entries: NormalizedMutant[];
 }
 
-const OBJECT_KEYS = new Set(["identityScheme", "coverageMode", "entries"]);
+const OBJECT_KEYS = new Set(["identityScheme", "coverageMode", "backend", "entries"]);
 
 /**
  * Parses a committed baseline's raw JSON. Refuses one with no rows: an empty baseline would
@@ -85,16 +89,18 @@ export function parseGateBaseline(
   if (
     Object.keys(obj).some((k) => !OBJECT_KEYS.has(k)) ||
     (obj.identityScheme !== undefined && !Number.isInteger(obj.identityScheme)) ||
-    (obj.coverageMode !== undefined && !isCoverageMode(obj.coverageMode))
+    (obj.coverageMode !== undefined && !isCoverageMode(obj.coverageMode)) ||
+    (obj.backend !== undefined && (typeof obj.backend !== "string" || obj.backend === ""))
   ) {
     throw new Error(
       `${baselinePath} is neither a list of mutant rows nor {"identityScheme"?: <integer>, "coverageMode"?: <one of ${Object.keys(COVERAGE_MODES).join(", ")}>, "entries": [...]}. Refusing to read a baseline of unknown shape.\n${remedy}`,
     );
   }
-  const { identityScheme, coverageMode } = obj;
+  const { identityScheme, coverageMode, backend } = obj;
   return {
     ...(typeof identityScheme === "number" ? { identityScheme } : {}),
     ...(isCoverageMode(coverageMode) ? { coverageMode } : {}),
+    ...(typeof backend === "string" ? { backend } : {}),
     entries: rowsOf(obj.entries, baselinePath, remedy),
   };
 }
@@ -118,13 +124,7 @@ function rowsOf(parsed: unknown, baselinePath: string, remedy: string): Normaliz
 }
 
 /** R355: the closed set a stage baseline's `coverageMode` may hold. Exhaustive by type. */
-const COVERAGE_MODES: Record<CoverageMode, true> = {
-  none: true,
-  procedure: true,
-  line: true,
-  fenced: true,
-  "al-runner": true,
-};
+const COVERAGE_MODES: Record<CoverageMode, true> = COVERAGE_MODE_SET; // PR-511: one list, in backend.ts
 
 export function isCoverageMode(value: unknown): value is CoverageMode {
   return typeof value === "string" && Object.hasOwn(COVERAGE_MODES, value);
@@ -141,6 +141,8 @@ export function isCoverageMode(value: unknown): value is CoverageMode {
 export interface StageBaseline {
   readonly coverageMode: CoverageMode | undefined;
   readonly identityScheme: number | undefined;
+  /** PR-479: see `GateBaseline.backend`. */
+  readonly backend: string | undefined;
   readonly entries: NormalizedMutant[];
 }
 
@@ -158,8 +160,29 @@ export function parseStageBaseline(
   return {
     coverageMode: read.coverageMode,
     identityScheme: read.identityScheme,
+    backend: read.backend,
     entries: read.entries,
   };
+}
+
+/**
+ * PR-479: the refusal when a stage was frozen on one side of the bcdev-client line and the report ran on the
+ * other. A stage with no recorded backend predates PR-479 and is a headless one. Other pairs are not refused
+ * here (a v3 report may still be compared). `undefined` = compare.
+ */
+export function stageBackendMismatch(
+  what: string,
+  stage: string,
+  stageBackend: string | undefined,
+  reportBackend: string | undefined,
+): Error | undefined {
+  const frozen = stageBackend ?? "bcdev";
+  const ran = reportBackend ?? "bcdev";
+  if (frozen === ran) return undefined;
+  if (frozen !== BCDEV_CLIENT && ran !== BCDEV_CLIENT) return undefined;
+  return new Error(
+    `bcdev-client-never-mixed: ${what}: stage ${stage} was frozen on backend ${frozen} and this report ran on backend ${ran}. A ${BCDEV_CLIENT} run and a headless run are never compared: coverage is off on one and not on the other, so a per-mutant match would prove nothing (PR-479).`,
+  );
 }
 
 /**
@@ -256,6 +279,8 @@ export async function assertMatchesBaseline(
   baselinePath: string,
   label: string,
   coverageMode?: CoverageMode,
+  /** PR-479: `campaign freeze` passes the report's backend; a new stage records it, an existing one must agree. */
+  backend?: string,
 ): Promise<void> {
   const actual = sortedForDisk(normalizeForComparison(report));
   let baselineRaw: string | undefined;
@@ -274,6 +299,7 @@ export async function assertMatchesBaseline(
         ? actual
         : {
             coverageMode,
+            ...(backend !== undefined ? { backend } : {}),
             ...(scheme !== undefined ? { identityScheme: scheme } : {}),
             entries: actual,
           };
@@ -294,6 +320,10 @@ export async function assertMatchesBaseline(
     stage.coverageMode !== coverageMode
   ) {
     throw coverageModeMismatch(`${label} freeze`, label, stage.coverageMode, coverageMode);
+  }
+  if (coverageMode !== undefined) {
+    const mixed = stageBackendMismatch(`${label} freeze`, label, stage.backend, backend);
+    if (mixed !== undefined) throw mixed;
   }
   const cmp = throwOnRowDiff(actual, stage, scheme, baselinePath, label, remedy);
   if (coverageMode !== undefined && stage.coverageMode === undefined) {
@@ -333,6 +363,12 @@ export const GATE_BASELINES: Readonly<Record<string, string>> = {
     "LETHAL_ITEST_BCDEV=1",
     "bcdev.wrapped.baseline.json",
     "itest:bcdev-wrapped",
+  ),
+  // PR-671 step 5: REF's rows, recorded once on bc1 after the hand pre-commitment (aa1bcd0a3 plus its §6).
+  "bcdev.prune.baseline.json": gateHow(
+    "LETHAL_ITEST_BCDEV_PRUNE=1",
+    "bcdev.prune.baseline.json",
+    "itest:bcdev-prune",
   ),
   "envtool.baseline.json": gateHow(
     "LETHAL_ITEST_ENVTOOL=1",
@@ -395,6 +431,13 @@ export const GATE_BASELINES: Readonly<Record<string, string>> = {
     "al-runner-v3.tailcut.baseline.json",
     "itest:alrunner-v3",
   ),
+  // PR-537: leg SR (the shaped-survivor recheck, an invented pair the leg writes), pre-committed in
+  // docs/superpowers/specs/2026-11-29-pr537-shaped-survivor-recheck.md amendment 1; waits in PENDING_FIRST_RECORD.
+  "al-runner-v3.shaped.baseline.json": gateHow(
+    "LETHAL_ITEST_ALRUNNER_V3=1 LETHAL_ITEST_V3_LEGS=SR",
+    "al-runner-v3.shaped.baseline.json",
+    "itest:alrunner-v3",
+  ),
   // PR-340: `itest:alrunner-v3-carry` (sandbox-carry, the SingleInstance carry walk), pre-committed in
   // docs/superpowers/specs/2026-11-22-pr340-v3-carry-walk.md section 7; waits in PENDING_FIRST_RECORD.
   "al-runner-v3.carry.baseline.json": gateHow(
@@ -444,6 +487,13 @@ export const GATE_BASELINES: Readonly<Record<string, string>> = {
  * PR-347's `al-runner-v3.tailcut.baseline.json` (leg TC) waited here and was recorded once on 2026-11-23 (main-bf3a3e863)
  * by the R849 route, equal per mutant to `expected/al-runner-v3.tailcut.baseline.json` (verdicts and killers from the
  * spec's TC_TABLE: 8 killed, 1 survived, 1 error); the list is empty again.
+ * PR-537's `al-runner-v3.shaped.baseline.json` (leg SR) waited here and was recorded once on 2026-11-29 by the R849
+ * route, equal per mutant to `expected/al-runner-v3.shaped.baseline.json` (4 killed, all by `B_ValueIsRight`, as its
+ * pre-commitment's amendment 1 predicted); the list is empty again.
+ * PR-671 step 5's `bcdev.prune.baseline.json` (`itest:bcdev-prune`'s REF leg) waited here and was recorded once on
+ * bc1 on 2026-12-06 (record run 06:10:10 to 07:08:43Z), equal per mutant to the hand pre-commitment
+ * (docs/superpowers/specs/2026-12-06-pr671-step5-bcdev-prune-precommit.md: 63 killed, 52 survived); the list is
+ * empty again.
  */
 export const PENDING_FIRST_RECORD: readonly string[] = [];
 

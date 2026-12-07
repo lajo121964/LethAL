@@ -5,6 +5,7 @@ import {
   coarseIdentityTupleOf,
   compareCodeUnits,
 } from "@lethal/schemata";
+import { COVERAGE_MODE_SET, isBcServerName } from "./backend";
 import type { CoverageMode } from "./backend";
 import { decodeSource, hashSourceSnapshot } from "./baseline-snapshot";
 import { MARK_REASON_PLACEHOLDER, SURVIVING_VERDICTS } from "./equivalence-marks";
@@ -21,11 +22,13 @@ import {
   NOT_RUN_NOT_RECORDED_INTERPRETATION,
   QUARANTINE_INTERPRETATION,
   REACH_INTERPRETATIONS,
+  RENEW_UNANSWERED_INTERPRETATION,
   REPORT_SCHEMA_VERSION,
   STRANDED_SKIP_INTERPRETATION,
   guardEvidenceOf,
   markIdentityOf,
   markTupleOfRow,
+  quarantineInterpretationFor,
   survivorReachOf,
 } from "./report";
 import type {
@@ -301,8 +304,24 @@ import { refuseRetiredV2Report } from "./v2-retired";
  * `$.score.survivorsBesideUnrunTests` (three counts, copied from the report's field of the same name), and the tool
  * condition `not-run-tests-not-recorded` (an older al-runner-v3 report with survivors). New values and new paths,
  * so it bumps (R233); v34 is frozen.
+ *
+ * 36: PR-456 (R1229) added the caveat value `resumed-across-restart` to `$.caveats[].caveat`. A new value, so it
+ * bumps (R233); v35 is frozen.
+ *
+ * 37: PR-472 (R197, R1174) added the caveat value `kill-ledger-off` to `$.caveats[].caveat`. A new value, so it
+ * bumps (R233); v36 is frozen.
+ *
+ * 38: PR-479 added the caveat value `client-no-coverage` to `$.caveats[].caveat`, and (round 3b) the causes
+ * `client-kill-unreached`, `client-activation-unknown` and `client-run-failed` to `$.notMeasured[].cause`. New
+ * values, so it bumps (R233); v37 is frozen. PR-511 (v38 unreleased) adds the caveat value `client-mode-risks`, and the
+ * coverage mode `client-fenced` to the modes this build can interpret. PR-537 (v38 still unreleased) adds the caveat
+ * value `shaped-recheck-kills`, and PR-538 (still unreleased) `alone-recheck-verdicts`. PR-584 (still unreleased) adds
+ * `run-timings-void`, PR-595 (still unreleased) `resume-baseline-drift`, and PR-596 (still unreleased)
+ * `recheck-budget-exhausted`. PR-628 (still unreleased) adds the optional `$.survivors[].reachMeasuredInRun`, and PR-629 (still unreleased) the
+ * same leaf on `--suggest`'s members. PR-658 (still unreleased) adds the caveat value `run-froze`. PR-671 (still
+ * unreleased) adds the caveat values `prune-audit-mismatch` and `bc-reach-prune-sampled`, and the cause `prune-unchecked`.
  */
-export const EXPLAIN_SCHEMA_VERSION = 35;
+export const EXPLAIN_SCHEMA_VERSION = 38;
 
 /**
  * Thrown when the input is not an explainable `SessionReport` — a caller-contract violation, not a
@@ -353,6 +372,7 @@ export const ADMISSIBLE_INTERPRETATIONS: readonly Interpretation[] = [
   ...Object.values(ERROR_CAUSE_INTERPRETATIONS),
   COVERAGE_NOT_MEASURED_INTERPRETATION,
   QUARANTINE_INTERPRETATION,
+  RENEW_UNANSWERED_INTERPRETATION,
   STRANDED_SKIP_INTERPRETATION,
   NOT_RUN_NOT_RECORDED_INTERPRETATION,
   MARK_KEYS_STALE_INTERPRETATION,
@@ -464,6 +484,8 @@ export interface ExplainSurvivor {
   /** GH-24: verbatim from the report row, the tests whose run reached this mutant's own
    *  statement. Present exactly when the row has `guardReached`, so `[]` means none reached. */
   readonly reachedBy?: readonly string[];
+  /** R1317: verbatim from the report row: on a carried survivor, the run that measured `reach`. */
+  readonly reachMeasuredInRun?: number;
   /** `EXPLAIN_ATTRIBUTION_INTERPRETATIONS[attribution]`, by reference. */
   readonly interpretation: Interpretation;
   /** `GUARD_EVIDENCE_INTERPRETATIONS[guardEvidence]`, by reference. */
@@ -865,13 +887,7 @@ export const EXPLAIN_CONTRACT: ExplainContract = {
 const KNOWN_CAVEATS: ReadonlySet<string> = new Set(Object.keys(CAVEAT_INTERPRETATIONS));
 const KNOWN_ATTRIBUTIONS: ReadonlySet<string> = new Set(Object.keys(ATTRIBUTION_INTERPRETATIONS));
 /** R252. A `Record` so adding a `CoverageMode` variant fails to compile until it is listed here. */
-const COVERAGE_MODES: Record<CoverageMode, true> = {
-  none: true,
-  procedure: true,
-  line: true,
-  fenced: true,
-  "al-runner": true,
-};
+const COVERAGE_MODES: Record<CoverageMode, true> = COVERAGE_MODE_SET; // PR-511: one list, in backend.ts
 const KNOWN_COVERAGE_MODES: ReadonlySet<string> = new Set(Object.keys(COVERAGE_MODES));
 const KNOWN_ERROR_CAUSES: ReadonlySet<string> = new Set(Object.keys(ERROR_CAUSE_INTERPRETATIONS));
 /** GH-24. A `Record` so adding a `ReachGrain` variant fails to compile until it is listed here.
@@ -1226,12 +1242,26 @@ export function assertExplainableReport(value: unknown): SessionReport {
         mutant.carried,
       );
     }
-    // GH-24b: a carried row's reach was not measured in this run, so the writer never gives it a
-    // reach answer; one present came from somewhere else and would be projected as this run's.
-    if (mutant.carried === true && (guardReached !== undefined || reachedBy !== undefined)) {
+    // GH-24b, R1317: a carried row's reach was not measured in this run, so the writer gives it one only
+    // with the run that measured it; one without that would be projected as this run's. And only a
+    // carried row's reach was measured elsewhere.
+    const measuredIn = mutant.reachMeasuredInRun;
+    if (
+      measuredIn !== undefined &&
+      (typeof measuredIn !== "number" || !Number.isInteger(measuredIn) || measuredIn < 1)
+    ) {
+      refuse(`${where} has a reachMeasuredInRun that is not a run id`, measuredIn);
+    }
+    if (mutant.carried === true && guardReached !== undefined && measuredIn === undefined) {
       refuse(
-        `${where} is carried and has guardReached or reachedBy; a carried row's reach was not measured in this run`,
+        `${where} is carried and has guardReached without reachMeasuredInRun; a carried row's reach was not measured in this run`,
         { guardReached, reachedBy },
+      );
+    }
+    if (measuredIn !== undefined && (mutant.carried !== true || guardReached === undefined)) {
+      refuse(
+        `${where} has reachMeasuredInRun but is not a carried row with guardReached; the writer sets it only there`,
+        { carried: mutant.carried, guardReached, reachMeasuredInRun: measuredIn },
       );
     }
     // C02-01: `survivorOf` reads `readerMark.key` and `.reason`. `null` would throw a TypeError
@@ -1496,7 +1526,7 @@ export function survivorEvidenceOf(
   // measured reach is kept; everything else is not decided.
   const reach: SurvivorReach =
     measured === undefined
-      ? m.carried !== true && m.guardReached === true
+      ? m.guardReached === true // R1317: a carried row has it only with the run that measured it
         ? "reached-unnoticed"
         : "not-decided"
       : survivorReachOf(measured, guardEvidence, m.guardReached, m.reachGrain, m.carried === true);
@@ -1531,6 +1561,7 @@ function survivorOf(
     reachInterpretation: keyed(REACH_INTERPRETATIONS, reach, "reach"),
     ...(m.reachGrain !== undefined ? { reachGrain: m.reachGrain } : {}),
     ...(m.reachedBy !== undefined ? { reachedBy: [...m.reachedBy] } : {}),
+    ...(m.reachMeasuredInRun !== undefined ? { reachMeasuredInRun: m.reachMeasuredInRun } : {}),
     // C02-01: copied field by field, never an object spread, so an unexpected extra property on
     // the report row cannot ride through into the output.
     batchIndex: m.batchIndex,
@@ -1805,7 +1836,7 @@ function toolConditionsOf(report: SessionReport): ExplainToolCondition[] {
       condition: "quarantined",
       count: 0,
       ...(quarantined.reason !== "" ? { detail: quarantined.reason } : {}),
-      interpretation: QUARANTINE_INTERPRETATION,
+      interpretation: quarantineInterpretationFor(quarantined.reason),
     });
   }
   // Non-zero only. A zero here is an honest "the resume skipped nothing", and emitting a condition
@@ -1820,7 +1851,7 @@ function toolConditionsOf(report: SessionReport): ExplainToolCondition[] {
   // PR-381: say so on an older al-runner-v3 report; never print silence.
   const unrecorded = report.mutants.filter((m) => SURVIVING_VERDICTS.has(m.verdict)).length;
   if (
-    (report.backend === "al-runner-v3" || report.backend === "bcdev") &&
+    (report.backend === "al-runner-v3" || isBcServerName(report.backend)) &&
     report.notRunAtBaseline === undefined &&
     unrecorded > 0
   ) {

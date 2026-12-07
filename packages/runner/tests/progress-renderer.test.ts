@@ -81,6 +81,207 @@ describe("R966: the stop line names its cause", () => {
   });
 });
 
+// PR-599 (R1300): the pace comes from wall time on the (seamed) monotonic clock, not from `durationMs`, which on bcdev
+// left out the confirmations (a median of 53 s beside a real 167 s a covered mutant).
+describe("PR-599: the progress line's pace", () => {
+  const scored = (id: string, verdict: string, covering: string[]): RunEventInput =>
+    ({
+      type: "mutant-scored",
+      mutant: mutantFixture(id),
+      verdict,
+      batchIndex: 0,
+      durationMs: covering.length > 0 ? 5_000 : 0, // the covering call alone: never the pace
+      coveringTests: covering,
+    }) as unknown as RunEventInput;
+
+  test("covered mutants an hour and an ETA from elapsed time; carried covered count as done, not as pace", () => {
+    const { out, write } = lines();
+    let t = 0;
+    const r = createProgressRenderer(write, { heartbeatMs: 0, now: () => t });
+    r(ev({ type: "phase-entered", phase: "mutants" }));
+    r(
+      ev({
+        type: "coverage-split",
+        batchIndex: 0,
+        untargetedTriggerCount: 0,
+        coveredCount: 10,
+        noCoverageCount: 2,
+        unplaceableCount: 0,
+        unplaceableMutants: [],
+      }),
+    );
+    r(
+      ev({
+        type: "mutant-carried",
+        mutant: mutantFixture("M1"),
+        verdict: "survived",
+        fromRunId: 1,
+        batchIndex: 0,
+      } as unknown as RunEventInput),
+    );
+    // Two covered mutants decided by calls in 1 h: 2/h; 10 - 2 live - 1 carried = 7 left, so 3 h 30 min.
+    t = 1_800_000;
+    r(ev(scored("M2", "killed", ["T.A"])));
+    t = 3_600_000;
+    r(ev(scored("M3", "survived", ["T.A"])));
+    // PR-626: every term on the line: 2 in 1 h = 2.0/h, 1,800 s each, 7 left x 1,800 s = 3 h 30 min.
+    expect(out.at(-1)).toContain(
+      ", covered 3/10: 2 measured in 1h 0m = 2.0/h (1800.0s each), 7 left, ETA 3h 30m",
+    );
+  });
+
+  test("a no-coverage mutant is neither pace nor covered; before any covered mutant there is no pace", () => {
+    const { out, write } = lines();
+    let t = 0;
+    const r = createProgressRenderer(write, { heartbeatMs: 0, now: () => t });
+    r(ev({ type: "phase-entered", phase: "mutants" }));
+    t = 60_000;
+    r(ev(scored("M1", "no-coverage", [])));
+    expect(out.at(-1)).not.toContain("covered");
+  });
+
+  // Review 4/5: no coverage-split (coverage "none", bcdev client mode), or more decided than it planned (R644's
+  // history candidates it leaves out): the pace alone, never "/0" or an ETA cut short.
+  test("no planned count, or one overrun: the pace without '/N' and without an ETA", () => {
+    const { out, write } = lines();
+    let t = 0;
+    const r = createProgressRenderer(write, { heartbeatMs: 0, now: () => t });
+    r(ev({ type: "phase-entered", phase: "mutants" }));
+    t = 3_600_000;
+    r(ev(scored("M1", "killed", ["T.A"])));
+    expect(out.at(-1)).toContain(", covered 1: 1 measured in 1h 0m = 1.0/h (3600.0s each)");
+    expect(out.at(-1)).not.toContain("ETA");
+    r(
+      ev({
+        type: "coverage-split",
+        batchIndex: 0,
+        untargetedTriggerCount: 0,
+        coveredCount: 1,
+        noCoverageCount: 0,
+        unplaceableCount: 0,
+        unplaceableMutants: [],
+      }),
+    );
+    r(ev(scored("M2", "killed", ["T.A"])));
+    expect(out.at(-1)).toContain(", covered 2: 2 measured in 1h 0m = 2.0/h (1800.0s each)");
+    expect(out.at(-1)).not.toContain("2/1");
+  });
+
+  // PR-626 review minor 1: under 10 min the elapsed time is in seconds; whole minutes ("1m") would not add up.
+  test("a short elapsed time is printed in seconds, so it adds up", () => {
+    const { out, write } = lines();
+    let t = 0;
+    const r = createProgressRenderer(write, { heartbeatMs: 0, now: () => t });
+    r(ev({ type: "phase-entered", phase: "mutants" }));
+    t = 89_000;
+    for (const id of ["M1", "M2", "M3"]) r(ev(scored(id, "killed", ["T.A"])));
+    expect(out.at(-1)).toContain(", covered 3: 3 measured in 89.0s = 121.3/h (29.7s each)");
+  });
+});
+
+// PR-626 (R1306): a resumed segment's count is its own walk; the line says so, and says why it restarts low after a
+// restart (PR-456 re-runs the prior run's kills and errors).
+describe("PR-626: the progress line after a --resume", () => {
+  const carried = (id: string, acrossRestart?: true): RunEventInput =>
+    ({
+      type: "mutant-carried",
+      mutant: mutantFixture(id),
+      verdict: "survived",
+      fromRunId: 3,
+      batchIndex: 0,
+      ...(acrossRestart !== undefined ? { acrossRestart } : {}),
+    }) as unknown as RunEventInput;
+  const resolved = ev({
+    type: "resume-resolved",
+    fromRunId: 3,
+    mode: "last",
+    carryableCount: 271,
+    strandedKeyCount: 0,
+    retryStranded: false,
+  } as unknown as RunEventInput);
+
+  test("no resume: no segment wording", () => {
+    const { out, write } = lines();
+    const r = createProgressRenderer(write, { heartbeatMs: 0 });
+    r(ev(carried("M1")));
+    expect(out.at(-1)).toBe("mutants: 1");
+  });
+
+  test("a resume on the same database: this segment, the run resumed and what carried", () => {
+    const { out, write } = lines();
+    const r = createProgressRenderer(write, { heartbeatMs: 0 });
+    r(resolved);
+    r(ev(carried("M1")));
+    expect(out.at(-1)).toBe("mutants: 1 this segment (resumed run 3, 1 covered carried)");
+  });
+
+  // Review MAJOR: a row's acrossRestart is also set on a same-database resume of a run that carried across one.
+  test("a carried row flagged acrossRestart, with no resume-across-restart warning: no restart wording", () => {
+    const { out, write } = lines();
+    const r = createProgressRenderer(write, { heartbeatMs: 0 });
+    r(resolved);
+    r(ev(carried("M1", true)));
+    expect(out.at(-1)).toBe("mutants: 1 this segment (resumed run 3, 1 covered carried)");
+  });
+
+  test("across a restart (the resume-across-restart warning): its kills and errors re-run", () => {
+    const { out, write } = lines();
+    const r = createProgressRenderer(write, { heartbeatMs: 0 });
+    r(resolved);
+    r(ev({ type: "warning", code: "resume-across-restart", message: "m" } as RunEventInput));
+    r(
+      ev({
+        type: "mutant-skipped-stranded",
+        mutant: mutantFixture("M2"),
+        batchIndex: 0,
+      } as unknown as RunEventInput),
+    );
+    expect(out.at(-1)).toBe(
+      "mutants: 1 this segment (resumed run 3, 0 covered carried; across a restart: its kills and errors re-run), 1 stranded",
+    );
+  });
+
+  // PR-627 (R1316): coverage-split's `resumeRecorded` tells a re-measured mutant from one past the earlier frontier.
+  test("re-measured n of m and past the frontier, keyed by batch (ids are bare per batch)", () => {
+    const { out, write } = lines();
+    const r = createProgressRenderer(write, { heartbeatMs: 0 });
+    const split = (batchIndex: number, coveredCount: number, resumeRecorded: string[]) =>
+      ev({
+        type: "coverage-split",
+        batchIndex,
+        untargetedTriggerCount: 0,
+        coveredCount,
+        noCoverageCount: 0,
+        unplaceableCount: 0,
+        unplaceableMutants: [],
+        resumeRecorded,
+      });
+    const scored = (id: string, batchIndex: number, verdict = "killed") =>
+      ev({
+        type: "mutant-scored",
+        mutant: mutantFixture(id),
+        verdict,
+        batchIndex,
+        durationMs: 1_000,
+        coveringTests: ["T.A"],
+      } as unknown as RunEventInput);
+    r(resolved);
+    r(split(0, 4, ["M1", "M2", "M3"]));
+    r(ev(carried("M1"))); // batch 0, listed: carried, so m = 3 - 1 = 2
+    r(scored("M2", 0, "error")); // listed: re-measured, whatever its verdict now
+    r(scored("M4", 0)); // not listed: past the frontier
+    expect(out.at(-1)).toBe(
+      "mutants: 3 this segment (resumed run 3, 1 covered carried, re-measured 1 of 2, 1 past its frontier), median call 1.0s",
+    );
+    r(split(1, 2, ["M5"]));
+    r(scored("M1", 1)); // M1 again, in batch 1 where it is not listed: new
+    r(scored("M5", 1)); // listed in batch 1: re-measured
+    expect(out.at(-1)).toBe(
+      "mutants: 5 this segment (resumed run 3, 1 covered carried, re-measured 2 of 3, 2 past its frontier), median call 1.0s",
+    );
+  });
+});
+
 describe("progress renderer", () => {
   test("names the phase on entry", () => {
     const { out, write } = lines();
@@ -240,7 +441,7 @@ describe("progress renderer", () => {
     scored("M6", "error", 0); // the same
     scored("M3", "killed", 4000, ["T.A"]);
     scored("M4", "killed", 6000, ["T.A"]);
-    expect(out[out.length - 1]).toContain("median 5.0s");
+    expect(out[out.length - 1]).toContain("median call 5.0s");
   });
 
   test("mutant-carried and mutant-skipped-stranded also count toward the mutant total", () => {

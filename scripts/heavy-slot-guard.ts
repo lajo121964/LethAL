@@ -15,7 +15,7 @@
  * LETHAL_HEAVY_CGROUP_DIR names a folder holding `memory.current`, `memory.max` (and `memory.stat`)
  * in place of /sys/fs/cgroup.
  */
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   HEAVY_GUARD_EXIT,
@@ -27,11 +27,14 @@ import {
 } from "./corpus-snapshot.ts";
 import {
   DEFAULT_PEAK_GIB,
+  EVENTS_LEDGER,
   MEMORY_RESERVE_GIB,
   SMALL_ADMITS_LEDGER,
   countedPeakGiB,
+  eventLine,
   markSlotSmall,
   memoryVerdict,
+  passVerdict,
   readContainerMemory,
   readSlot,
   readSlotRssGiB,
@@ -112,11 +115,55 @@ export function appendSmallAdmit(
   );
 }
 
+/**
+ * R1211 (PR-425): one `EVENTS_LEDGER` line for this verdict. Admission-neutral: a failed write is reported on stderr and
+ * never changes the verdict or the exit code (pinned by pr425-heavy-events.test.ts with an unwritable ledger).
+ */
+function logEvent(
+  dir: string,
+  event: string,
+  mine: number,
+  cls: string,
+  peak: number,
+  sample: ReturnType<typeof readContainerMemory>,
+  heldPeaks: readonly number[] | undefined,
+  who = `heavy.${mine}`,
+): void {
+  try {
+    appendFileSync(
+      join(dir, EVENTS_LEDGER),
+      eventLine(
+        new Date(),
+        event,
+        who,
+        cls,
+        peak,
+        holderPid(dir, mine),
+        sample,
+        heldPeaks,
+        MEMORY_RESERVE_GIB,
+      ),
+    );
+  } catch (err) {
+    console.error(
+      `heavy-slot-guard: the events ledger was not written (${String(err)}); the verdict stands`,
+    );
+  }
+}
+
 if (import.meta.main) {
   const [dir, slotArg, cls, peakArg] = process.argv.slice(2);
   const mine = Number(slotArg);
-  if (dir === undefined || !SLOTS.some((s) => s === mine) || (cls !== "baseapp" && cls !== "other"))
-    throw new Error("usage: heavy-slot-guard.ts <lockDir> <slot> <baseapp|other> [peakGiB]");
+  // R1259 (PR-522): slot 0 is a DRY pass check (no slot taken, nothing logged or marked), only past a starved head.
+  const dry = slotArg === "0";
+  if (
+    dir === undefined ||
+    (!dry && !SLOTS.some((s) => s === mine)) ||
+    (cls !== "baseapp" && cls !== "other")
+  )
+    throw new Error("usage: heavy-slot-guard.ts <lockDir> <slot|0> <baseapp|other> [peakGiB]");
+  if (dry && process.env.LETHAL_HEAVY_PASS === undefined)
+    throw new Error("heavy-slot-guard: slot 0 (a dry pass check) needs LETHAL_HEAVY_PASS");
   const peak = peakArg === undefined ? DEFAULT_PEAK_GIB[cls] : Number(peakArg);
   if (!(peak > 0)) throw new Error(`heavy-slot-guard: bad peak ${peakArg}`);
   const psFile = process.env.LETHAL_HEAVY_PS_FILE;
@@ -124,10 +171,73 @@ if (import.meta.main) {
     psFile !== undefined
       ? readFileSync(psFile, "utf8")
       : Bun.spawnSync(["ps", "-eo", "pid,ppid,pgid,args"], { stdout: "pipe" }).stdout.toString();
-  const { heldPeaks, smallHeld, held, pids, slots, procs } = heldInputs(dir, process.pid, ps, mine);
+  const { heldPeaks, smallHeld, held, pids, slots, procs } = heldInputs(
+    dir,
+    process.pid,
+    ps,
+    dry ? undefined : mine,
+  );
   const sample = readContainerMemory();
   const m = memoryVerdict(sample, heldPeaks, peak, MEMORY_RESERVE_GIB, smallHeld);
   console.error(m.message);
+  // R1259 (PR-522): heavy-slot.sh asks to pass a STARVED head ("<seq> <head peak or -> <starved since, epoch s>").
+  const pass = process.env.LETHAL_HEAVY_PASS;
+  const p =
+    pass === undefined
+      ? undefined
+      : (() => {
+          const [seq = "?", headPeakRaw = "-", sinceRaw = ""] = pass.split(" ");
+          const since = Number(sinceRaw);
+          // A passer: a held slot whose class file was written after the head starved. An unreadable time counts it.
+          const passSlots = held.map((s, i) => {
+            let at: number;
+            try {
+              at = statSync(join(dir, `heavy.${s}.class`)).mtimeMs / 1000;
+            } catch {
+              at = Number.POSITIVE_INFINITY;
+            }
+            return {
+              declaredGiB: slots[i]?.peakGiB ?? Math.max(...Object.values(DEFAULT_PEAK_GIB)),
+              rssGiB: readSlotRssGiB(dir, s),
+              passer: !Number.isFinite(since) || at >= since,
+            };
+          });
+          const v = passVerdict(
+            m.off === true ? undefined : sample,
+            passSlots,
+            peak,
+            headPeakRaw === "-" ? undefined : Number(headPeakRaw),
+            seq,
+          );
+          return { ...v, seq };
+        })();
+  if (p !== undefined) console.error(p.message);
+  if (dry)
+    process.exit(m.never === true ? 2 : m.refuse || p?.refuse === true ? HEAVY_GUARD_EXIT : 0);
+  // A pass refused: no memory event, no small mark, no small-admit line (it is not an admission).
+  if (p?.refuse === true && m.never !== true && !m.refuse) {
+    logEvent(
+      dir,
+      "pass-refuse",
+      mine,
+      cls,
+      peak,
+      sample,
+      heldPeaks,
+      `heavy.${mine} past ticket ${p.seq}`,
+    );
+    process.exit(HEAVY_GUARD_EXIT);
+  }
+  if (m.off !== true)
+    logEvent(
+      dir,
+      m.never === true ? "never" : m.refuse ? "refuse" : m.small === true ? "small" : "admit",
+      mine,
+      cls,
+      peak,
+      sample,
+      heldPeaks,
+    );
   if (m.small === true) {
     markSlotSmall(dir, mine);
     appendSmallAdmit(dir, `heavy.${mine}`, cls, peak, sample, heldPeaks, holderPid(dir, mine));
@@ -135,6 +245,10 @@ if (import.meta.main) {
   // R991: a job that can never fit fails by name (exit 2: retrying never helps), so a --wait ticket
   // never waits for it, and never holds the queue's head for it.
   if (m.never === true) process.exit(2);
+  if (p !== undefined && !m.refuse) {
+    logEvent(dir, "pass", mine, cls, peak, sample, heldPeaks, `heavy.${mine} past ticket ${p.seq}`);
+    process.exit(0);
+  }
   if (m.off !== true) process.exit(m.refuse ? HEAVY_GUARD_EXIT : 0);
   // No cgroup limit: the count verdict, as before R953.
   const v = heavyVerdict(
@@ -146,5 +260,6 @@ if (import.meta.main) {
     slots.map((s) => s?.cls),
   );
   console.error(v.message);
+  logEvent(dir, v.refuse ? "count-refuse" : "count-admit", mine, cls, peak, sample, undefined);
   process.exit(v.refuse ? HEAVY_GUARD_EXIT : 0);
 }

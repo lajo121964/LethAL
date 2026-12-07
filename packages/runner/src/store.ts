@@ -1,8 +1,17 @@
 import { Database } from "bun:sqlite";
 import { statSync } from "node:fs";
 import { IDENTITY_SCHEME, coarseIdentityTupleOf } from "@lethal/schemata";
-import type { CoverageMode, StopEvidence, TestMethodRef, TestOutcome } from "./backend";
+import { BCDEV_CLIENT } from "./backend";
+import { COVERAGE_MODE_SET } from "./backend";
+import type {
+  CoverageMode,
+  FencedCoverageEvidence,
+  StopEvidence,
+  TestMethodRef,
+  TestOutcome,
+} from "./backend";
 import type { BaselineObservation, BaselineSnapshot } from "./baseline-snapshot";
+import { PRUNE_UNCHECKED_NOTE_PREFIX } from "./bc-reach-prune";
 import type { PublishOutcome } from "./deployment-verifier";
 import type { InstalledBundleRows, InstalledBundleWrite } from "./installed-bundle";
 import { normalizeRelPath } from "./line-filter";
@@ -15,6 +24,7 @@ import {
   serializeKey,
   twinSiteOf,
 } from "./selection";
+import { TIER_SLOWDOWN_REASON_PREFIX } from "./tier-slowdown";
 import { RETIRED_V2_BACKEND, v2RetiredRun } from "./v2-retired";
 import { commonWorkDate } from "./workdate-guard";
 
@@ -181,6 +191,16 @@ export interface MutantRow {
   readonly carried?: boolean;
   /** R474: `MutantManifestEntry.memberHash`. Absent writes NULL: no rule-2 carry from the row. */
   readonly memberHash?: string;
+  /** R1317: the row's decided reach (GH-24) and the run that measured it. Absent writes NULL: no reach. */
+  readonly reach?: StoredReach;
+}
+
+/** R1317: a decided reach (`MutantOutcome.guardReached`/`reachedBy`) and `run`, the run that MEASURED it: a
+ *  carried row keeps the first measurement's run through any chain of resumes. */
+export interface StoredReach {
+  readonly guardReached: boolean;
+  readonly reachedBy: readonly string[];
+  readonly run: number;
 }
 
 /**
@@ -209,6 +229,12 @@ export interface MutantVerdictRow {
   /** R193 — see `MutantRow.identityOrdinal`. A pre-R193 row reads back 0: its twins, if it had
    *  any, then still collide on resume and are re-run, which is the cheap direction. */
   readonly identityOrdinal: number;
+  /** PR-456: the batch (of the run that recorded it) this row belongs to. A survivor carried across a
+   *  restart carries only against the baseline of ITS batch. */
+  readonly batchIndex: number;
+  /** R1227: recorded after the run's degraded window began, so a stranded note on it is not a stranded
+   *  key and `--resume` re-runs it. */
+  readonly inDegradedWindow?: true;
   readonly verdict: MutantVerdict;
   readonly killingTest?: string;
   readonly failureNote?: string;
@@ -237,6 +263,8 @@ export interface MutantVerdictRow {
   readonly unplaceable?: boolean;
   /** R474: `MutantRow.memberHash`; `null` on a row from before R474, which is no rule-2 site. */
   readonly memberHash: string | null;
+  /** R1317: `MutantRow.reach`; absent on a row with no decided reach, or from before the column. */
+  readonly reach?: StoredReach;
 }
 
 /**
@@ -262,7 +290,12 @@ export interface PublishOutcomeRow {
  *  fingerprint (R-371's `dependencyFingerprint`, taken under the lease). Both must equal a run's
  *  for that run to lend anything. */
 export interface TestAppIdentity {
+  /** The cross-session identity (`appContentIdentity`: `package:c2:...`, or `source:`): what is stored. */
   readonly hash: string;
+  /** PR-476: the within-session republish signal (`package:` + `hashPackage`, or the same `source:`).
+   *  Compared by the drift check and the baseline-refusal re-read; NEVER stored. REQUIRED, so no
+   *  builder can leave the drift check without its input. */
+  readonly bytesHash: string;
   readonly deps: string;
 }
 
@@ -348,7 +381,15 @@ export interface RunRow {
   /** R969: `runs.database_id`, LethAL Control's `databaseId` read with `serverGeneration`. `null` on
    *  a run with no lease, or recorded before R969: a resume across a generation change refuses. */
   readonly databaseId: string | null;
-  /** R586: `runs.runner_build` (an al-runner-v3 run's build), `null` on every other run. */
+  /** PR-559 (R1280): `runs.bc_build`, the installed Base Application version the session started on. `null` with
+   *  no lease or before PR-559: a resume of a session with a lease refuses it (unknown is not equal). */
+  readonly bcBuild: string | null;
+  /** PR-559 (R1280): `runs.control_version`, the LethAL Control version the session started on; `null` as above. */
+  readonly controlVersion: string | null;
+  /** PR-456: `runs.resumed_across_restart`: the run carried a survivor across a restart that lost the
+   *  database (or carried one that did), so a later resume of it keeps the caveat. `false` on an older row. */
+  readonly resumedAcrossRestart: boolean;
+  /** R586: `runs.runner_build` (an al-runner-v3 run's build), `null` on every other run, except a bcdev `--no-kill-ledger` run: `NO_KILL_LEDGER_BUILD_TAG` (PR-472). */
   readonly runnerBuild: string | null;
   /** R585: the sorted keys (`testKeyOf`) of the tests the run's baseline was given. `null` on a
    *  row recorded before the column: unknown, so it lends no history. */
@@ -369,10 +410,13 @@ export interface TestNarrowing {
 /** R896: the `runner_build` suffix of an `isolation: "auto"` run (always last). */
 export const ISOLATION_AUTO_BUILD_TAG = " isolation-auto";
 
+/** PR-472: the `runner_build` of a bcdev `--no-kill-ledger` run (a default bcdev run records NULL). */
+export const NO_KILL_LEDGER_BUILD_TAG = "no-kill-ledger";
+
 /** PR-303 rule 4: the note on a mutant whose every covering codeunit was pruned. History never lends such a survivor. */
 export const PRUNED_NOTE = "pruned: no covering test reaches its site";
 
-/** R586: the session side of `runMayLend` step 1: its backend and, on v3, its build. */
+/** R586: the session side of `runMayLend` step 1: its backend and, on v3, its build; on bcdev, `NO_KILL_LEDGER_BUILD_TAG` under `--no-kill-ledger` (PR-472), else `undefined`. */
 export interface LendingSession {
   readonly backend: string;
   readonly runnerBuild: string | undefined;
@@ -385,7 +429,9 @@ export interface LendingSession {
  * is evidence only for that build. R654: a run of the retired .NET al-runner lends nothing, by
  * name, FIRST, against any session or none. (R654 also removed R592's arm: once no session can be
  * v2, its only remaining pair was a stored v2 run against a bcdev session, which the R654 refusal
- * names first.) With no session named, only a v2 or v3 run is refused. Remove-only.
+ * names first.) With no session named, only a v2 or v3 run is refused. PR-472: when neither side
+ * is v3, a session and a run must agree on `NO_KILL_LEDGER_BUILD_TAG` (a `--no-kill-ledger` run's
+ * survivor may be a kill under the default order), refused either way. Remove-only.
  * `undefined` = lends.
  */
 export function backendBuildRefusal(
@@ -394,7 +440,30 @@ export function backendBuildRefusal(
 ): string | undefined {
   if (run.backend === RETIRED_V2_BACKEND) return v2RetiredRun(run.id);
   const v3 = "al-runner-v3";
-  if (run.backend !== v3 && session?.backend !== v3) return undefined;
+  if (run.backend !== v3 && session?.backend !== v3) {
+    // PR-479: a bcdev-client run measures with no coverage, one session per codeunit, so its verdicts
+    // are never lent to or from another backend. With no session named, a client run lends nothing.
+    if (run.backend === BCDEV_CLIENT && session === undefined) {
+      return `run ${run.id} ran on ${BCDEV_CLIENT} and this caller named no session backend, so nothing of it is lent (PR-479)`;
+    }
+    if (
+      session !== undefined &&
+      run.backend !== session.backend &&
+      (run.backend === BCDEV_CLIENT || session.backend === BCDEV_CLIENT)
+    ) {
+      return `run ${run.id} ran on ${run.backend} and this session runs ${session.backend}; a ${BCDEV_CLIENT} verdict is lent only within ${BCDEV_CLIENT} (PR-479)`;
+    }
+    // PR-472: a `--no-kill-ledger` run's survivor may be a kill under the default order, so the two
+    // modes never lend to each other, either way. A default run records no build (NULL), as before.
+    if (
+      session !== undefined &&
+      (run.runnerBuild === NO_KILL_LEDGER_BUILD_TAG) !==
+        (session.runnerBuild === NO_KILL_LEDGER_BUILD_TAG)
+    ) {
+      return `run ${run.id} ran ${run.runnerBuild === NO_KILL_LEDGER_BUILD_TAG ? "with" : "without"} --no-kill-ledger, and this session runs ${session.runnerBuild === NO_KILL_LEDGER_BUILD_TAG ? "with" : "without"} it; a verdict is lent only within one kill-ledger mode (PR-472)`;
+    }
+    return undefined;
+  }
   if (session === undefined) {
     return `run ${run.id} ran on al-runner-v3 and this caller named no session backend, so nothing of it is lent (R586)`;
   }
@@ -478,13 +547,9 @@ export const PRUNED_BY_ENV_TEARDOWN = 0;
 export const STORE_BUSY_TIMEOUT_MS = 5000;
 
 /** R354: the closed set a `coverage_mode` column may hold. Exhaustive by type. */
-const COVERAGE_MODES: Record<CoverageMode, true> = {
-  none: true,
-  procedure: true,
-  line: true,
-  fenced: true,
-  "al-runner": true,
-};
+// PR-511: the one list lives in backend.ts (`COVERAGE_MODE_SET`). An OLDER client reading a `client-fenced` row throws
+// "corrupt coverage_mode" through its unfiltered queries: loud, never wrong.
+const COVERAGE_MODES = COVERAGE_MODE_SET;
 
 /** R354: a stored `coverage_mode`, checked. NULL is "unknown"; any other string is a corrupt row. */
 function parseCoverageMode(value: string | null, runId: number): CoverageMode | null {
@@ -543,9 +608,20 @@ function parseTestNarrowing(value: string | null, runId: number): TestNarrowing 
 
 /** Verdicts `invalidateBatch` leaves as they are (and so does the R513 read-time rewrite). */
 const INVALIDATION_KEEPS_SQL = "('error', 'known-survivor')";
-/** R513: a row of a lost batch reads as `invalidateBatch` would have rewritten it. `m` is the
+/** PR-671 spec r8: a lost batch or a degraded window overwrites a `[prune-unchecked]` error (the stronger claim). */
+const INVALIDATION_SKIPS_SQL = `(verdict IN ${INVALIDATION_KEEPS_SQL} AND COALESCE(instr(failure_note, '${PRUNE_UNCHECKED_NOTE_PREFIX}'), 0) <> 1)`;
+/** R1227: a row recorded after the run's degraded window began (`degraded_windows`). `m` is the
  *  mutants alias. */
-const EFFECTIVE_VERDICT_SQL = `CASE WHEN m.verdict NOT IN ${INVALIDATION_KEEPS_SQL} AND EXISTS (SELECT 1 FROM lost_batches l WHERE l.run_id = m.run_id AND l.batch_index = m.batch_index) THEN 'error' ELSE m.verdict END`;
+const IN_DEGRADED_WINDOW_SQL =
+  "EXISTS (SELECT 1 FROM degraded_windows w WHERE w.run_id = m.run_id AND m.id > w.after_mutant_id AND COALESCE(m.carried, 0) = 0)";
+/** R1358: a row the degraded window rewrote (in the window, carrying the window's note; `markDegradedWindow` keeps
+ *  every such row on the current note). A lost batch overwrites it, as the report's fold does. `m` is the mutants
+ *  alias. */
+const WINDOW_NOTED_SQL =
+  "EXISTS (SELECT 1 FROM degraded_windows w WHERE w.run_id = m.run_id AND m.id > w.after_mutant_id AND COALESCE(m.carried, 0) = 0 AND m.failure_note = w.note)";
+/** R513: a row of a lost batch (R1227: or of a degraded window) reads as `invalidateBatch` would
+ *  have rewritten it. `m` is the mutants alias. */
+const EFFECTIVE_VERDICT_SQL = `CASE WHEN m.verdict NOT IN ${INVALIDATION_KEEPS_SQL} AND (EXISTS (SELECT 1 FROM lost_batches l WHERE l.run_id = m.run_id AND l.batch_index = m.batch_index) OR ${IN_DEGRADED_WINDOW_SQL}) THEN 'error' ELSE m.verdict END`;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS runs (
@@ -616,7 +692,8 @@ CREATE TABLE IF NOT EXISTS test_results (
   op_kind TEXT,
   session_id INTEGER,
   codeunit_name TEXT,
-  own_duration_ms INTEGER
+  own_duration_ms INTEGER,
+  coverage_evidence TEXT
 );
 CREATE TABLE IF NOT EXISTS publish_outcomes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -659,6 +736,18 @@ CREATE TABLE IF NOT EXISTS lost_batches (
   note TEXT NOT NULL,
   recorded_at TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY (run_id, batch_index)
+);
+-- R1227: the BC tier stopped answering lease renews. Rows of the run with id > after_mutant_id were
+-- measured while it was degraded: every resume reader reads them as error (EFFECTIVE_VERDICT_SQL),
+-- and the session's teardown rewrites them. One window per run, the EARLIER one wins (PR-466: per
+-- column the smaller after_mutant_id and after_snapshot_id; the renew note on a tie). A whole new
+-- TABLE needs no migrate() step.
+CREATE TABLE IF NOT EXISTS degraded_windows (
+  run_id INTEGER NOT NULL PRIMARY KEY REFERENCES runs(id),
+  after_mutant_id INTEGER NOT NULL,
+  after_snapshot_id INTEGER NOT NULL,
+  note TEXT NOT NULL,
+  recorded_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 -- PR-66: which stored snapshot a run's batch REUSED (it stores none of its own). Read only by the
 -- resume warning for a changed tree. A whole new TABLE needs no migrate() step.
@@ -705,6 +794,40 @@ CREATE TABLE IF NOT EXISTS installed_bundle_files (
   text_gz BLOB NOT NULL,
   PRIMARY KEY (run_id, batch_index, path)
 );
+-- PR-590 (PR-585 spec r3 §3): one warm replay's outcome per key (replayKey: the ordered tests, the planned calls,
+-- the build hash, the control version and the server), so a resume reuses it only when all five match. outcome is
+-- {"evidence": {test: lineEvidence}} or {"none": reason}. Never PR-552's warm confirmation (MINOR). A whole new
+-- TABLE needs no migrate() step.
+CREATE TABLE IF NOT EXISTS bc_warm_replays (
+  replay_key TEXT PRIMARY KEY,
+  run_id INTEGER NOT NULL,
+  build_hash TEXT NOT NULL,
+  control_version TEXT NOT NULL,
+  server TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  recorded_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+-- PR-606: the reach prune's shadow or plan record, one per mutant per run (the FINAL walk's, R1174), keyed by the full
+-- site key. payload is JSON (the orchestrator's prune row). Read by scripts/p1-warm-score.ts. A new TABLE needs no
+-- migrate() step.
+CREATE TABLE IF NOT EXISTS bc_prune_shadow (
+  run_id INTEGER NOT NULL,
+  mutant_id TEXT NOT NULL,
+  site_key TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  PRIMARY KEY (run_id, site_key)
+);
+-- PR-671 §4: a batch-end prune audit (evidence about the rule, never a verdict): its result and its test rows, JSON.
+CREATE TABLE IF NOT EXISTS bc_prune_audit (
+  run_id INTEGER NOT NULL,
+  batch_index INTEGER NOT NULL,
+  mutant_id TEXT NOT NULL,
+  site_key TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  result TEXT NOT NULL,
+  tests TEXT NOT NULL
+);
 `;
 
 /**
@@ -712,8 +835,19 @@ CREATE TABLE IF NOT EXISTS installed_bundle_files (
  * ran (PR-387). A row written before the column existed reads NULL and is never reused (`=` never matches NULL), so a
  * snapshot that lacks the flag cannot hide a not-run test from `notRunAtBaseline`. Bump it whenever the payload's rows
  * gain a field a reader depends on. 1 was never written (the rows before this column read NULL), so never reuse 1.
+ * PR-578 added `CoverageMap.lineEvidence` WITHOUT a bump: nothing reads it yet, and a bump would stop every in-flight
+ * resume from reusing its baseline. So its absence must always read as "no line evidence" (undecided reach), never as
+ * "no line was hit"; the first reader that decides anything from it bumps this.
+ * 3: PR-606, that first reader (the reach prune's cold lines). A format-2 snapshot may predate `lineEvidence`, so it
+ * is never reused: every run on this build takes one fresh baseline per batch the first time.
  */
-export const SNAPSHOT_PAYLOAD_FORMAT = 2;
+export const SNAPSHOT_PAYLOAD_FORMAT = 3;
+
+/** The `mutants` rows history may lend: survivors, never a pruned one (PR-303: it never ran a test). */
+const LENDABLE_SURVIVOR =
+  "verdict IN ('survived', 'known-survivor') AND COALESCE(failure_note, '') NOT LIKE 'pruned:%'" +
+  // PR-606 (review S3): never from a run measured in the reach prune's planned calls.
+  " AND run_id NOT IN (SELECT run_id FROM bc_prune_shadow)";
 
 export class ResultsStore {
   readonly db: Database;
@@ -890,6 +1024,8 @@ export class ResultsStore {
       ["mutants", "carried INTEGER", cols],
       // R474: the enclosing member's hash. NULL on an older row: rule 2 carries nothing from it.
       ["mutants", "member_hash TEXT", cols],
+      // R1317: NULL on an older row: no reach, which `lethal explain` reads as not decided.
+      ["mutants", "reach TEXT", cols],
       ["runs", "source_sha256 TEXT", runCols],
       // R325: NULL on an older row, and read as scheme 1, the only scheme there was.
       ["runs", "identity_scheme INTEGER", runCols],
@@ -915,6 +1051,9 @@ export class ResultsStore {
       // R963: the test's OWN time; NULL = unknown (and on every older row). `duration_ms` is the
       // CALL's wall clock, shared by every row of a batched call: never read it as a test's time.
       ["test_results", "own_duration_ms INTEGER", trCols],
+      // PR-645 (R1330): a fenced baseline row's coverage counts (JSON `FencedCoverageEvidence`);
+      // NULL on every other row and on older rows. Diagnostic only: nothing in LethAL reads it.
+      ["test_results", "coverage_evidence TEXT", trCols],
       // R360: the instrumented payload digest, and which run pruned the batch's bundle. NULL on an
       // older row, which verify refuses as "recorded before R360", never reads as a value.
       ["batch_artifacts", "payload_sha256 TEXT", baCols],
@@ -926,6 +1065,10 @@ export class ResultsStore {
       ["runs", "server_generation TEXT", runCols],
       // R969: the database id read with the generation; NULL with no lease, or before R969.
       ["runs", "database_id TEXT", runCols],
+      // PR-456: 1 once the run carried a survivor across a restart that lost the database; NULL otherwise.
+      ["runs", "resumed_across_restart INTEGER", runCols],
+      // PR-595 (R1298): the run this one resumed; NULL for a fresh run and for a run stored before PR-595.
+      ["runs", "resumed_from INTEGER", runCols],
       // R442: NULL on an older row, read as untrusted: no history or resume carries from it.
       ["runs", "carry_hidden TEXT", runCols],
       // R391: NULL on an older row, read as "not recorded": no rule-1 carry from it.
@@ -946,6 +1089,10 @@ export class ResultsStore {
       ["runs", "test_scope TEXT", runCols],
       // R759: JSON `{testsOnly, excludeTests}`; NULL on an older row, read as "unknown".
       ["runs", "test_narrowing TEXT", runCols],
+      // PR-559 (R1280): the BC build (Base Application version) and the LethAL Control version a session WITH A
+      // LEASE started on; NULL with no lease, or before PR-559, read as "unknown": a resume refuses it.
+      ["runs", "bc_build TEXT", runCols],
+      ["runs", "control_version TEXT", runCols],
     ] as const) {
       const name = col.split(" ")[0] ?? "";
       if (!known.some((c) => c.name === name)) {
@@ -1013,7 +1160,7 @@ export class ResultsStore {
     /** R565: the run's dependency source digest. Absent or `null` writes NULL. `runSession` writes
      *  it after generation (`setDependencySourceSha256`); verify copies its source's here. */
     dependencySourceSha256?: string | null;
-    /** R586: the al-runner-v3 build (`runnerBuildOf`); absent writes NULL (every other backend). */
+    /** R586: the al-runner-v3 build (`runnerBuildOf`); absent writes NULL (every other backend); PR-472: a bcdev `--no-kill-ledger` run writes `NO_KILL_LEDGER_BUILD_TAG`. */
     runnerBuild?: string;
     /** R585: the keys (`testKeyOf`) of the tests this run's baseline is given. Required, so no run
      *  is recorded without saying; `null` writes NULL ("unknown", which lends no history): only a
@@ -1024,6 +1171,10 @@ export class ResultsStore {
     testNarrowing?: TestNarrowing;
     /** R886: the v3 settings this run measured under. Absent writes NULL. */
     resumeInputs?: ResumeInputs;
+    /** PR-559 (R1280): the BC build (installed Base Application version) the session started on. Absent writes NULL. */
+    bcBuild?: string;
+    /** PR-559 (R1280): the LethAL Control version the session started on. Absent writes NULL. */
+    controlVersion?: string;
   }): number {
     // R325: every run records the identity scheme its keys are made under, so no later session
     // can read them as keys of another scheme.
@@ -1034,8 +1185,8 @@ export class ResultsStore {
       info.testAppDeps !== undefined;
     const r = this.db
       .query(
-        "INSERT INTO runs (project_path, backend, app_version, config_fingerprint, identity_scheme, build_symbols, coverage_mode, resource_key, server_generation, database_id, test_app_hash, test_app_proven, test_app_deps, test_digests, test_digest_parts, carry_hidden, generation_source_sha256, twin_tuples, numbering_digest, dependency_source_sha256, runner_build, test_scope, test_narrowing, resume_inputs) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        "INSERT INTO runs (project_path, backend, app_version, config_fingerprint, identity_scheme, build_symbols, coverage_mode, resource_key, server_generation, database_id, test_app_hash, test_app_proven, test_app_deps, test_digests, test_digest_parts, carry_hidden, generation_source_sha256, twin_tuples, numbering_digest, dependency_source_sha256, runner_build, test_scope, test_narrowing, resume_inputs, bc_build, control_version) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
       )
       .get(
         info.projectPath,
@@ -1071,6 +1222,8 @@ export class ResultsStore {
                 : {}),
             }),
         info.resumeInputs === undefined ? null : JSON.stringify(info.resumeInputs),
+        info.bcBuild ?? null,
+        info.controlVersion ?? null,
       ) as {
       id: number;
     };
@@ -1234,6 +1387,68 @@ export class ResultsStore {
       )
       .run(testAppHash, flag ? 1 : null, flag ? deps : null, runId).changes;
     if (changed !== 1) throw new Error(`store.ts: setRunTestAppHash: no run ${runId}`);
+  }
+
+  /** PR-456: records that this run carried a survivor across a restart that lost the database
+   *  (or one that did), so a later resume of it keeps the caveat. Idempotent. */
+  markResumedAcrossRestart(runId: number): void {
+    const changed = this.db
+      .query("UPDATE runs SET resumed_across_restart = 1 WHERE id = ?")
+      .run(runId).changes;
+    if (changed !== 1) throw new Error(`store.ts: markResumedAcrossRestart: no run ${runId}`);
+  }
+
+  /** PR-595 (R1298): records that `runId` resumed `priorRunId`, so a later resume can walk the chain. */
+  setResumedFrom(runId: number, priorRunId: number): void {
+    if (runId === priorRunId)
+      throw new Error(`store.ts: setResumedFrom: run ${runId} cannot resume itself`);
+    const changed = this.db
+      .query("UPDATE runs SET resumed_from = ? WHERE id = ?")
+      .run(priorRunId, runId).changes;
+    if (changed !== 1) throw new Error(`store.ts: setResumedFrom: no run ${runId}`);
+  }
+
+  /**
+   * PR-595 (review 2): whether `runId` SCORED any mutant of batch `batchIndex` itself (a row it did not carry). A chain
+   * run that never reached a batch carries no verdict of it, so it is not compared there, rather than called unknown.
+   */
+  scoredInBatch(runId: number, batchIndex: number): boolean {
+    return (
+      this.db
+        .query(
+          "SELECT 1 FROM mutants WHERE run_id = ? AND batch_index = ? AND (carried IS NULL OR carried = 0) LIMIT 1",
+        )
+        .get(runId, batchIndex) !== null
+    );
+  }
+
+  /**
+   * PR-595 (R1298): `runId` and every run it resumed, newest first, by `resumed_from`. A run stored before PR-595 has
+   * no link: when the last run reached has no link but carried verdicts itself (it was a resume), the chain is cut
+   * there and `complete` is false, which a caller reports as unknown, never as "no earlier run".
+   */
+  resumeChain(runId: number): { runs: number[]; complete: boolean } {
+    const runs: number[] = [];
+    let cur: number | null = runId;
+    while (cur !== null) {
+      if (runs.includes(cur))
+        throw new Error(
+          `store.ts: resumeChain: run ${cur} resumes itself through ${runs.join(" <- ")}`,
+        );
+      runs.push(cur);
+      const row = this.db.query("SELECT resumed_from FROM runs WHERE id = ?").get(cur) as {
+        resumed_from: number | null;
+      } | null;
+      if (row === null) throw new Error(`store.ts: resumeChain: no run ${cur}`);
+      if (row.resumed_from === null) {
+        const carried = this.db
+          .query("SELECT 1 FROM mutants WHERE run_id = ? AND carried = 1 LIMIT 1")
+          .get(cur);
+        return { runs, complete: carried === null };
+      }
+      cur = row.resumed_from;
+    }
+    return { runs, complete: true };
   }
 
   /** R896: the per-codeunit modes an `isolation: "auto"` run chose (its candidates only). */
@@ -1449,9 +1664,9 @@ export class ResultsStore {
     // both stay in the stripped build, so another license is still a different build.
     // PR-282: the optional companies tag sits between the license tag and isolation-auto.
     const tag =
-      / environment-(saas|onprem)( license-[0-9a-f]{8})?( companies-[0-9a-f]{8})?( refused-cut-tail)?( stop-groups)?( isolation-auto)?$/;
-    // PR-297: refused-cut-tail, then PR-256's stop-groups, sit before isolation-auto
-    const strip = (b: string) => b.replace(tag, "$2$3$4$5$6");
+      / environment-(saas|onprem)( license-[0-9a-f]{8})?( companies-[0-9a-f]{8})?( refused-cut-tail)?( stop-groups)?( login-replay)?( isolation-auto)?$/;
+    // PR-297: refused-cut-tail, then PR-256's stop-groups, then PR-402's login-replay, sit before isolation-auto
+    const strip = (b: string) => b.replace(tag, "$2$3$4$5$6$7");
     for (const r of rows) {
       if (r.runner_build === q.runnerBuild || strip(r.runner_build) !== strip(q.runnerBuild))
         continue;
@@ -1497,15 +1712,18 @@ export class ResultsStore {
   getRun(runId: number): RunRow | null {
     const row = this.db
       .query(
-        "SELECT id, project_path, backend, config_fingerprint, finished_at, COALESCE(identity_scheme, 1) AS identity_scheme, build_symbols, coverage_mode, test_app_hash, test_app_proven, test_app_deps, carry_hidden, generation_source_sha256, twin_tuples, numbering_digest, dependency_source_sha256, runner_build, resource_key, server_generation, database_id, test_scope, test_narrowing, resume_inputs FROM runs WHERE id = ?",
+        "SELECT id, project_path, backend, config_fingerprint, finished_at, COALESCE(identity_scheme, 1) AS identity_scheme, build_symbols, coverage_mode, test_app_hash, test_app_proven, test_app_deps, carry_hidden, generation_source_sha256, twin_tuples, numbering_digest, dependency_source_sha256, runner_build, resource_key, server_generation, database_id, resumed_across_restart, test_scope, test_narrowing, resume_inputs, bc_build, control_version FROM runs WHERE id = ?",
       )
       .get(runId) as {
+      resumed_across_restart: number | null;
       resume_inputs: string | null;
       test_scope: string | null;
       test_narrowing: string | null;
       resource_key: string | null;
       server_generation: string | null;
       database_id: string | null;
+      bc_build: string | null;
+      control_version: string | null;
       dependency_source_sha256: string | null;
       runner_build: string | null;
       test_app_proven: number | null;
@@ -1546,6 +1764,9 @@ export class ResultsStore {
       resourceKey: row.resource_key,
       serverGeneration: row.server_generation,
       databaseId: row.database_id,
+      bcBuild: row.bc_build,
+      controlVersion: row.control_version,
+      resumedAcrossRestart: row.resumed_across_restart === 1,
       testScope: parseTestScope(row.test_scope, row.id),
       testNarrowing: parseTestNarrowing(row.test_narrowing, row.id),
       resumeInputs: parseResumeInputs(row.resume_inputs, row.id),
@@ -1607,6 +1828,35 @@ export class ResultsStore {
     );
   }
 
+  /** R1317: `reach` is `StoredReach` as JSON; anything else is a corrupt row, never "no reach". */
+  private parseReach(
+    value: string,
+    row: { ast_hash: string; codeunit_name: string; operator_name: string },
+  ): StoredReach {
+    let p: { guardReached?: unknown; reachedBy?: unknown; run?: unknown } | undefined;
+    try {
+      p = JSON.parse(value);
+    } catch {
+      p = undefined;
+    }
+    const by = p?.reachedBy;
+    if (
+      typeof p?.guardReached === "boolean" &&
+      Array.isArray(by) &&
+      by.every((t) => typeof t === "string") &&
+      Number.isInteger(p.run) &&
+      (p.run as number) >= 1 &&
+      (p.guardReached ? by.length > 0 : by.length === 0)
+    ) {
+      return { guardReached: p.guardReached, reachedBy: by, run: p.run as number };
+    }
+    throw new Error(
+      `store.ts: mutant row (astHash=${row.ast_hash}, codeunitName=${row.codeunit_name}, ` +
+        `operatorName=${row.operator_name}) has a corrupt "reach" column value ` +
+        `${JSON.stringify(value.slice(0, 200))} — expected {guardReached, reachedBy, run} or NULL`,
+    );
+  }
+
   private parseAttribution(
     value: string,
     row: { ast_hash: string; codeunit_name: string; operator_name: string },
@@ -1631,16 +1881,22 @@ export class ResultsStore {
       .query(
         `SELECT ast_hash, codeunit_name, procedure_name, operator_name, operator_major,
            ${EFFECTIVE_VERDICT_SQL} AS verdict, m.verdict AS stored_verdict,
-           (SELECT l.note FROM lost_batches l WHERE l.run_id = m.run_id AND l.batch_index = m.batch_index) AS lost_note,
+           COALESCE((SELECT l.note FROM lost_batches l WHERE l.run_id = m.run_id AND l.batch_index = m.batch_index),
+             (SELECT w.note FROM degraded_windows w WHERE w.run_id = m.run_id)) AS lost_note,
+           ${IN_DEGRADED_WINDOW_SQL} AS in_window, m.batch_index AS batch_index,
            killing_test, failure_note, killing_test_failure, kill_position, stop_evidence, kill_reproduced,
-           reproduced_failure, duration_ms, runner, covering_tests, coverage_attribution, unplaceable, identity_ordinal, file, member_hash
+           reproduced_failure, duration_ms, runner, covering_tests, coverage_attribution, unplaceable, identity_ordinal, file, member_hash,
+           reach
          FROM mutants m WHERE m.run_id = ?`,
       )
       .all(runId) as Array<{
       stored_verdict: string;
       lost_note: string | null;
+      in_window: number;
+      batch_index: number;
       file: string;
       member_hash: string | null;
+      reach: string | null;
       ast_hash: string;
       codeunit_name: string;
       procedure_name: string | null;
@@ -1674,11 +1930,15 @@ export class ResultsStore {
               stop_evidence: null,
               kill_reproduced: null,
               reproduced_failure: null,
+              reach: null,
             };
       return {
         identityOrdinal: r.identity_ordinal ?? 0,
         file: r.file,
+        batchIndex: r.batch_index,
         memberHash: r.member_hash,
+        ...(r.reach !== null ? { reach: this.parseReach(r.reach, r) } : {}),
+        ...(r.in_window !== 0 ? { inDegradedWindow: true as const } : {}),
         ...(r.covering_tests !== null
           ? { coveringTests: this.parseCoveringTests(r.covering_tests, r) }
           : {}),
@@ -2172,7 +2432,7 @@ export class ResultsStore {
     /** PR-21 (L5): the backend's own baseline state (`ExecutionBackend.baselineState`). */
     readonly backendState?: unknown;
   }): void {
-    this.db
+    const inserted = this.db
       .query(
         `INSERT INTO baseline_snapshots (run_id, batch_index, batch_hash, test_app_hash, payload, backend_state, payload_format)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -2186,6 +2446,7 @@ export class ResultsStore {
         input.backendState === undefined ? null : JSON.stringify(input.backendState),
         SNAPSHOT_PAYLOAD_FORMAT,
       );
+    this.#markOf(input.runId).snapshotId = Number(inserted.lastInsertRowid);
   }
 
   /**
@@ -2227,6 +2488,9 @@ export class ResultsStore {
    * baseline recorded before a server restart describes apps and data that may be gone, and a test
    * green then but red now would be sent as covering and score a false kill. `=` never matches
    * NULL, so a run recorded before R680 lends none. Absent (no server), no filter.
+   * PR-479: and a bcdev-client session lends only from a bcdev-client run, and no other session from
+   * one: `sessionBackend` is this session's backend name, and the client-ness of the two must agree.
+   * (Other pairs are `runMayLend`'s to refuse.) Absent, no filter: only unit callers omit it.
    */
   findBaselineSnapshot(
     batchHash: string,
@@ -2234,6 +2498,10 @@ export class ResultsStore {
     testAppDeps: string,
     coverageMode: CoverageMode,
     serverGeneration?: string,
+    sessionBackend?: string,
+    /** PR-559 (review S1): given, only a run that recorded the same BC build AND control version lends (`=` never
+     *  matches NULL, so an unknown on either side lends none). A generation survives an in-place upgrade. */
+    build?: { readonly bcBuild?: string; readonly controlVersion?: string },
   ): BaselineSnapshot | null {
     const row = this.db
       .query(
@@ -2245,9 +2513,12 @@ export class ResultsStore {
              AND test_app_proven = 1
              AND test_app_deps = ?5
              AND (?6 IS NULL OR server_generation = ?6)
+             AND (?8 IS NULL OR ((COALESCE(backend, '') = ?9) = (?8 = ?9)))
+             AND (?10 = 0 OR (bc_build = ?11 AND control_version = ?12))
              AND COALESCE(test_app_hash, '') NOT LIKE '%|pending')
            AND NOT EXISTS (SELECT 1 FROM suspect_snapshots s WHERE s.run_id = baseline_snapshots.run_id AND s.batch_index = baseline_snapshots.batch_index)
            AND NOT EXISTS (SELECT 1 FROM lost_batches l WHERE l.run_id = baseline_snapshots.run_id AND l.batch_index = baseline_snapshots.batch_index)
+           AND NOT EXISTS (SELECT 1 FROM degraded_windows d WHERE d.run_id = baseline_snapshots.run_id AND baseline_snapshots.id > d.after_snapshot_id)
          ORDER BY id DESC LIMIT 1`,
       )
       .get(
@@ -2258,6 +2529,11 @@ export class ResultsStore {
         testAppDeps,
         serverGeneration ?? null,
         SNAPSHOT_PAYLOAD_FORMAT,
+        sessionBackend ?? null,
+        BCDEV_CLIENT,
+        build !== undefined ? 1 : 0,
+        build?.bcBuild ?? null,
+        build?.controlVersion ?? null,
       ) as {
       run_id: number;
       batch_index: number;
@@ -2326,10 +2602,69 @@ export class ResultsStore {
                AND r.from_run_id = baseline_snapshots.run_id AND r.from_batch_index = baseline_snapshots.batch_index))
            AND NOT EXISTS (SELECT 1 FROM suspect_snapshots s WHERE s.run_id = baseline_snapshots.run_id AND s.batch_index = baseline_snapshots.batch_index)
            AND NOT EXISTS (SELECT 1 FROM lost_batches l WHERE l.run_id = baseline_snapshots.run_id AND l.batch_index = baseline_snapshots.batch_index)
+           AND NOT EXISTS (SELECT 1 FROM degraded_windows d WHERE d.run_id = baseline_snapshots.run_id AND baseline_snapshots.id > d.after_snapshot_id)
          ORDER BY (run_id = ?1) DESC, id DESC LIMIT 1`,
       )
       .get(runId, batchIndex) as { batch_hash: string; run_id: number } | null;
     return row === null ? null : { batchHash: row.batch_hash, runId: row.run_id };
+  }
+
+  /**
+   * PR-456 (r5 #5): the baseline the PRIOR run measured for the batch whose instrumented tree hashes to
+   * `batchHash`: the run's own snapshot of it, else the one it recorded reusing (PR-66), found by hash and
+   * never by index (R90 can re-plan batches). Same exclusions as `snapshotBatchHash`: suspect (R512), lost
+   * (R513) and degraded-window (`after_snapshot_id`) snapshots are never returned. `null` when none.
+   * It does not filter by server generation: a restart changes it by definition. It does filter by the test
+   * app: the snapshot's `test_app_hash` must equal `testAppHash`, the `|pending` suffix of a closed-world
+   * prior stripped on BOTH sides (the resume's own app checks decide whether a pending prior may be used).
+   */
+  priorRestartSnapshot(
+    runId: number,
+    batchHash: string,
+    testAppHash: string,
+  ): {
+    runId: number;
+    batchIndex: number;
+    batchHash: string;
+    baseline: BaselineObservation[];
+  } | null {
+    const row = this.db
+      .query(
+        `SELECT run_id, batch_index, batch_hash, payload FROM baseline_snapshots
+         WHERE batch_hash = ?2 AND payload_format = ?3
+           AND REPLACE(test_app_hash, '|pending', '') = ?4
+           AND (run_id = ?1
+             OR EXISTS (SELECT 1 FROM baseline_snapshot_reuses r WHERE r.run_id = ?1
+               AND r.from_run_id = baseline_snapshots.run_id AND r.from_batch_index = baseline_snapshots.batch_index))
+           AND NOT EXISTS (SELECT 1 FROM suspect_snapshots s WHERE s.run_id = baseline_snapshots.run_id AND s.batch_index = baseline_snapshots.batch_index)
+           AND NOT EXISTS (SELECT 1 FROM lost_batches l WHERE l.run_id = baseline_snapshots.run_id AND l.batch_index = baseline_snapshots.batch_index)
+           AND NOT EXISTS (SELECT 1 FROM degraded_windows d WHERE d.run_id = baseline_snapshots.run_id AND baseline_snapshots.id > d.after_snapshot_id)
+         ORDER BY (run_id = ?1) DESC, id DESC LIMIT 1`,
+      )
+      .get(runId, batchHash, SNAPSHOT_PAYLOAD_FORMAT, testAppHash.replace("|pending", "")) as {
+      run_id: number;
+      batch_index: number;
+      batch_hash: string;
+      payload: string;
+    } | null;
+    if (row === null) return null;
+    let baseline: unknown;
+    try {
+      baseline = JSON.parse(row.payload);
+    } catch {
+      baseline = undefined;
+    }
+    if (!Array.isArray(baseline)) {
+      throw new Error(
+        `store.ts: baseline_snapshots row for run ${row.run_id} batch ${row.batch_index} has a corrupt payload — expected a JSON array of observations`,
+      );
+    }
+    return {
+      runId: row.run_id,
+      batchIndex: row.batch_index,
+      batchHash: row.batch_hash,
+      baseline: baseline as BaselineObservation[],
+    };
   }
 
   /** Returns the `mutants.id` row id SQLite assigned this insert (see I5: `mutant_code` alone
@@ -2342,8 +2677,8 @@ export class ResultsStore {
          operator_name, operator_major, file, line, verdict, killing_test, failure_note,
          killing_test_failure, kill_position, stop_evidence, kill_reproduced, reproduced_failure, duration_ms,
          batch_index, runner, covering_tests, coverage_attribution, unplaceable, identity_ordinal,
-         carried, member_hash)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+         carried, member_hash, reach)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
       )
       .get(
         runId,
@@ -2372,8 +2707,29 @@ export class ResultsStore {
         row.identityOrdinal ?? 0,
         row.carried === undefined ? null : row.carried ? 1 : 0,
         row.memberHash ?? null,
+        row.reach !== undefined ? JSON.stringify(row.reach) : null,
       ) as { id: number };
+    this.#markOf(runId).mutantId = r.id;
     return r.id;
+  }
+
+  /** R1227: per run, the last mutant row id and baseline snapshot id this process recorded. */
+  readonly #marks = new Map<number, { mutantId: number; snapshotId: number }>();
+  #markOf(runId: number): { mutantId: number; snapshotId: number } {
+    let m = this.#marks.get(runId);
+    if (m === undefined) {
+      m = { mutantId: 0, snapshotId: 0 };
+      this.#marks.set(runId, m);
+    }
+    return m;
+  }
+
+  /** R1227: where the run stands: its last recorded mutant row id and baseline snapshot id (0 when it
+   *  has none). Read from memory at each renew tick: no I/O, cannot throw. Every writer of both goes
+   *  through `recordMutant` and `recordBaselineSnapshot`. */
+  windowMark(runId: number): { mutantId: number; snapshotId: number } {
+    const { mutantId, snapshotId } = this.#markOf(runId);
+    return { mutantId, snapshotId };
   }
 
   /**
@@ -2396,6 +2752,13 @@ export class ResultsStore {
    * classified error carries a more specific diagnosis than this generic note, and a known survivor
    * was never run against this binary at all, so its attestation says nothing about it.
    *
+   * R1358: except a row the degraded window rewrote (`WINDOW_NOTED_SQL`): the lost batch's note wins over the
+   * window's whichever ran first, as in the report (`applyDegradedWindows` skips an invalidated batch).
+   * `markDegradedWindow` already skips a row this rewrote (it is `error`). Not covered: `mutantVerdicts`' `lost_note`
+   * applies only to a row not already `error`, so a row the window rewrote after the loss, in a run that stopped
+   * before teardown's `invalidateBatch`, reads the window's note on `--resume`. The note only: both are `error`, and
+   * the row is run again.
+   *
    * Returns the number of rows changed, so a caller can state what it corrected.
    *
    * It leaves the batch's baseline snapshot alone. R512: a snapshot an unattested answer was
@@ -2408,10 +2771,10 @@ export class ResultsStore {
         // R86: `killing_test_failure` is cleared alongside `killing_test` for the same reason —
         // this row is no longer a kill, so a leftover account of "why the test went red" would
         // describe a verdict that has just been withdrawn.
-        `UPDATE mutants SET verdict = 'error', failure_note = ?, killing_test = NULL,
+        `UPDATE mutants AS m SET verdict = 'error', failure_note = ?, killing_test = NULL,
            killing_test_failure = NULL, kill_position = NULL, stop_evidence = NULL,
-           kill_reproduced = NULL, reproduced_failure = NULL
-         WHERE run_id = ? AND batch_index = ? AND verdict NOT IN ${INVALIDATION_KEEPS_SQL}`,
+           kill_reproduced = NULL, reproduced_failure = NULL, reach = NULL
+         WHERE m.run_id = ? AND m.batch_index = ? AND NOT (${INVALIDATION_SKIPS_SQL} AND NOT ${WINDOW_NOTED_SQL})`,
       )
       .run(note, runId, batchIndex);
     const r = this.db.query("SELECT changes() AS n").get() as { n: number };
@@ -2428,6 +2791,281 @@ export class ResultsStore {
     this.db
       .query("INSERT OR IGNORE INTO lost_batches (run_id, batch_index, note) VALUES (?, ?, ?)")
       .run(runId, batchIndex, note);
+  }
+
+  /** PR-590: record one warm replay's outcome under its key. The first record wins (a key is deterministic). */
+  recordWarmReplay(r: {
+    readonly key: string;
+    readonly runId: number;
+    readonly buildHash: string;
+    readonly controlVersion: string;
+    readonly server: string;
+    readonly outcome: string;
+  }): void {
+    JSON.parse(r.outcome); // caller-contract check: never store text a reader cannot parse
+    this.db
+      .query(
+        "INSERT OR IGNORE INTO bc_warm_replays (replay_key, run_id, build_hash, control_version, server, outcome) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(r.key, r.runId, r.buildHash, r.controlVersion, r.server, r.outcome);
+  }
+
+  /** PR-606: one mutant's prune record. A second record for the same site in one run is a caller bug: it throws. */
+  recordPruneShadow(r: {
+    readonly runId: number;
+    readonly mutantId: string;
+    readonly siteKey: string;
+    readonly mode: string;
+    readonly payload: unknown;
+  }): void {
+    this.db
+      .query(
+        "INSERT INTO bc_prune_shadow (run_id, mutant_id, site_key, mode, payload) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run(r.runId, r.mutantId, r.siteKey, r.mode, JSON.stringify(r.payload));
+  }
+
+  /** PR-671 §4: one batch-end prune audit. Never touches `mutants` or `test_results`. */
+  recordPruneAudit(r: {
+    readonly runId: number;
+    readonly batchIndex: number;
+    readonly mutantId: string;
+    readonly siteKey: string;
+    readonly kind: string;
+    readonly result: object;
+    readonly tests: readonly object[];
+  }): void {
+    this.db
+      .query(
+        "INSERT INTO bc_prune_audit (run_id, batch_index, mutant_id, site_key, kind, result, tests) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        r.runId,
+        r.batchIndex,
+        r.mutantId,
+        r.siteKey,
+        r.kind,
+        JSON.stringify(r.result),
+        JSON.stringify(r.tests),
+      );
+  }
+
+  /** PR-671 §4: a run's batch-end prune audits, in insertion order. */
+  listPruneAudits(runId: number): {
+    batchIndex: number;
+    mutantId: string;
+    siteKey: string;
+    kind: string;
+    result: unknown;
+    tests: unknown;
+  }[] {
+    return (
+      this.db
+        .query(
+          "SELECT batch_index, mutant_id, site_key, kind, result, tests FROM bc_prune_audit WHERE run_id = ? ORDER BY rowid",
+        )
+        .all(runId) as {
+        batch_index: number;
+        mutant_id: string;
+        site_key: string;
+        kind: string;
+        result: string;
+        tests: string;
+      }[]
+    ).map((r) => ({
+      batchIndex: r.batch_index,
+      mutantId: r.mutant_id,
+      siteKey: r.site_key,
+      kind: r.kind,
+      result: JSON.parse(r.result) as unknown,
+      tests: JSON.parse(r.tests) as unknown,
+    }));
+  }
+
+  /** PR-671 §4: whether the run has a degraded window open (R1227): no batch-end prune audit runs then. */
+  hasDegradedWindow(runId: number): boolean {
+    return (
+      this.db.query("SELECT 1 FROM degraded_windows WHERE run_id = ? LIMIT 1").get(runId) !== null
+    );
+  }
+
+  /**
+   * PR-671 §3 step 7: the mutant's row and its prune record (with the marker in its payload) in ONE transaction: no
+   * marker without its row, and no row without its marker. A failure of either rolls both back and throws.
+   */
+  recordMutantWithPrune(
+    runId: number,
+    row: MutantRow,
+    prune: { readonly siteKey: string; readonly mode: string; readonly payload: object },
+  ): number {
+    try {
+      return this.db.transaction((): number => {
+        const id = this.recordMutant(runId, row);
+        this.recordPruneShadow({ runId, mutantId: row.mutantCode, ...prune });
+        return id;
+      })();
+    } catch (err) {
+      throw new Error(
+        `bc-reach-prune-record-failed: ${row.mutantCode}'s row and prune record were not written (${err instanceof Error ? err.message : String(err)}); in \`on\` mode the run stops (PR-671 §3 step 7)`,
+      );
+    }
+  }
+
+  /**
+   * PR-671 §5: after a prune-audit mismatch, every `survived` row of the run whose prune record's marker says "pruned
+   * survivor" (joined on mutant code AND batch) becomes `error` with `PRUNE_UNCHECKED_NOTE_PREFIX`, in one UPDATE. Any
+   * other row (a kill, an error, a re-walk, a non-pruned survivor) is untouched. Run again at each batch's teardown and
+   * at run end. Returns the files of the rows it changed (one entry per row).
+   */
+  markPruneUnchecked(runId: number, note: string): string[] {
+    if (!note.startsWith(PRUNE_UNCHECKED_NOTE_PREFIX))
+      throw new Error(`markPruneUnchecked: the note must begin ${PRUNE_UNCHECKED_NOTE_PREFIX}`);
+    return (
+      this.db
+        .query(
+          `UPDATE mutants AS m SET verdict = 'error', failure_note = ?, killing_test = NULL,
+             killing_test_failure = NULL, kill_position = NULL, stop_evidence = NULL,
+             kill_reproduced = NULL, reproduced_failure = NULL, reach = NULL
+           WHERE m.run_id = ? AND m.verdict = 'survived' AND EXISTS (SELECT 1 FROM bc_prune_shadow p
+             WHERE p.run_id = m.run_id AND p.mutant_id = m.mutant_code
+               AND json_extract(p.payload, '$.marker.prunedSurvivor') = 1
+               AND json_extract(p.payload, '$.marker.batchIndex') = m.batch_index)
+           RETURNING file`,
+        )
+        .all(note, runId) as { file: string }[]
+    ).map((r) => r.file);
+  }
+
+  /** PR-606: whether the run ran under the reach prune (it wrote any prune record). */
+  hasPruneShadow(runId: number): boolean {
+    return (
+      this.db.query("SELECT 1 FROM bc_prune_shadow WHERE run_id = ? LIMIT 1").get(runId) !== null
+    );
+  }
+
+  /** PR-606: a run's prune records, in insertion order. */
+  listPruneShadow(
+    runId: number,
+  ): { mutantId: string; siteKey: string; mode: string; payload: unknown }[] {
+    return (
+      this.db
+        .query(
+          "SELECT mutant_id, site_key, mode, payload FROM bc_prune_shadow WHERE run_id = ? ORDER BY rowid",
+        )
+        .all(runId) as { mutant_id: string; site_key: string; mode: string; payload: string }[]
+    ).map((r) => ({
+      mutantId: r.mutant_id,
+      siteKey: r.site_key,
+      mode: r.mode,
+      payload: JSON.parse(r.payload) as unknown,
+    }));
+  }
+
+  /** PR-590: a recorded replay's outcome text for `key`, or `undefined` when none was recorded. */
+  findWarmReplay(key: string): string | undefined {
+    const row = this.db
+      .query("SELECT outcome FROM bc_warm_replays WHERE replay_key = ?")
+      .get(key) as { outcome: string } | null;
+    return row?.outcome;
+  }
+
+  /**
+   * R1227 / PR-466: the run's tier was degraded after mutant row `afterMutantId` (and baseline snapshot
+   * `afterSnapshotId`): it stopped answering lease renews, or the tier-slowdown stop fired. Writes the
+   * window and rewrites the rows after it as `invalidateBatch` does, except carried rows (measured by
+   * another run). Later baseline snapshots are refused at read time (`findBaselineSnapshot`). Safe to call
+   * again: the teardown does, for a row recorded after the stop. One transaction.
+   *
+   * B1: the EARLIER window wins, per column: `after_mutant_id` and `after_snapshot_id` each keep the
+   * smaller value. The note goes with the smaller mutant id; on a tie the renew note wins (a note that
+   * does not begin `TIER_SLOWDOWN_REASON_PREFIX`), else the stored note stays. Returns the stored window.
+   */
+  markDegradedWindow(
+    runId: number,
+    afterMutantId: number,
+    afterSnapshotId: number,
+    note: string,
+  ): { afterMutantId: number; afterSnapshotId: number; note: string } {
+    return this.db.transaction(() => {
+      const old = this.db
+        .query(
+          "SELECT after_mutant_id, after_snapshot_id, note FROM degraded_windows WHERE run_id = ?",
+        )
+        .get(runId) as { after_mutant_id: number; after_snapshot_id: number; note: string } | null;
+      const stored =
+        old === null
+          ? { afterMutantId, afterSnapshotId, note }
+          : {
+              afterMutantId: Math.min(old.after_mutant_id, afterMutantId),
+              afterSnapshotId: Math.min(old.after_snapshot_id, afterSnapshotId),
+              note:
+                afterMutantId < old.after_mutant_id ||
+                (afterMutantId === old.after_mutant_id &&
+                  old.note.startsWith(TIER_SLOWDOWN_REASON_PREFIX) &&
+                  !note.startsWith(TIER_SLOWDOWN_REASON_PREFIX))
+                  ? note
+                  : old.note,
+            };
+      this.db
+        .query(
+          "INSERT OR REPLACE INTO degraded_windows (run_id, after_mutant_id, after_snapshot_id, note) VALUES (?, ?, ?, ?)",
+        )
+        .run(runId, stored.afterMutantId, stored.afterSnapshotId, stored.note);
+      // R1358: a changed note re-notes the rows the old window wrote, so every window row carries the current note
+      // (the report's one window reason), and `WINDOW_NOTED_SQL` finds each of them for a later lost batch.
+      if (old !== null && old.note !== stored.note)
+        this.db
+          .query(
+            "UPDATE mutants SET failure_note = ? WHERE run_id = ? AND id > ? AND COALESCE(carried, 0) = 0 AND verdict = 'error' AND failure_note = ?",
+          )
+          .run(stored.note, runId, old.after_mutant_id, old.note);
+      this.db
+        .query(
+          `UPDATE mutants SET verdict = 'error', failure_note = ?, killing_test = NULL,
+             killing_test_failure = NULL, kill_position = NULL, stop_evidence = NULL,
+             kill_reproduced = NULL, reproduced_failure = NULL, reach = NULL
+           WHERE run_id = ? AND id > ? AND COALESCE(carried, 0) = 0 AND NOT ${INVALIDATION_SKIPS_SQL}`,
+        )
+        .run(stored.note, runId, stored.afterMutantId);
+      return stored;
+    })();
+  }
+
+  /** PR-466: the run's stored degraded window, or null. */
+  degradedWindowOf(
+    runId: number,
+  ): { afterMutantId: number; afterSnapshotId: number; note: string } | null {
+    const w = this.db
+      .query(
+        "SELECT after_mutant_id, after_snapshot_id, note FROM degraded_windows WHERE run_id = ?",
+      )
+      .get(runId) as { after_mutant_id: number; after_snapshot_id: number; note: string } | null;
+    return w === null
+      ? null
+      : { afterMutantId: w.after_mutant_id, afterSnapshotId: w.after_snapshot_id, note: w.note };
+  }
+
+  /**
+   * PR-466: a test's passing BASELINE own durations (ms) in one run: rows with no mutant row and no mutant
+   * code, outcome pass, own time known. Rows recorded inside the run's degraded window (after the first
+   * test row of a mutant row past `after_mutant_id`) are left out: they come from snapshots the window
+   * refuses. The method compares case-insensitively, as AL does.
+   */
+  baselineOwnDurations(runId: number, codeunitId: number, method: string): number[] {
+    const rows = this.db
+      .query(
+        `SELECT t.own_duration_ms AS v FROM test_results t
+         WHERE t.run_id = ?1 AND t.codeunit_id = ?2 AND lower(t.method) = lower(?3)
+           AND t.mutant_row_id IS NULL AND t.mutant_code IS NULL
+           AND t.outcome = 'pass' AND t.own_duration_ms IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM degraded_windows w
+             WHERE w.run_id = t.run_id
+               AND t.id > COALESCE((SELECT MIN(r.id) FROM test_results r
+                                    WHERE r.run_id = t.run_id AND r.mutant_row_id > w.after_mutant_id), 9223372036854775807))`,
+      )
+      .all(runId, codeunitId, method) as Array<{ v: number }>;
+    return rows.map((r) => r.v);
   }
 
   /**
@@ -2509,12 +3147,14 @@ export class ResultsStore {
     opKind?: "single" | "many",
     sessionId?: number,
     ownDurationMs?: number,
+    coverageEvidence?: FencedCoverageEvidence,
   ): void {
     // R963: `durationMs` is the call's wall clock; `ownDurationMs` the test's own time (NULL = unknown).
+    // PR-645: `coverageEvidence` only on a fenced baseline row (NULL = none recorded).
     this.db
       .query(
-        `INSERT INTO test_results (run_id, mutant_row_id, mutant_code, codeunit_id, codeunit_name, method, outcome, duration_ms, failure_message, op_kind, session_id, own_duration_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO test_results (run_id, mutant_row_id, mutant_code, codeunit_id, codeunit_name, method, outcome, duration_ms, failure_message, op_kind, session_id, own_duration_ms, coverage_evidence)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         runId,
@@ -2529,6 +3169,7 @@ export class ResultsStore {
         opKind ?? null,
         sessionId ?? null,
         ownDurationMs ?? null,
+        coverageEvidence !== undefined ? JSON.stringify(coverageEvidence) : null,
       );
   }
 
@@ -2653,7 +3294,7 @@ export class ResultsStore {
      *  app, or an unknown one (`undefined` here, NULL on the run), is not evidence: a new test is
      *  exactly what might kill it. No key is returned then. R496: the identity is the hash AND the
      *  dependency fingerprint; a run with other or NULL deps yields no keys. */
-    testApp: TestAppIdentity | undefined,
+    testApp: Pick<TestAppIdentity, "hash" | "deps"> | undefined,
     /** R214: this build's effective symbols. A latest run built under another set, or an
      *  unrecorded one, yields no keys. */
     buildSymbols: readonly string[],
@@ -2714,14 +3355,28 @@ export class ResultsStore {
       readonly session?: LendingSession;
       /** R586: step 1 refused the latest finished run (another backend or v3 build): no key. */
       readonly backendBuildRefused?: (info: { runId: number; why: string }) => void;
+      /** R1281 (PR-561): this BC session's build (PR-559's `readSessionBuild`). Present: the latest finished run
+       *  lends only when its `bc_build` and `control_version` equal these; unknown on either side never does.
+       *  Absent (a session with no BC server): nothing compared. */
+      readonly bcBuild?: { readonly bcBuild?: string; readonly controlVersion?: string };
+      /** R1281: the build check refused the latest finished run; `survivors` is how many survivor rows it held
+       *  that are not lent. Checked after the hidden files. */
+      readonly bcBuildChanged?: (info: {
+        runId: number;
+        bcBuild: string | null;
+        controlVersion: string | null;
+        survivors: number;
+      }) => void;
     } = {},
   ): PriorSurvivors {
     const none = NO_PRIOR_SURVIVORS;
     const run = this.db
       .query(
-        "SELECT id, backend, COALESCE(identity_scheme, 1) AS scheme, build_symbols, coverage_mode, test_app_hash, test_app_proven, test_app_deps, carry_hidden, generation_source_sha256, twin_tuples, dependency_source_sha256, runner_build, test_scope FROM runs WHERE project_path = ? AND finished_at IS NOT NULL ORDER BY id DESC LIMIT 1",
+        "SELECT id, backend, COALESCE(identity_scheme, 1) AS scheme, build_symbols, coverage_mode, test_app_hash, test_app_proven, test_app_deps, carry_hidden, generation_source_sha256, twin_tuples, dependency_source_sha256, runner_build, test_scope, bc_build, control_version FROM runs WHERE project_path = ? AND finished_at IS NOT NULL ORDER BY id DESC LIMIT 1",
       )
       .get(projectPath) as {
+      bc_build: string | null;
+      control_version: string | null;
       test_scope: string | null;
       backend: string;
       runner_build: string | null;
@@ -2790,6 +3445,27 @@ export class ResultsStore {
             on.hiddenFilesChanged?.({ runId: run.id, before: seen.files, now: hiddenFiles });
             return true;
           }
+          // R1281 (PR-561): a survivor measured on another BC build or control version, or an unknown one, is not
+          // a survivor here. NULL never matches.
+          const now = on.bcBuild;
+          if (
+            now !== undefined &&
+            (run.bc_build === null ||
+              run.control_version === null ||
+              run.bc_build !== now.bcBuild ||
+              run.control_version !== now.controlVersion)
+          ) {
+            const { n } = this.db
+              .query(`SELECT COUNT(*) AS n FROM mutants WHERE run_id = ? AND ${LENDABLE_SURVIVOR}`)
+              .get(run.id) as { n: number };
+            on.bcBuildChanged?.({
+              runId: run.id,
+              bcBuild: run.bc_build,
+              controlVersion: run.control_version,
+              survivors: n,
+            });
+            return true;
+          }
           return false;
         },
       },
@@ -2824,9 +3500,7 @@ export class ResultsStore {
     const hiddenTuples = new Set(hidden.tuples);
     const rows = this.db
       .query(
-        "SELECT ast_hash, codeunit_name, procedure_name, operator_name, operator_major, identity_ordinal, file, member_hash, covering_tests FROM mutants " +
-          // PR-303: a pruned survivor never ran a test, so it is never lent into another run.
-          "WHERE run_id = ? AND verdict IN ('survived', 'known-survivor') AND COALESCE(failure_note, '') NOT LIKE 'pruned:%'",
+        `SELECT ast_hash, codeunit_name, procedure_name, operator_name, operator_major, identity_ordinal, file, member_hash, covering_tests FROM mutants WHERE run_id = ? AND ${LENDABLE_SURVIVOR}`,
       )
       .all(run.id) as Array<{
       covering_tests: string | null;

@@ -15,6 +15,7 @@
  *    (`v3ItestFailures`), so K can never become an always-skipped leg.
  */
 
+import { createHash } from "node:crypto"; // PR-537: SR's source pin (no IO)
 import { V3_SERVE_SAFE_REFUSALS } from "../src/al-runner-server"; // R804: the one commit-refusal regex (a constant; no IO at import)
 
 export const V3_K_LEG = "K";
@@ -244,9 +245,9 @@ export function o1CdoApps(
  * the fresh daemon included). A writer value still fails, and a pin naming a writer value is refused.
  * PR-233 (pre-commitment master d46eaa1ee): `partnerLogin` is the CDO set's only (absent: the own set, judged as before).
  * With `pinned` (a pin's `o1.partnerLoginRefusal.text`), exactly `O1_PARTNER_LOGIN_TESTS` must be refused with exactly that
- * text in every W and C entry; a pass or any other answer there is a gate-fail. Without it, those tests refused with exactly
- * `O1_PARTNER_LOGIN_TEXT` make the set `held` (a known coverage loss waiting for a pre-committed pin), never a pass; any
- * other deviation is a gate-fail as before.
+ * text in every W and C entry; a pass or any other answer there is a gate-fail. Without it (PR-477, R1149: #8239 is fixed
+ * on current), those tests are judged like every other W or C test: anything but a pass (or the commit refusal) is a
+ * gate-fail. There is no held path for the partner-login text.
  */
 export function judgeOrderProbe(
   requests: readonly O1Request[],
@@ -257,7 +258,6 @@ export function judgeOrderProbe(
 ): { readonly outcome: "pass" | "held" | "gate-fail"; readonly lines: string[] } {
   const bad: string[] = [];
   const held: string[] = [];
-  const partnerHeld: string[] = [];
   /** PR-233: one of the 4 row-insert tests in the CDO set; returns true when it judged the row (else: judge as before). */
   const partnerRow = (
     at: string,
@@ -271,10 +271,6 @@ export function judgeOrderProbe(
         bad.push(
           `${at}: ${t} is ${l.status} (${l.message ?? ""}), pre-committed refused by the pin's partner-login text (PR-233, #8239)`,
         );
-      return true;
-    }
-    if (refused && l.message === O1_PARTNER_LOGIN_TEXT) {
-      partnerHeld.push(`${at}: ${t}`);
       return true;
     }
     return false;
@@ -357,18 +353,7 @@ export function judgeOrderProbe(
       }
     }
   }
-  // PR-233 (build review MED): held only for the WHOLE measured pattern, every row insert of every W and C entry refused;
-  // a part of it (an unstable or narrowed refusal) is a gate-fail, so a pin is never pre-committed for a pattern that moved.
-  const partnerAll = O1_PLAN.flat().filter((k) => k !== "R").length * 2;
-  if (partnerHeld.length > 0 && partnerHeld.length !== partnerAll)
-    bad.push(
-      `${partnerHeld.length} of the ${partnerAll} row-insert tests refused after the partner login, pre-committed all or none (PR-233; first: ${partnerHeld[0]})`,
-    );
   if (bad.length > 0) return { outcome: "gate-fail", lines: bad };
-  if (partnerHeld.length > 0)
-    held.push(
-      `held for PR-233's O1 pin: ${partnerHeld.length} row-insert tests refused after the partner login (al-runner f9116dc96, a known coverage loss on #8239; first: ${partnerHeld[0]}); re-pre-commit this build's pin with o1.partnerLoginRefusal`,
-    );
   return held.length > 0 ? { outcome: "held", lines: held } : { outcome: "pass", lines: [] };
 }
 
@@ -476,6 +461,14 @@ const UNKNOWN_ENTRIES_FIELD = 'the request was refused: "unknown field `entries`
 
 /** R761: S1's project under serve-entries (`legS1E`); serve by construction, whatever the run's transport. */
 export const V3_S1E_LEG = "S1E";
+
+/**
+ * PR-679 (R1327 step 2): S1E's session again with the group echoes dropped (condition 1 forced through the backend's
+ * `echoDropRecord` seam, so every candidate measures it), judged against S1E's report and counters from the same run
+ * (pre-commitment: docs/superpowers/specs/2026-12-05-pr679-echo-drop.md). In `V3_GATE_LEGS`: only a pass writes the
+ * record's `echoDropFacts`, without which no session drops an echo.
+ */
+export const V3_ED_LEG = "ED";
 
 /**
  * R948: S1E with the baseline through one serve daemon (`daemonBaseline`) and the memory guard on at
@@ -748,6 +741,181 @@ export function judgeRecheckLeg(
     fails.push("RC: caveat isolated-recheck-kills is absent with the Sevens mutant recovered");
   if (keptB.length > 0 && !has("withheld-kills"))
     fails.push("RC: caveat withheld-kills is absent with the SevensB mutant withheld");
+  return fails;
+}
+
+/**
+ * PR-537, leg SR (R1269 (b)): the shaped-survivor recheck under isolation `auto`, on an invented Initialize pair the leg
+ * WRITES into its own scratch folder (`SR_FILES`; no `fixtures/` project, so no symbol tar). Pre-commitment:
+ * `docs/superpowers/specs/2026-11-29-pr537-shaped-survivor-recheck.md`, amendment 1. Not in `V3_GATE_LEGS` (a build
+ * gated before this leg stays gated), as RC and TC are not. The generated sources are pinned by sha256
+ * (`SR_SOURCES_SHA256`): a silent edit to them fails the leg by name, never passes.
+ */
+export const V3_SR_LEG = "SR";
+export const SR_IDS = { selectorId: 76249, controlId: 76248, tableId: 76247 } as const;
+export const SR_KILLER = "B_ValueIsRight";
+export const SR_SHAPED_CODEUNIT = "Shaped Pair Tests";
+export const SR_MUTANTS = 4;
+
+/** The invented pair, by path under the leg's scratch folder: the target project and its tests project. */
+export const SR_FILES: Readonly<Record<string, string>> = {
+  "target/app.json": `${JSON.stringify(
+    {
+      id: "7d4a1c58-2b6e-4f39-8e15-3a9c0b7d6e21",
+      name: "LethAL Shaped Target",
+      publisher: "LethAL",
+      version: "1.0.0.0",
+      platform: "28.0.0.0",
+      runtime: "17.0",
+      idRanges: [{ from: 76200, to: 76249 }],
+      features: ["NoImplicitWith"],
+    },
+    null,
+    2,
+  )}\n`,
+  "target/src/ShapedCalc.Codeunit.al": `// PR-537 (leg SR, R1269): the code under test of the invented Initialize pair (PR-534's, renamed). Only test B
+// checks what Compute returns; test A only calls the setup that computes it. Invented.
+codeunit 76200 "Shaped Calc"
+{
+    procedure Compute(): Integer
+    var
+        Base: Integer;
+    begin
+        Base := 6;
+        exit(Base * 7);
+    end;
+}
+`,
+  "tests/app.json": `${JSON.stringify(
+    {
+      id: "2e8b5f17-9c3a-4d60-a1b7-4c6e8d2f0a39",
+      name: "LethAL Shaped Tests",
+      publisher: "LethAL",
+      version: "1.0.0.0",
+      platform: "28.0.0.0",
+      runtime: "17.0",
+      idRanges: [{ from: 76250, to: 76299 }],
+      dependencies: [
+        {
+          id: "7d4a1c58-2b6e-4f39-8e15-3a9c0b7d6e21",
+          name: "LethAL Shaped Target",
+          publisher: "LethAL",
+          version: "1.0.0.0",
+        },
+      ],
+      features: ["NoImplicitWith"],
+    },
+    null,
+    2,
+  )}\n`,
+  "tests/src/ShapedPairTests.Codeunit.al": `// PR-537 (leg SR, R1269): Microsoft's common Initialize guard. Run whole (v3 \`test\`), only the first test executes
+// the setup; one method at a time (BC's path, v3 \`method\`), every test does. So a mutant of Compute survives under
+// \`test\` and is killed by B_ValueIsRight under \`method\`. Invented.
+codeunit 76250 "Shaped Pair Tests"
+{
+    Subtype = Test;
+    TestPermissions = Disabled;
+
+    var
+        Calc: Codeunit "Shaped Calc";
+        IsInitialized: Boolean;
+        Expected: Integer;
+
+    local procedure Initialize()
+    begin
+        if IsInitialized then
+            exit;
+        Expected := Calc.Compute();
+        IsInitialized := true;
+    end;
+
+    [Test]
+    procedure A_SetupRuns()
+    begin
+        Initialize();
+    end;
+
+    [Test]
+    procedure B_ValueIsRight()
+    begin
+        Initialize();
+        if Expected <> 42 then
+            Error('Compute gave %1, not 42', Expected);
+    end;
+}
+`,
+};
+
+/** sha256 over the files in path order, each as `path NUL text NUL`. */
+export function srSourcesSha256(files: Readonly<Record<string, string>> = SR_FILES): string {
+  const h = createHash("sha256");
+  for (const p of Object.keys(files).sort()) h.update(`${p}\0${files[p] ?? ""}\0`);
+  return h.digest("hex");
+}
+/** Pre-committed (amendment 1): the generated sources' sha256. */
+export const SR_SOURCES_SHA256 = "00ae3820a16d5c270badda46409c8d0912835bc7c002df19912b960fe3176f2d";
+
+/** The report fields SR's judge reads. */
+export interface SrReport {
+  readonly mutants: readonly {
+    readonly mutantCode: string;
+    readonly verdict: string;
+    readonly killingTest?: string;
+    readonly killReproduced?: boolean;
+    readonly shapedRecheck?: { readonly shapedCodeunits: readonly string[] };
+  }[];
+  readonly shapedRecheck?: {
+    readonly targets: number;
+    readonly killed: number;
+    readonly baselineTests: number;
+    readonly skipped?: string;
+  };
+  readonly validity: { readonly caveats: readonly string[] };
+}
+
+/**
+ * SR's pre-committed table (amendment 1). Returns every failure, each starting `SR:`. Pure, so it is red-checked offline:
+ *  - the generated sources' sha256 is `SR_SOURCES_SHA256`;
+ *  - exactly `SR_MUTANTS` mutants, each `killed` by `SR_KILLER`, reproduced, with `shapedRecheck` naming exactly
+ *    `SR_SHAPED_CODEUNIT` (the main pass under `auto` left each `survived`; the recheck killed it);
+ *  - `shapedRecheck`: targets 4, killed 4, the nested baseline 2 tests, not skipped; the caveat `shaped-recheck-kills`.
+ */
+export function judgeShapedLeg(r: SrReport, sourcesSha256: string): readonly string[] {
+  const fails: string[] = [];
+  if (sourcesSha256 !== SR_SOURCES_SHA256)
+    fails.push(
+      `SR: the generated sources' sha256 is ${sourcesSha256}, pre-committed ${SR_SOURCES_SHA256} (an edit to SR_FILES needs a new pre-commitment)`,
+    );
+  if (r.mutants.length !== SR_MUTANTS)
+    fails.push(`SR: ${r.mutants.length} mutant(s), pre-committed ${SR_MUTANTS}`);
+  for (const m of r.mutants) {
+    const marked =
+      m.shapedRecheck !== undefined &&
+      m.shapedRecheck.shapedCodeunits.length === 1 &&
+      m.shapedRecheck.shapedCodeunits[0] === SR_SHAPED_CODEUNIT;
+    if (
+      m.verdict !== "killed" ||
+      m.killingTest !== SR_KILLER ||
+      m.killReproduced !== true ||
+      !marked
+    )
+      fails.push(
+        `SR: ${m.mutantCode} is ${m.verdict} by ${m.killingTest ?? "no test"} (reproduced ${String(m.killReproduced)}, shapedRecheck ${JSON.stringify(m.shapedRecheck?.shapedCodeunits ?? null)}), pre-committed killed by ${SR_KILLER}, reproduced, shapedRecheck [${SR_SHAPED_CODEUNIT}]`,
+      );
+  }
+  const s = r.shapedRecheck;
+  if (
+    s === undefined ||
+    s.targets !== SR_MUTANTS ||
+    s.killed !== SR_MUTANTS ||
+    s.baselineTests !== 2 ||
+    s.skipped !== undefined
+  )
+    fails.push(
+      `SR: shapedRecheck is ${JSON.stringify(s ?? null)}, pre-committed targets ${SR_MUTANTS}, killed ${SR_MUTANTS}, baselineTests 2, not skipped`,
+    );
+  if (!r.validity.caveats.includes("shaped-recheck-kills"))
+    fails.push("SR: the caveat shaped-recheck-kills is missing");
   return fails;
 }
 
@@ -1033,6 +1201,7 @@ export function v3DefaultLegs(o: { readonly cdo: boolean; readonly tables: boole
     "C",
     "S1",
     V3_S1E_LEG,
+    V3_ED_LEG, // PR-679: after S1E, whose report and counters it is judged against
     V3_DB_LEG, // R948: not in V3_GATE_LEGS, as ISO is not
     V3_DBI_LEG, // R948: the per-test path, likewise
     V3_DBM_LEG, // PR-114a: the daemon baseline over several codeunits; likewise
@@ -1054,6 +1223,7 @@ export function v3DefaultLegs(o: { readonly cdo: boolean; readonly tables: boole
     "WRE",
     V3_RC_LEG, // PR-144: the withheld-kill recheck; not in V3_GATE_LEGS, as ISO and DB are not
     V3_TC_LEG, // PR-347: the refused-cut tail, off / default / alone; not in V3_GATE_LEGS, as RC is not
+    V3_SR_LEG, // PR-537: the shaped-survivor recheck under `auto`; not in V3_GATE_LEGS, as RC is not
     V3_K_LEG,
     ...(o.cdo ? ["D1", "D1c"] : []),
     ...(o.tables ? ["T"] : []),

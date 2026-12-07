@@ -497,6 +497,18 @@ describe("PR-256 rule 3: strict recognition (each condition alone)", () => {
     expect(got({ rows: [row("A", "pass"), skipRow("B", "A")] })).toEqual([[], []]);
     expect(got({ rows: [row("A", "error", TIMEOUT_1S), skipRow("B", "A")] })).toEqual([[], []]);
   });
+  test("PR-635: a trigger that was a raw fail (ranAfterRefused, now a withheld kill) is skipped, never counted", () => {
+    const rewritten = {
+      ...row(
+        "A",
+        "error",
+        "NotRun: out-of-scope: ran after refused test Z (r); this failure is not trusted: x",
+        true,
+      ),
+      ranAfterRefused: "ran after refused test Z (r)",
+    };
+    expect(got({ rows: [rewritten, skipRow("B", "A")] })).toEqual([[1], []]);
+  });
   test("another text: not a skip", () => {
     expect(
       got({
@@ -538,11 +550,32 @@ describe("PR-256 rule 7: the key, the fact, the fingerprint, the lending build",
       );
   });
 
-  test("no shipped gate record carries the `stop-groups` fact yet; only a record reading it `matches` allows the flag", () => {
-    expect(gatedBuilds().length).toBeGreaterThan(0);
-    for (const g of gatedBuilds()) expect(stopGroupsFor(g)).toBe(false);
+  // PR-594 (owner's design rule, 2026-12-02): the pin is the RULE, not a list of builds. A build may use the flag
+  // exactly when its own gate record reads `stop-groups: matches`; the record is the deliberate step, since the
+  // update gate writes it only after leg C measured the fact. The list this replaced (fix-stopgroups-pin, PR-542,
+  // PR-571) was a weaker second copy of the records, and it refused every new edge's ledger row (R1208).
+  test("a shipped gate record allows the flag exactly when it reads `matches`", () => {
+    const builds = gatedBuilds();
+    const reads = (g: (typeof builds)[number]) => g.batchFacts?.["stop-groups"];
+    // Both directions are populated by the shipped records, so neither can pass empty-vs-empty.
+    expect(builds.filter((g) => reads(g) === "matches").length).toBeGreaterThan(0);
+    expect(
+      builds.filter((g) => reads(g) !== undefined && reads(g) !== "matches").length,
+    ).toBeGreaterThan(0);
+    expect(builds.filter((g) => reads(g) === undefined).length).toBeGreaterThan(0);
+    for (const g of builds)
+      expect([g.id, stopGroupsFor(g)]).toEqual([g.id, reads(g) === "matches"]);
+  });
+
+  test("no gate record, or one without the fact: the flag is not allowed", () => {
     expect(stopGroupsFor(undefined)).toBe(false);
-    expect(stopGroupsFor({ batchFacts: { "stop-groups": "diverged" } })).toBe(false);
+    expect(stopGroupsFor({})).toBe(false);
+    expect(stopGroupsFor({ batchFacts: {} })).toBe(false);
+  });
+
+  test("a gate record that reads anything but `matches`: the flag is not allowed", () => {
+    for (const v of ["diverged", "gone", "", "Matches", "matches "])
+      expect([v, stopGroupsFor({ batchFacts: { "stop-groups": v } })]).toEqual([v, false]);
     expect(stopGroupsFor({ batchFacts: { "stop-groups": "matches" } })).toBe(true);
   });
 

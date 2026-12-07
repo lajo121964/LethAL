@@ -74,6 +74,7 @@
               "stop-hung-sessions",
               "stop-answer-400",
               "resumed",
+              "resume-baseline-drift",
               "untargeted-triggers",
               "attribution-unplaceable",
               "platform-artifact-kills",
@@ -86,6 +87,8 @@
               "tests-compiled-out",
               "test-symbols-unverified",
               "project-symlink-skipped",
+              "run-timings-void",
+              "run-froze",
               "baseline-test-stopped",
               "al-runner-v3-serve-default-fallback",
               "al-runner-v3-serve-default-fallback-warmup",
@@ -94,8 +97,18 @@
               "nondebuggable-no-coverage",
               "withheld-kills",
               "isolated-recheck-kills",
+              "recheck-budget-exhausted",
+              "shaped-recheck-kills",
+              "alone-recheck-verdicts",
               "workdate-changed",
-              "survivors-beside-unrun-tests"
+              "survivors-beside-unrun-tests",
+              "resumed-across-restart",
+              "kill-ledger-off",
+              "client-no-coverage",
+              "client-mode-risks",
+              "client-suite-restore-failed",
+              "prune-audit-mismatch",
+              "bc-reach-prune-sampled"
             ]
           }
         },
@@ -414,7 +427,8 @@
         "procedure",
         "line",
         "fenced",
-        "al-runner"
+        "al-runner",
+        "client-fenced"
       ]
     },
     "coverageOffFiles": {
@@ -577,7 +591,11 @@
               "confirm-stopped",
               "test-discovery-failed",
               "workdate-changed",
-              "left-out-test-reach"
+              "left-out-test-reach",
+              "client-kill-unreached",
+              "client-activation-unknown",
+              "client-run-failed",
+              "prune-unchecked"
             ]
           },
           "withheldKill": {
@@ -614,6 +632,36 @@
               }
             }
           },
+          "shapedRecheck": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "shapedCodeunits"
+            ],
+            "properties": {
+              "shapedCodeunits": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "aloneRecheck": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "tests"
+            ],
+            "properties": {
+              "tests": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "platformKillMechanism": {
             "type": "string"
           },
@@ -622,6 +670,109 @@
           },
           "durationMs": {
             "type": "number"
+          },
+          "costMs": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "covering",
+              "warmReplay",
+              "reproduce",
+              "confirm",
+              "prefetch"
+            ],
+            "properties": {
+              "covering": {
+                "type": "number"
+              },
+              "warmReplay": {
+                "type": "number"
+              },
+              "reproduce": {
+                "type": "number"
+              },
+              "confirm": {
+                "type": "number"
+              },
+              "prefetch": {
+                "type": "number"
+              }
+            }
+          },
+          "prune": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "stopped"
+            ],
+            "properties": {
+              "decision": {
+                "type": "string",
+                "enum": [
+                  "E0",
+                  "SUFFIX-C"
+                ]
+              },
+              "stopped": {
+                "type": "boolean"
+              },
+              "rewalked": {
+                "const": true
+              },
+              "prunedTests": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "prunedMs": {
+                "type": "number"
+              },
+              "notStopped": {
+                "type": "string"
+              },
+              "audit": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "result"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "walk",
+                      "batch-end"
+                    ]
+                  },
+                  "result": {
+                    "type": "string",
+                    "enum": [
+                      "match",
+                      "mismatch",
+                      "inconclusive"
+                    ]
+                  },
+                  "check": {
+                    "type": "string",
+                    "enum": [
+                      "dropped-failed",
+                      "dropped-reached"
+                    ]
+                  },
+                  "test": {
+                    "type": "string"
+                  },
+                  "unconfirmed": {
+                    "const": true
+                  },
+                  "cause": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
           },
           "procedureName": {
             "type": "string"
@@ -715,6 +866,9 @@
             "items": {
               "type": "string"
             }
+          },
+          "reachMeasuredInRun": {
+            "type": "number"
           },
           "carried": {
             "type": "boolean"
@@ -1059,6 +1213,249 @@
         }
       }
     },
+    "hybrid": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "inputPath",
+        "inputSha256",
+        "audit",
+        "seed",
+        "tests",
+        "decisions"
+      ],
+      "properties": {
+        "inputPath": {
+          "type": "string"
+        },
+        "inputSha256": {
+          "type": "string"
+        },
+        "audit": {
+          "type": "number"
+        },
+        "seed": {
+          "type": "string"
+        },
+        "configuration": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "key",
+            "bcPlatformBuild"
+          ],
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "bcPlatformBuild": {
+              "type": "string"
+            }
+          }
+        },
+        "tests": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "decisions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "batchIndex",
+              "key",
+              "mutantId",
+              "source",
+              "reason",
+              "cBc"
+            ],
+            "properties": {
+              "batchIndex": {
+                "type": "number"
+              },
+              "key": {
+                "type": "string"
+              },
+              "mutantId": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string",
+                "enum": [
+                  "bc",
+                  "bc-baseline",
+                  "v3-gated"
+                ]
+              },
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "v3-verdict",
+                  "v3-path",
+                  "bc-no-coverage",
+                  "v3-red-test",
+                  "v3-did-not-run",
+                  "unconfirmable-kill",
+                  "kill-mechanism",
+                  "trusted"
+                ]
+              },
+              "cBc": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              },
+              "audited": {
+                "const": true
+              },
+              "v3OnlyKill": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "test",
+                  "resolved"
+                ],
+                "properties": {
+                  "test": {
+                    "type": "string"
+                  },
+                  "resolved": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "flaggedCovering": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      }
+    },
+    "bcReachPrune": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "qualification",
+        "counts",
+        "prunedMs",
+        "e0UnattestedByBatch",
+        "audits"
+      ],
+      "properties": {
+        "qualification": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "batchIndex",
+              "file",
+              "act"
+            ],
+            "properties": {
+              "batchIndex": {
+                "type": "number"
+              },
+              "file": {
+                "type": "string"
+              },
+              "act": {
+                "type": "boolean"
+              },
+              "netMs": {
+                "type": "number"
+              },
+              "why": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "e0",
+            "suffixC",
+            "stopped",
+            "rewalked",
+            "notStoppedByCheck"
+          ],
+          "properties": {
+            "e0": {
+              "type": "number"
+            },
+            "suffixC": {
+              "type": "number"
+            },
+            "stopped": {
+              "type": "number"
+            },
+            "rewalked": {
+              "type": "number"
+            },
+            "notStoppedByCheck": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "number"
+              }
+            }
+          }
+        },
+        "prunedMs": {
+          "type": "number"
+        },
+        "e0UnattestedByBatch": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "audits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "walk",
+            "batchEnd",
+            "match",
+            "mismatch",
+            "unconfirmedMismatch",
+            "inconclusive"
+          ],
+          "properties": {
+            "walk": {
+              "type": "number"
+            },
+            "batchEnd": {
+              "type": "number"
+            },
+            "match": {
+              "type": "number"
+            },
+            "mismatch": {
+              "type": "number"
+            },
+            "unconfirmedMismatch": {
+              "type": "number"
+            },
+            "inconclusive": {
+              "type": "number"
+            }
+          }
+        },
+        "pruneUncheckedByFile": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          }
+        }
+      }
+    },
     "testsOnly": {
       "type": "array",
       "items": {
@@ -1258,6 +1655,12 @@
         "type": "string"
       }
     },
+    "baselinePassed": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "survivorsBesideUnrunTests": {
       "type": "object",
       "additionalProperties": false,
@@ -1416,8 +1819,20 @@
         },
         "skippedStranded": {
           "type": "number"
+        },
+        "bcBuild": {
+          "type": "string"
+        },
+        "controlVersion": {
+          "type": "string"
         }
       }
+    },
+    "bcBuild": {
+      "type": "string"
+    },
+    "controlVersion": {
+      "type": "string"
     },
     "timings": {
       "type": "object",
@@ -1473,6 +1888,46 @@
               "type": "number"
             }
           }
+        },
+        "costByRoleMs": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "covering",
+            "warmReplay",
+            "reproduce",
+            "confirm",
+            "prefetch",
+            "mutants",
+            "totalMs",
+            "perMutantMeanMs"
+          ],
+          "properties": {
+            "covering": {
+              "type": "number"
+            },
+            "warmReplay": {
+              "type": "number"
+            },
+            "reproduce": {
+              "type": "number"
+            },
+            "confirm": {
+              "type": "number"
+            },
+            "prefetch": {
+              "type": "number"
+            },
+            "mutants": {
+              "type": "number"
+            },
+            "totalMs": {
+              "type": "number"
+            },
+            "perMutantMeanMs": {
+              "type": "number"
+            }
+          }
         }
       }
     },
@@ -1493,6 +1948,24 @@
     },
     "sourceSha256": {
       "type": "string"
+    },
+    "testSourceSha256": {
+      "type": "string"
+    },
+    "testAlSetSha256": {
+      "type": "string"
+    },
+    "publishedTestAlSetSha256": {
+      "type": "string"
+    },
+    "v3Settings": {
+      "type": "object",
+      "additionalProperties": {
+        "type": [
+          "string",
+          "boolean"
+        ]
+      }
     },
     "dependencyReportSources": {
       "type": "array",
@@ -1621,6 +2094,142 @@
           }
         }
       }
+    },
+    "baselineWarmUps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "batchIndex",
+          "test",
+          "outcome",
+          "durationMs"
+        ],
+        "properties": {
+          "batchIndex": {
+            "type": "number"
+          },
+          "test": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "pass",
+              "fail",
+              "skip",
+              "timeout",
+              "deadline-exceeded",
+              "error"
+            ]
+          },
+          "durationMs": {
+            "type": "number"
+          },
+          "failureMessage": {
+            "type": "string"
+          },
+          "stopped": {
+            "const": true
+          },
+          "stoppedByUs": {
+            "const": true
+          }
+        }
+      }
+    },
+    "resumeBaselineDrift": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tests",
+        "mutants",
+        "coverageUnknown",
+        "unknownRuns",
+        "chainCut"
+      ],
+      "properties": {
+        "tests": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "batchIndex",
+              "test",
+              "now",
+              "earlier"
+            ],
+            "properties": {
+              "batchIndex": {
+                "type": "number"
+              },
+              "test": {
+                "type": "string"
+              },
+              "now": {
+                "type": "string",
+                "enum": [
+                  "green",
+                  "not-green"
+                ]
+              },
+              "earlier": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "runId",
+                    "grade"
+                  ],
+                  "properties": {
+                    "runId": {
+                      "type": "number"
+                    },
+                    "grade": {
+                      "type": "string",
+                      "enum": [
+                        "green",
+                        "not-green"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "mutants": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "coverageUnknown": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unknownRuns": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "chainCut": {
+          "type": "boolean"
+        }
+      }
+    },
+    "suspendLog": {
+      "type": "string",
+      "enum": [
+        "clean",
+        "void"
+      ]
     },
     "testSymbolsUnverifiedFiles": {
       "type": "array",
@@ -1903,6 +2512,44 @@
             }
           }
         },
+        "stoppedByTierSlowdown": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "median",
+            "rows",
+            "spanMs",
+            "psi",
+            "afterMutantId",
+            "afterSeq"
+          ],
+          "properties": {
+            "median": {
+              "type": "number"
+            },
+            "rows": {
+              "type": "number"
+            },
+            "spanMs": {
+              "type": "number"
+            },
+            "psi": {
+              "type": "number"
+            },
+            "afterMutantId": {
+              "type": "number"
+            },
+            "afterSeq": {
+              "type": "number"
+            },
+            "droppedSuspended": {
+              "type": "number"
+            },
+            "droppedSleepUnknown": {
+              "type": "number"
+            }
+          }
+        },
         "afterMainPass": {
           "const": true
         }
@@ -1949,6 +2596,55 @@
         },
         "detail": {
           "type": "string"
+        }
+      }
+    },
+    "tierSlowdownWouldStop": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "atMs",
+        "median",
+        "rows",
+        "spanMs",
+        "psi",
+        "load1",
+        "onsetMutantId",
+        "onsetSeq"
+      ],
+      "properties": {
+        "atMs": {
+          "type": "number"
+        },
+        "median": {
+          "type": "number"
+        },
+        "rows": {
+          "type": "number"
+        },
+        "spanMs": {
+          "type": "number"
+        },
+        "psi": {
+          "type": "number"
+        },
+        "load1": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "onsetMutantId": {
+          "type": "number"
+        },
+        "onsetSeq": {
+          "type": "number"
+        },
+        "droppedSuspended": {
+          "type": "number"
+        },
+        "droppedSleepUnknown": {
+          "type": "number"
         }
       }
     },
@@ -2027,6 +2723,56 @@
               }
             }
           }
+        }
+      }
+    },
+    "shapedRecheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "shapedCodeunits",
+        "unparsed",
+        "targets",
+        "killed",
+        "baselineTests",
+        "elapsedMs"
+      ],
+      "properties": {
+        "shapedCodeunits": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unparsed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "targets": {
+          "type": "number"
+        },
+        "killed": {
+          "type": "number"
+        },
+        "baselineTests": {
+          "type": "number"
+        },
+        "elapsedMs": {
+          "type": "number"
+        },
+        "skipped": {
+          "type": "string"
+        },
+        "onMethod": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "onMethodSurvivors": {
+          "type": "number"
         }
       }
     }

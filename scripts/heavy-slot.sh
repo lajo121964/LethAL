@@ -3,10 +3,12 @@
 #
 #   scripts/heavy-slot.sh [--wait] [--peak serve|baseline|gate|build|<GiB>] <baseapp|other> <cmd...>
 #
-# R952 (R953) `--peak`: the job's expected memory peak (serve 8, baseline 12, gate 2, build 3 GiB, or
+# R952 (R953) `--peak`: the job's expected memory peak (serve 7, baseline 12, gate 3, build 3.5 GiB, or
 # a number); none = the class default (other 8, baseapp 12). PR-179, from R992's measurement of 2,060
 # jobs: a build uses 2.2-3.0 GiB; a DO single `lethal run` on v3 declares at least 8 GiB, and a Base
-# Application Fixed Asset run at least 10 GiB (both went above lower declarations). It goes into the class file
+# Application Fixed Asset run at least 10 GiB (both went above lower declarations). PR-582 (owner's yes to PR-580;
+# data /coord/handoff/PR-580/result.md): serve 8 -> 7 (1,189 jobs declared 8: max 7.12 GiB, DO single runs up to 6.12),
+# build 3 -> 3.5 (cargo builds measured up to 3.18). It goes into the class file
 # ("<class> <pid> <peak>") and the guard admits the job only when the container's cgroup has room for
 # it: used + peak + reserve and the held slots' peaks + peak + reserve both fit under memory.max
 # (scripts/heavy-slot-class.ts, memoryVerdict). A memory refusal is a guard refusal like any other.
@@ -42,14 +44,28 @@
 # no later waiter and no plain caller is admitted before it: the held slots drain until it fits. A job
 # that can never fit (its peak plus the reserve over memory.max) is failed by the guard (exit 2), so
 # it never holds the head.
+# R1259 (PR-522): a starved head is still passed by a waiter that cannot delay it. First a dry guard (slot 0, no slot
+# taken), then the real try; the guard (LETHAL_HEAVY_PASS) admits it only when the memory used outside the held slots,
+# plus the passers' FULL declared peaks (slots whose class file is younger than the head's starvation), plus it, plus
+# the head's peak (read from the head's ticket, `<class> <peak>`), plus the reserve fit under memory.max. An empty
+# ticket (an older script's), no memory.max, or a held slot with no fresh RSS reading: nothing passes. A real try is
+# logged as `pass` or `pass-refuse`; a dry check logs nothing.
 #
-# Exit code: the command's; 75 when all slots are held, the guard refused or a waiter queues (retry
-# later); 2 for a bad class, a bad lock folder or a flock failure (retrying never helps).
+# PR-720 (heat rule): before any admission, `bun scripts/heat-rule.ts admit` waits until acpitz reads below 90 C three
+# times in a row, 10 s apart (the rule's figures live in heat-rule.ts only), logging each wait on stderr. A plain caller
+# still hot after its bounded wait exits 75 like any refusal; a --wait caller stays queued and tries again. No sensor,
+# or the check failing any other way: exit 2. A SIGTERM ends a heat wait at once. LETHAL_HEAT_WAIT_SKIP=1 skips the
+# wait under GitHub Actions only.
+#
+# Exit code: the command's; 75 when all slots are held, the guard refused, a waiter queues or the box stays hot (retry
+# later); 2 for a bad class, a bad lock folder, a flock failure or a failed heat check (retrying never helps).
 # Do NOT wrap corpus-snapshot.ts or v3-timing.ts in this: they take their own slot, so the job
-# would hold two (and they do not queue).
+# would hold two (and they do not queue). They also take it WITHOUT the heat wait (PR-720 does not reach them).
 # PR-73: a running job's declared peak can be LOWERED (never raised, never under its measured tree plus a
 # margin) by its holder: `bun scripts/heavy-slot-lower.ts <slot> <holder pid> <GiB>`. Never edit a lock file by hand.
 set -u
+# R1259: the pass request is this script's own, per try; an inherited one must never put a caller into pass mode.
+unset LETHAL_HEAVY_PASS
 wait=0
 if [ "${1:-}" = "--wait" ]; then
   wait=1
@@ -58,10 +74,10 @@ fi
 peak=""
 if [ "${1:-}" = "--peak" ]; then
   case "${2:-}" in
-  serve) peak=8 ;;
+  serve) peak=7 ;; # PR-582 (PR-580's data, owner's yes): was 8
   baseline) peak=12 ;;
-  gate) peak=2 ;;
-  build) peak=3 ;;
+  gate) peak=3 ;; # PR-426 (R992 revisit, PR-424): v3 gates measured up to 3.06 GiB; was 2
+  build) peak=3.5 ;; # PR-582 (PR-580's data, owner's yes): cargo builds measured up to 3.18 GiB; was 3
   *)
     # a zero peak passes here and is refused by the guard (exit 2, the command never runs)
     if [[ "${2:-}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
@@ -107,11 +123,14 @@ job_slot=""
 job_cmd=""
 sampler=""
 peakfile=""
+heat_pid=""
 cleanup() {
   local rc=$?
   # Only this shell: a forked copy of it (the sampler's, signalled before it becomes bun) must neither
   # write a line nor remove this job's class file and ticket.
   [ "$BASHPID" = "$$" ] || return 0
+  # PR-720: a heat wait this shell was stopped in ends with it.
+  [ -n "$heat_pid" ] && kill "$heat_pid" 2>/dev/null
   if [ -n "$job_started" ]; then
     # SIGKILL, never SIGTERM: a SIGTERM that reaches bun while it starts can be lost (the sampler, which
     # ends only when this shell does, and this shell, waiting for it, would wait for each other). It
@@ -177,6 +196,7 @@ try_once() {
     # see the other's class file before it carries ` small`, and both be admitted past the limit.
     flock "$dir/heavy-guard.lock" "${BUN:-bun}" "$(dirname "$0")/heavy-slot-guard.ts" "$dir" "$n" "$cls" "$peak"
     g=$?
+    unset LETHAL_HEAVY_PASS # R1259: for the guard only, never the job's
     if [ "$g" -eq 0 ]; then
       [ -n "$ticket" ] && rm -f "$qdir/$ticket" "$qdir/$ticket.refused"
       ticket=""
@@ -203,7 +223,31 @@ try_once() {
   return 75
 }
 
+# PR-720: the heat rule. Returns 0 (cool) or 75 (still hot after its bounded wait); anything else (no sensor, a bad
+# setting, a crash) exits 2, never a code a caller would read as the command's own or as "retry". It runs in the
+# background and is waited on, so a SIGTERM to this shell ends a heat wait at once (bash runs a trap only after a
+# FOREGROUND child exits) and `cleanup` stops the check.
+heat_admit() {
+  "${BUN:-bun}" "$(dirname "$0")/heat-rule.ts" admit &
+  heat_pid=$!
+  wait "$heat_pid"
+  local h=$?
+  heat_pid=""
+  [ "$h" -eq 0 ] && return 0
+  [ "$h" -eq 75 ] && return 75
+  [ "$h" -eq 2 ] || echo "heavy-slot: the heat check failed (exit $h); not admitting (PR-720)" >&2
+  exit 2
+}
+
+# PR-720: the heat rule, then the slot. 75: still hot (not a refusal: a --wait ticket is not marked refused).
+heat_then_try() {
+  heat_admit || return 75
+  try_once "$@"
+}
+
 if [ "$wait" -eq 0 ]; then
+  # Heat first, then the queue check: a ticket taken while this caller waited on heat is not overtaken.
+  heat_admit || exit 75
   if [ -n "$(head_ticket)" ]; then
     echo "heavy-slot: a --wait job queues for a slot ($qdir); not overtaking it" >&2
     exit 75
@@ -224,17 +268,41 @@ seq=$(cat "$dir/heavy-queue.seq" 2>/dev/null)
 seq=$((${seq:-0} + 1))
 echo "$seq" >"$dir/heavy-queue.seq"
 ticket="$(printf '%012d' "$seq").$$"
-: >"$qdir/$ticket"
+# R1259: the ticket names this job's class and peak, so a waiter behind it can tell whether passing it would delay it.
+# An older script writes an empty ticket: its peak is unknown, and nothing passes it.
+printf '%s %s\n' "$cls" "$peak" >"$qdir/$ticket"
 exec 8>&-
 echo "heavy-slot: queued as ticket $seq ($qdir)" >&2
+# R1211 (PR-425): the queue event, in the guard's events ledger (heavy-slot-class.ts EVENTS_LEDGER, the same columns; a
+# queue event has no readings). Admission-neutral: a failed write is ignored.
+{ printf '%s\tqueue\tticket %s\t%s\t%s\t%s\t-\t-\t-\t-\t-\n' "$(date -u +%FT%T.%3NZ)" "$seq" "$cls" "$peak" "$$" \
+  >>"$dir/heavy-events.tsv"; } 2>/dev/null || true
 while :; do
   h="$(head_ticket)"
   # A refused waiter retries out of turn, except past a STARVED head (R991): that head waits for the held
   # slots to drain, and a refused small job admitted by the R992 allowance would keep them from draining.
   if [ "$h" = "$ticket" ] || { [ -e "$qdir/$ticket.refused" ] && ! [ -e "$qdir/$h.refused" ]; }; then
-    try_once "$@"
+    heat_then_try "$@"
     # R991: the marker keeps the FIRST refusal's time (its age is how long this ticket was passed over).
     [ $? -eq 76 ] && { [ -e "$qdir/$ticket.refused" ] || : >"$qdir/$ticket.refused"; }
+  elif [ -n "$h" ] && [ -e "$qdir/$h.refused" ]; then
+    # R1259 (PR-522): a STARVED head. Try only to pass it without delaying it: the guard admits this job only when the
+    # passers still held, plus this job, plus the head, plus the reserve fit under memory.max. A refusal here marks
+    # nothing, so it starts no starvation clock of this ticket's own.
+    hp="$(awk 'NR == 1 { print $2 }' "$qdir/$h" 2>/dev/null)"
+    [ -n "$hp" ] || hp=-
+    since=$(($(stat -c %Y "$qdir/$h.refused" 2>/dev/null || echo 0) + starve))
+    export LETHAL_HEAVY_PASS="$((10#${h%%.*})) $hp $since"
+    # Dry first (slot 0: no slot taken, so a refused attempt never counts against the head), then the real try.
+    flock "$dir/heavy-guard.lock" "${BUN:-bun}" "$(dirname "$0")/heavy-slot-guard.ts" "$dir" 0 "$cls" "$peak" 2>/dev/null
+    d=$?
+    case "$d" in
+    0) heat_then_try "$@" ;;
+    75) ;; # it would delay the head (or memory refuses): wait, silently
+    2) echo "heavy-slot: this job can never fit (the guard's dry check)" >&2; exit 2 ;;
+    *) echo "heavy-slot: the guard's dry pass check failed (exit $d); not passing" >&2 ;;
+    esac
+    unset LETHAL_HEAVY_PASS
   fi
   sleep "$poll"
 done

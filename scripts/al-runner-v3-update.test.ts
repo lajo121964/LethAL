@@ -1,5 +1,5 @@
 // R586 T19 (plan r2 §12, r3 F6, r4 I-3): the v3 update gate with fakes, every outcome both ways.
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
@@ -15,32 +15,46 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import path, { dirname, join } from "node:path";
+import path, { dirname, join, relative, resolve } from "node:path";
 import { V3_GATE_LEGS } from "../packages/runner/itest/al-runner-v3-gate";
+import { assemblyFingerprint } from "../packages/runner/src/al-runner-v3-assembly-fingerprint";
 import { V3_CAPABILITY_FACTS } from "../packages/runner/src/al-runner-v3-contract";
-import { checkGated, parseGated } from "../packages/runner/src/al-runner-v3-pin";
+import { type GatedBuild, checkGated, parseGated } from "../packages/runner/src/al-runner-v3-pin";
 import {
   type GatedBuildEntry,
+  PRIVATE_PIN_DELTAS,
+  type PrivatePinDelta,
   type V3BuildPin,
   V3_BUILD_PINS,
   handV3Pin,
   v3ReadingsDigest,
 } from "../packages/runner/src/al-runner-v3-pins";
+import type { SleepVerdict } from "../packages/runner/src/sleep-log";
 import {
   type CommitOrder,
+  ECHO_MODE_CONFIG_FILE,
+  ECHO_MODE_TIMEOUT_S,
+  EM_CODE_EXEMPT,
+  EM_CODE_FILES,
+  EM_CODE_UNWALKED,
   GATED_BUILDS_FILE,
   GATE_STEPS,
   GATE_WORKTREE,
+  GatedBuildsReaderTestsError,
   HEAVY_JOB,
   type Outcome,
   type PublishResult,
   ROOT,
+  ReaderTestsRedError,
   type UpdateDeps,
   type UpdateHandlers,
   V3_CDO_DEFAULT,
+  V3_GATE_INPUT_FILES,
   argv0FromCmdline,
+  assemblyDirsSha,
   batchingRecordLine,
   candidates,
+  carryEchoMode,
   checkPrivateRoot,
   copyCacheTree,
   countHeavyJobs,
@@ -48,10 +62,16 @@ import {
   dispatchUpdate,
   edgeOnce,
   edgeRejudge,
+  emCodeSha,
+  emFinalSuffix,
+  emNotMeasuredOf,
   expectedSha,
+  gateInputsMovedIn,
   gateOne,
   isUnderRoot,
+  legEchoMode,
   mainOnce,
+  mergeEchoDropFacts,
   movesUnder,
   parseGateLegs,
   parseUpdateArgs,
@@ -63,11 +83,15 @@ import {
   publishToMaster,
   readReceipt,
   realDeps,
+  receiptEchoDropFacts,
   refreshRows,
+  resetEmNotMeasured,
   runToLog,
+  staleCause,
   updateExitCode,
   updateOnce,
 } from "./al-runner-v3-update";
+import { sweepReportLines } from "./family-sweep";
 
 // R416's pattern: the update gate's install flow is Linux-only (a symlink for `current`, moved by
 // rename; /proc for "in use"; /work/tools), so its T19 and edge-path tests run on Linux only (the
@@ -78,6 +102,13 @@ const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 const GATED_COMMIT = "abcdef1234567abcdef1234567abcdef12345678";
 const FIXED_COMMIT = "fedcba7654321fedcba7654321fedcba76543210";
 const REGATE_COMMIT = "1234567abcdef1234567abcdef1234567abcdef1";
+
+/**
+ * R1243 (PR-506): the pid a fake OTHER holder of the gate lock carries. `takeGateLock` treats a holder whose pid is
+ * `process.pid` as this process's own lock, never a live other update, so a fixed 4242 read "pass" on a CI worker whose
+ * real pid was 4242 (four skip-path tests on one attempt). Read at call time, never equal to this process's pid.
+ */
+const otherPid = (): number => (process.pid === 4242 ? 4243 : 4242);
 
 let root = "";
 afterEach(async () => {
@@ -120,7 +151,8 @@ function fake(o: {
   order?: CommitOrder;
   orderThrows?: boolean;
   noPinFromAt?: string[];
-  pinsMovedAt?: string[];
+  /** R1258: per LethAL commit, the gate-input files that differ from HEAD (absent: none moved). */
+  inputsMovedAt?: Readonly<Record<string, readonly string[]>>;
   pinDigest?: string;
   listed?: readonly GatedBuildEntry[];
   publish?: (e: readonly GatedBuildEntry[]) => Promise<PublishResult>;
@@ -138,6 +170,7 @@ function fake(o: {
   /** PR-117: the receipt's leg C capability readings and whether DBM batched (the update script reads both with `legs.DBM`). */
   batchFacts?: Record<string, string>;
   dbmBatched?: boolean;
+  edMeasured?: boolean;
   heavy?: number;
   free?: number;
   /** R952: the memory rule's answer for the gate; "no-limit" answers undefined (no cgroup limit). Absent: no such dep. */
@@ -166,6 +199,8 @@ function fake(o: {
   seq?: Outcome[];
   /** R777: the receipt names the sha256 of the binary actually gated. */
   realSha?: boolean;
+  /** PR-584: the suspend log's verdict for the gate run ("throw": a malformed log). Absent: no such dep. */
+  sleep?: SleepVerdict | "throw";
 }) {
   let lastTag = "";
   const seen = {
@@ -236,6 +271,7 @@ function fake(o: {
           ...(o.warnFacts !== undefined ? { warnFacts: o.warnFacts } : {}),
           ...(o.batchFacts !== undefined ? { batchFacts: o.batchFacts } : {}),
           ...(o.dbmBatched === true ? { dbmBatched: true } : {}),
+          ...(o.edMeasured === true ? { edMeasured: true } : {}),
           ...(o.pinApplied !== undefined
             ? { pinApplied: o.pinApplied, pinDigest: o.pinDigest ?? digestOfPin(o.pinApplied) }
             : {}),
@@ -244,7 +280,7 @@ function fake(o: {
       if (o.throwText !== undefined) throw new Error(o.throwText);
     },
     pinFromAt: async (c) => !(o.noPinFromAt ?? []).includes(c),
-    pinsMovedSince: async (c) => (o.pinsMovedAt ?? []).includes(c),
+    gateInputsMovedSince: async (c) => o.inputsMovedAt?.[c] ?? [],
     commitOrder: async () => {
       if (o.orderThrows === true) throw new Error("compare failed");
       return o.order ?? "ahead";
@@ -267,6 +303,14 @@ function fake(o: {
     legsAt: async (c) => o.legsByCommit?.[c] ?? V3_GATE_LEGS,
     selfCommit: async () => o.self ?? FIXED_COMMIT,
     isAncestor: async (a, b) => o.ancestor?.(a, b) ?? b === "origin/master",
+    ...(o.sleep !== undefined
+      ? {
+          sleepVerdict: () => {
+            if (o.sleep === "throw") throw new Error("sleep log line 2: unknown shape");
+            return o.sleep;
+          },
+        }
+      : {}),
   };
   return { deps, seen };
 }
@@ -499,6 +543,64 @@ linuxOnly("T19: the v3 update gate", () => {
       expect("batchFacts" in g).toBe(false);
     });
 
+    // PR-676. Red: inherit the old .gated's sidecarFacts or sidecarPolicySha, or run leg SC on a current with no sidecar.
+    test("PR-676: a --regate of a current with no sidecar records leg SC unmeasurable, never the old reading", async () => {
+      await setup();
+      const gatedFile = join(await current(), ".gated");
+      const old = JSON.parse(await readFile(gatedFile, "utf8"));
+      await writeFile(
+        gatedFile,
+        JSON.stringify({
+          ...old,
+          sidecarFacts: { "entry-no-cross-sidecar-static": "matches" },
+          sidecarPolicySha: "a".repeat(40),
+        }),
+      );
+      const { deps, seen } = fake({ outcome: "pass", receiptSha: sha("alpha2") });
+      deps.versionOf = async () => "alrunner 3.0.0-alpha.2 (91253f2d6)";
+      let calls = 0;
+      const withSc = {
+        ...deps,
+        sidecarFact: async () => {
+          calls++;
+          return { verdict: "matches", measured: "" };
+        },
+      };
+      expect(await updateOnce(withSc, { regateAt: REGATE_COMMIT })).toEqual(["pass"]);
+      const g = JSON.parse(await readFile(gatedFile, "utf8"));
+      expect(g.sidecarFacts).toEqual({ "entry-no-cross-sidecar-static": "unmeasurable" });
+      expect("sidecarPolicySha" in g).toBe(false);
+      expect(calls).toBe(0);
+      expect(seen.logs.join("\n")).toContain(
+        "leg SC unmeasurable: no .NET sidecar (no sidecar was recorded)",
+      );
+    });
+
+    // Review nit: leg SC ran before the re-gate built `current` a sidecar, so it read "no sidecar" every time.
+    // Red: run legSidecar before `sidecarFields` (calls stays 0).
+    test("PR-676: a --regate that builds current a sidecar runs leg SC on current WITH it", async () => {
+      await setup();
+      const { deps } = fake({ outcome: "pass", receiptSha: sha("alpha2") });
+      deps.versionOf = async () => "alrunner 3.0.0-alpha.2 (91253f2d6)";
+      const ran: string[] = [];
+      const withSc = {
+        ...deps,
+        buildSidecar: async (_c: string, out: string) => {
+          await writeFile(join(out, "AlDotNetSidecar.dll"), "dll");
+          return join(out, "AlDotNetSidecar.dll");
+        },
+        sidecarFact: async (binary: string) => {
+          if (existsSync(join(dirname(binary), "dotnet-sidecar", "AlDotNetSidecar.dll")))
+            ran.push(binary);
+          return { verdict: "matches", measured: "" };
+        },
+      };
+      expect(await updateOnce(withSc, { regateAt: REGATE_COMMIT })).toEqual(["pass"]);
+      expect(ran).toEqual([join(await current(), "al-runner")]);
+      const g = JSON.parse(await readFile(join(await current(), ".gated"), "utf8"));
+      expect(g.sidecarFacts).toEqual({ "entry-no-cross-sidecar-static": "matches" });
+    });
+
     test("a --regate whose receipt qualifies writes this gate's batchFacts", async () => {
       await setup();
       const { deps } = fake({
@@ -650,6 +752,117 @@ linuxOnly("T19: the v3 update gate", () => {
       const inf = edgeOf({ outcome: "infra-fail" });
       await edgeOnce(withRepros(inf.deps, calls, []));
       expect(calls).toEqual([]);
+    });
+  });
+
+  // PR-618: the family sweep, the candidate against current per cell; a report, never a verdict.
+  describe("PR-618: the family sweep runs on each new candidate, as a report", () => {
+    const SUMMARY_HEAD =
+      "family\tjoin\tcells\tequal before\tequal now\tfixed\tregressed\tnewly refused\tnewly answered\tchanged, still wrong\trefusal changed\tno BC answer\tcell changed\terror";
+    const withSweep = <D extends UpdateDeps>(
+      deps: D,
+      calls: string[][],
+      lines: readonly string[] | Error,
+    ): D => ({
+      ...deps,
+      familySweep: async (candidate: string, cur: string, out: string) => {
+        calls.push([candidate, cur, out]);
+        if (lines instanceof Error) throw lines;
+        return lines;
+      },
+    });
+    const REGRESSED = sweepReportLines(
+      `${SUMMARY_HEAD}\na\tj\t2\t2\t1\t0\t1\t0\t0\t0\t0\t0\t0\t`,
+      "family\tid\tcell\tmove\na\t51001\tT M\tregressed",
+      "/out/candidate/moves.tsv",
+    );
+
+    // Red: pass current as the candidate (or the other way round), or drop the call.
+    test("an edge candidate: swept against current's binary, into a new folder under the root, every line logged", async () => {
+      await setup();
+      const cur = join(await current(), "al-runner");
+      const calls: string[][] = [];
+      const { deps, seen } = edgeOf({ outcome: "pass" });
+      expect(
+        await edgeOnce(withSweep(deps, calls, ["family sweep, candidate against the pin: x"])),
+      ).toBe("pass");
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.[1]).toBe(cur);
+      expect(calls[0]?.[0]).not.toBe(cur);
+      expect(calls[0]?.[2]?.startsWith(join(root, "family-sweep", ""))).toBe(true);
+      expect(seen.logs.some((l) => l.endsWith("family sweep, candidate against the pin: x"))).toBe(
+        true,
+      );
+    });
+
+    // Red: let a regression change the outcome, or swallow the REGRESSION line.
+    test("a regression is logged loudly and the gate's pass stands", async () => {
+      await setup();
+      expect(REGRESSED[1]).toStartWith("REGRESSION (family sweep): 1 cell(s)");
+      const { deps, seen } = edgeOf({ outcome: "pass" });
+      expect(await edgeOnce(withSweep(deps, [], REGRESSED))).toBe("pass");
+      expect(
+        seen.logs.some(
+          (l) => l.includes("REGRESSION (family sweep): 1 cell(s)") && l.includes("a 51001"),
+        ),
+      ).toBe(true);
+    });
+
+    // Red: drop the catch's log line (a failed sweep would pass in silence), or let the throw escape.
+    test("a sweep that throws is a loud FAILED line, and changes no verdict", async () => {
+      await setup();
+      const { deps, seen } = edgeOf({ outcome: "pass" });
+      expect(await edgeOnce(withSweep(deps, [], new Error("sweep died")))).toBe("pass");
+      expect(
+        seen.logs.some((l) => l.includes("FAMILY SWEEP FAILED (not run): Error: sweep died")),
+      ).toBe(true);
+    });
+
+    test("not on --regate (no new build) and not on an infra-fail", async () => {
+      await setup();
+      const calls: string[][] = [];
+      const re = fake({ outcome: "pass", receiptSha: sha("alpha2") });
+      re.deps.versionOf = async () => "alrunner 3.0.0-alpha.2 (91253f2d6)";
+      await updateOnce(withSweep(re.deps, calls, []), { regateAt: REGATE_COMMIT });
+      expect(calls).toEqual([]);
+      await setup();
+      const inf = edgeOf({ outcome: "infra-fail" });
+      await edgeOnce(withSweep(inf.deps, calls, []));
+      expect(calls).toEqual([]);
+    });
+
+    // Red: sweep the candidate first, or without `--baseline <out>/pin`.
+    test("realDeps: the pin is swept first, then the candidate with the pin as its baseline", async () => {
+      const out = join(root, "fs-out");
+      const argvs: string[][] = [];
+      const d = realDeps(root, {
+        run: async (argv) => {
+          argvs.push(argv);
+          const dir = argv[argv.indexOf("--out") + 1] ?? "";
+          await mkdir(dir, { recursive: true });
+          await writeFile(
+            join(dir, "summary.tsv"),
+            `${SUMMARY_HEAD}\na\tj\t1\t1\t1\t0\t0\t0\t0\t0\t0\t0\t0\t\n`,
+          );
+          await writeFile(join(dir, "moves.tsv"), "family\tid\n");
+          return "";
+        },
+      });
+      const lines = (await d.familySweep?.("/cand/al-runner", "/pin/al-runner", out)) ?? [];
+      expect(argvs.map((a) => a.slice(2))).toEqual([
+        ["--out", join(out, "pin"), "--bin", "/pin/al-runner"],
+        [
+          "--out",
+          join(out, "candidate"),
+          "--bin",
+          "/cand/al-runner",
+          "--baseline",
+          join(out, "pin"),
+        ],
+      ]);
+      expect(argvs[0]?.[1]).toEndWith("family-sweep.ts");
+      expect(lines[0]).toContain("1 of 1 families");
+      expect(lines.at(-1)).toMatch(/^family sweep took \d+ s \(pin and candidate\)$/);
     });
   });
 
@@ -1300,19 +1513,51 @@ linuxOnly("R639 the gate lock (L1-L6)", () => {
 
   test("L1: a live holder: skipped, exit 2, the gate never runs; the log names the lock, pid and the clear step", async () => {
     await setup();
-    await holder(4242);
-    const { deps, seen } = regate({ procs: { 4242: "bun scripts/al-runner-v3-update.ts --edge" } });
+    const pid = otherPid();
+    await holder(pid);
+    const { deps, seen } = regate({
+      procs: { [pid]: "bun scripts/al-runner-v3-update.ts --edge" },
+    });
     const out = await updateOnce(deps, { regateAt: REGATE_COMMIT });
     expect(out).toEqual(["skipped"]);
     expect(updateExitCode(true, out)).toBe(2);
     expect(seen.gates).toEqual([]);
-    expect(seen.logs.join("\n")).toContain(`${lockPath()} is held by pid 4242`);
+    expect(seen.logs.join("\n")).toContain(`${lockPath()} is held by pid ${pid}`);
     expect(seen.logs.join("\n")).toContain(`rm ${lockPath()}`);
+  });
+
+  // R1243 guard (PR-506). Red: otherPid() returns a fixed 4242 (this test then reads "pass", as CI's flaky attempt did).
+  test("R1243: a live other holder is skipped even when this process's own pid is 4242 (the CI collision)", async () => {
+    const real = Object.getOwnPropertyDescriptor(process, "pid");
+    const realPid = process.pid;
+    Object.defineProperty(process, "pid", { value: 4242, configurable: true });
+    try {
+      await setup();
+      const pid = otherPid();
+      expect(pid).not.toBe(process.pid);
+      await holder(pid);
+      const { deps, seen } = regate({
+        procs: { [pid]: "bun scripts/al-runner-v3-update.ts --edge" },
+      });
+      expect(await updateOnce(deps, { regateAt: REGATE_COMMIT })).toEqual(["skipped"]);
+      expect(seen.gates).toEqual([]);
+    } finally {
+      if (real !== undefined) Object.defineProperty(process, "pid", real);
+      else Reflect.deleteProperty(process, "pid"); // pid was inherited: drop the forced own property
+    }
+    expect(process.pid).toBe(realPid); // restored
+  });
+
+  // R1243 guard (PR-506). Red: write a fake holder with a literal pid again, on one line or as the formatter wraps it.
+  test("R1243: no test in this file writes a fake holder or lock with a literal pid", async () => {
+    const src = await readFile(join(import.meta.dir, "al-runner-v3-update.test.ts"), "utf8");
+    expect(src.match(/procs:\s*\{\s*"?\d+"?\s*:/g) ?? []).toEqual([]);
+    expect(src.match(/holder\(\d+\)|\bpid:\s*\d+\s*,\s*startedAt/g) ?? []).toEqual([]);
   });
 
   test("L2: a dead holder AND a process with its cwd under the gate worktree: skipped, the orphan named", async () => {
     await setup();
-    await holder(4242);
+    await holder(otherPid());
     const { deps, seen } = regate({ orphans: [777] });
     expect(await updateOnce(deps, { regateAt: REGATE_COMMIT })).toEqual(["skipped"]);
     expect(seen.gates).toEqual([]);
@@ -1321,7 +1566,7 @@ linuxOnly("R639 the gate lock (L1-L6)", () => {
 
   test("L3: a dead holder, no orphan: taken over (renamed, then linked), gated, and released", async () => {
     await setup();
-    await holder(4242);
+    await holder(otherPid());
     const { deps, seen } = regate({});
     expect(await updateOnce(deps, { regateAt: REGATE_COMMIT })).toEqual(["pass"]);
     expect(seen.gates).toEqual([REGATE_COMMIT]);
@@ -1341,8 +1586,8 @@ linuxOnly("R639 the gate lock (L1-L6)", () => {
 
   test("L5: a live pid running ANOTHER program (pid reuse) is stale: gated", async () => {
     await setup();
-    await holder(4242);
-    const { deps, seen } = regate({ procs: { 4242: "/usr/bin/vim notes.txt" } });
+    await holder(otherPid());
+    const { deps, seen } = regate({ procs: { [otherPid()]: "/usr/bin/vim notes.txt" } });
     expect(await updateOnce(deps, { regateAt: REGATE_COMMIT })).toEqual(["pass"]);
     expect(seen.gates).toEqual([REGATE_COMMIT]);
   });
@@ -1359,7 +1604,7 @@ linuxOnly("R639 the gate lock (L1-L6)", () => {
 
   test("L6: a lock that is no longer ours is left alone at release; our own is removed", async () => {
     await setup();
-    const other = JSON.stringify({ pid: 99, startedAt: "x", argv: [] });
+    const other = JSON.stringify({ pid: otherPid(), startedAt: "x", argv: [] });
     const { deps } = regate({ onGate: () => writeFile(lockPath(), other) });
     await updateOnce(deps, { regateAt: REGATE_COMMIT });
     expect(await readFile(lockPath(), "utf8")).toBe(other);
@@ -1422,10 +1667,13 @@ linuxOnly("R639 --edge-rejudge (R1-R9)", () => {
     for (const o of [
       { heavy: 3 },
       { free: 9 },
-      { procs: { 4242: "bun al-runner-v3-update.ts" } },
+      { procs: { [otherPid()]: "bun al-runner-v3-update.ts" } },
     ]) {
       await setupKept();
-      await writeFile(join(root, ".gate.lock"), JSON.stringify({ pid: 4242, startedAt: "t" }));
+      await writeFile(
+        join(root, ".gate.lock"),
+        JSON.stringify({ pid: otherPid(), startedAt: "t" }),
+      );
       const { deps, seen } = rj(o);
       const out = await edgeRejudge(deps, EDGE);
       expect(out).toBe("skipped");
@@ -1691,6 +1939,24 @@ linuxOnly("R777: .gated's commit predates a leg", () => {
     );
   });
 
+  // R1258 (PR-518), PR-516's case. Red: drop the gateInputsMovedSince line from missingLegsOf.
+  test("R1258 alpha: a keep-apps change since .gated re-gates current at the script's commit, the file named", async () => {
+    await setup();
+    const { deps, seen } = fake({
+      inputsMovedAt: { [GATED_COMMIT]: ["scripts/pr363-legc-keep-apps.ts"] },
+      realSha: true,
+      outcome: "pass",
+      tags: ["v3.0.0-alpha.4"],
+    });
+    expect(await updateOnce(deps)).toEqual(["pass"]);
+    expect(seen.gates).toEqual([FIXED_COMMIT, FIXED_COMMIT]);
+    expect(seen.envs[0]?.LETHAL_ALRUNNER_V3_CANDIDATE).toBeUndefined();
+    expect(await gatedCommit()).toBe(FIXED_COMMIT);
+    expect(seen.logs.join("\n")).toContain(
+      `alpha: stale-gated: .gated's lethalCommit ${GATED_COMMIT} predates a change to the gate's own input(s) scripts/pr363-legc-keep-apps.ts; re-gating current at ${FIXED_COMMIT} first`,
+    );
+  });
+
   test("alpha: a failing re-gate leaves current; the candidate is still judged at the script's commit", async () => {
     await setup();
     const a = fake({ legsByCommit: STALE, realSha: true, seq: ["gate-fail", "gate-fail"] });
@@ -1854,6 +2120,107 @@ linuxOnly("R814: the two tracks", () => {
     expect(r).toMatchObject({ track: "release", tag: REL, id: "alpha.3-c893e3633" });
   });
 
+  describe("PR-584: a gate run the suspend log shows suspended, or cannot vouch for, is VOID", () => {
+    const SUSPENDED: SleepVerdict = {
+      verdict: "suspended",
+      overlaps: [
+        {
+          suspended: "2026-12-02T07:03:00Z",
+          resumed: "2026-12-02T07:40:00Z",
+          seconds: 2220,
+          kind: "suspend",
+        },
+      ],
+    };
+    // Every infra count under <root>/infra, whatever the build's name: a VOID run must leave each at 0 or absent.
+    const bumpedCounts = async (): Promise<string[]> => {
+      const dir = join(root, "infra");
+      if (!existsSync(dir)) return [];
+      const out: string[] = [];
+      for (const f of (await readdir(dir)).filter((n) => n.endsWith(".count")))
+        if (Number(await readFile(join(dir, f), "utf8")) !== 0) out.push(f);
+      return out;
+    };
+
+    test("a PASS across a logged suspend is not scored: no install, no ledger row, no infra count, edge retried", async () => {
+      await setupPinned();
+      const { deps, seen } = edgeOf({ ...pinnedPass, tags: TAGS, sleep: SUSPENDED });
+      expect(await edgeOnce(deps)).toBe("infra-fail");
+      expect(await current()).toBe(join(root, ALPHA2_DIR));
+      expect(await ledger()).toEqual([]);
+      expect(seen.published).toEqual([]);
+      expect(seen.logs.some((l) => l.includes("suspend log: SUSPENDED during this run"))).toBe(
+        true,
+      );
+      expect(
+        seen.logs.some(
+          (l) =>
+            l.includes("VOID (the receipt said pass") &&
+            l.includes("the gate run overlapped a server1 suspend, so it is not scored"),
+        ),
+      ).toBe(true);
+      // Review M8: no bare outcome line: a grep for "at <commit>: pass" never finds a voided pass.
+      expect(seen.logs.some((l) => / at \S+: pass: /.test(l))).toBe(false);
+      expect(await bumpedCounts()).toEqual([]);
+      // The edge commit is not recorded as seen, so the next run gates it again.
+      expect(existsSync(join(root, "edge.last-seen"))).toBe(false);
+    });
+
+    test("a gate-fail with an unknown log is VOID too: no failed/ copy, no infra count", async () => {
+      await setupPinned();
+      const { deps, seen } = fake({
+        outcome: "gate-fail",
+        tags: TAGS,
+        sleep: { verdict: "unknown", why: "a 900 s gap with no suspend line" },
+      });
+      expect(await updateOnce(deps)).toEqual(["infra-fail"]);
+      expect(existsSync(failedAt(REL))).toBe(false);
+      expect(await bumpedCounts()).toEqual([]);
+      expect(
+        seen.logs.some(
+          (l) =>
+            l.includes("VOID (the receipt said gate-fail") &&
+            l.includes("is not covered by the suspend log, so it is not scored"),
+        ),
+      ).toBe(true);
+    });
+
+    test("review S2: three VOIDs in a row for one build log a line for the orchestrator; a scored run resets it", async () => {
+      await setupPinned();
+      const unknown: SleepVerdict = { verdict: "unknown", why: "no line since 07:00Z" };
+      for (let i = 1; i <= 3; i++) {
+        const { deps, seen } = fake({ ...pinnedPass, tags: TAGS, sleep: unknown });
+        expect(await updateOnce(deps)).toEqual(["infra-fail"]);
+        const escalated = seen.logs.some((l) =>
+          l.includes("VOID gate runs in a row (the suspend log)"),
+        );
+        expect(escalated, `run ${i}`).toBe(i >= 3);
+      }
+      expect(await readFile(join(root, "void", `${REL}.count`), "utf8")).toBe("3");
+      // A run the log vouches for resets the count.
+      const { deps } = fake({ ...pinnedPass, tags: TAGS, sleep: { verdict: "clean" } });
+      expect(await updateOnce(deps)).toEqual(["pass"]);
+      expect(await readFile(join(root, "void", `${REL}.count`), "utf8")).toBe("0");
+    });
+
+    test("a malformed log cannot vouch either: VOID, and the log line says why", async () => {
+      await setupPinned();
+      const { deps, seen } = fake({ ...pinnedPass, tags: TAGS, sleep: "throw" });
+      expect(await updateOnce(deps)).toEqual(["infra-fail"]);
+      expect(
+        seen.logs.some((l) => l.includes("the log is unreadable") && l.includes("unknown shape")),
+      ).toBe(true);
+    });
+
+    test("a clean log changes nothing: the pass is scored as before", async () => {
+      await setupPinned();
+      const { deps, seen } = fake({ ...pinnedPass, tags: TAGS, sleep: { verdict: "clean" } });
+      expect(await updateOnce(deps)).toEqual(["pass"]);
+      await releaseOnlyInstalled(ALPHA3_DIR);
+      expect(seen.logs.some((l) => l.includes("suspend log: clean"))).toBe(true);
+    });
+  });
+
   test("order: ahead and identical move current; behind and diverged do not gate at all", async () => {
     for (const order of ["ahead", "identical"] as const) {
       await setupPinned();
@@ -2015,6 +2382,1225 @@ linuxOnly("R814: the two tracks", () => {
     expect(existsSync(join(root, EDGE_DIR, "dotnet-sidecar"))).toBe(false);
   });
 
+  // PR-676 (R1327 step 1): leg SC. Red: drop the legSidecar call in gateOne (nothing is recorded), or run it on the
+  // sidecar-free gate binary (`ran` sees no sidecar beside it).
+  const POLICY_SHA = "21bf09015b108bbdcf6dba89b1a365a56ad7b32d";
+  const sidecarBuilt = async (_c: string, out: string) => {
+    await writeFile(join(out, "AlDotNetSidecar.dll"), "dll");
+    return join(out, "AlDotNetSidecar.dll");
+  };
+  test("PR-676: a candidate's pass runs leg SC on its staged copy WITH its sidecar and records it in .gated and the row", async () => {
+    await setupPinned();
+    const f = edgeOf(pinnedPass);
+    const ran: boolean[] = [];
+    const deps = {
+      ...f.deps,
+      buildSidecar: sidecarBuilt,
+      sidecarFact: async (binary: string) => {
+        ran.push(existsSync(join(dirname(binary), "dotnet-sidecar", "AlDotNetSidecar.dll")));
+        return { verdict: "matches", measured: "policy.txt blob abc", policyBlobSha: POLICY_SHA };
+      },
+    };
+    expect(await edgeOnce(deps)).toBe("pass");
+    expect(ran).toEqual([true]);
+    const g = await gatedOf(EDGE_DIR);
+    expect(g.sidecarFacts).toEqual({ "entry-no-cross-sidecar-static": "matches" });
+    expect(g.sidecarPolicySha).toBe(POLICY_SHA);
+    const [r] = await ledger();
+    expect(r.sidecarFacts).toEqual({ "entry-no-cross-sidecar-static": "matches" });
+    expect(r.sidecarPolicySha).toBe(POLICY_SHA);
+    expect(f.seen.logs.join("\n")).toContain(
+      "leg SC entry-no-cross-sidecar-static matches: policy.txt blob abc",
+    );
+  });
+
+  // Red: let a missing sidecar fall through to sidecarFact on the plain binary (it would read the sidecar-less build).
+  test("PR-676: no sidecar staged: leg SC records unmeasurable without running", async () => {
+    await setupPinned();
+    const f = edgeOf(pinnedPass);
+    let calls = 0;
+    const deps = {
+      ...f.deps,
+      buildSidecar: async () => {
+        throw new Error("dotnet publish: exit 1");
+      },
+      sidecarFact: async () => {
+        calls++;
+        return { verdict: "matches", measured: "" };
+      },
+    };
+    expect(await edgeOnce(deps)).toBe("pass");
+    expect(calls).toBe(0);
+    expect((await gatedOf(EDGE_DIR)).sidecarFacts).toEqual({
+      "entry-no-cross-sidecar-static": "unmeasurable",
+    });
+    expect(f.seen.logs.join("\n")).toContain("leg SC unmeasurable: no .NET sidecar");
+  });
+
+  // Red: let the throw escape legSidecar (the pass becomes an error), or record the answer as given.
+  test("PR-676: a leg SC that throws or answers no verdict records unmeasurable; the pass stands", async () => {
+    for (const sidecarFact of [
+      async () => {
+        throw new Error("bun: exit 1");
+      },
+      async () => ({ verdict: "maybe", measured: "" }),
+    ]) {
+      await rm(root, { recursive: true, force: true });
+      await setupPinned();
+      const f = edgeOf(pinnedPass);
+      expect(await edgeOnce({ ...f.deps, buildSidecar: sidecarBuilt, sidecarFact })).toBe("pass");
+      expect(await current()).toBe(join(root, EDGE_DIR));
+      expect((await gatedOf(EDGE_DIR)).sidecarFacts).toEqual({
+        "entry-no-cross-sidecar-static": "unmeasurable",
+      });
+    }
+  });
+
+  // Red: run leg SC before the outcome check (it would run, and log, on a failed gate).
+  test("PR-676: a gate that does not pass runs no leg SC", async () => {
+    await setupPinned();
+    const legs = { ...legsFor("pass"), K: "gate-fail" } as Record<string, string>;
+    let calls = 0;
+    const f = edgeOf({ ...pinnedPass, legs });
+    const deps = {
+      ...f.deps,
+      buildSidecar: sidecarBuilt,
+      sidecarFact: async () => {
+        calls++;
+        return { verdict: "matches", measured: "" };
+      },
+    };
+    expect(await edgeOnce(deps)).toBe("gate-fail");
+    expect(calls).toBe(0);
+  });
+
+  // PR-679 (R1327 step 2): leg ED. The fact comes from this gate's own receipt and nowhere else.
+  // Red: drop the echoDropFacts write in gateOne (a pass records none), or make receiptEchoDropFacts always answer.
+  describe("PR-679: leg ED's fact echo-drop-leg", () => {
+    const ED_FACT = { "echo-drop-leg": "matches" };
+    const receiptFile = async (legs: unknown, extra: object = { edMeasured: true }) => {
+      await mkdir(root, { recursive: true });
+      const p = join(root, "ed-receipt.json");
+      await writeFile(p, JSON.stringify({ legs, ...extra }));
+      return p;
+    };
+
+    test("a candidate's pass whose receipt has legs.ED pass records the fact in .gated and the row", async () => {
+      await setupPinned();
+      const f = edgeOf({
+        ...pinnedPass,
+        legs: { ...legsFor("pass"), ED: "pass" },
+        edMeasured: true,
+      });
+      expect(await edgeOnce(f.deps)).toBe("pass");
+      expect((await gatedOf(EDGE_DIR)).echoDropFacts).toEqual(ED_FACT);
+      const [r] = await ledger();
+      expect(r.echoDropFacts).toEqual(ED_FACT);
+    });
+
+    test("an ED that did not pass, or no ED leg, records none (and the gate is no pass)", async () => {
+      for (const ed of ["gate-fail", "held", "skipped", undefined] as const) {
+        await rm(root, { recursive: true, force: true });
+        await setupPinned();
+        const { ED: _ed, ...rest } = legsFor("pass");
+        const legs = ed === undefined ? rest : { ...rest, ED: ed };
+        const f = edgeOf({ ...pinnedPass, legs });
+        const out = await edgeOnce(f.deps);
+        expect(out).not.toBe("pass");
+        expect(await current()).toBe(join(root, ALPHA2_DIR));
+        expect(await ledger()).toEqual([]);
+      }
+    });
+
+    test("receiptEchoDropFacts: only legs.ED === pass answers; anything else, an unreadable receipt included, answers none", async () => {
+      expect(await receiptEchoDropFacts(await receiptFile({ ED: "pass" }))).toEqual(ED_FACT);
+      for (const legs of [{ ED: "gate-fail" }, { ED: "held" }, { ED: true }, {}, null, undefined])
+        expect(await receiptEchoDropFacts(await receiptFile(legs))).toBeUndefined();
+      expect(await receiptEchoDropFacts(join(root, "no-such-receipt.json"))).toBeUndefined();
+    });
+
+    // Review S2. Red: drop `&& r.edMeasured === true` in receiptEchoDropFacts.
+    test("a 'not applicable' ED (legs.ED pass, no edMeasured) records none, and the pass still passes", async () => {
+      await setupPinned();
+      for (const extra of [{}, { edMeasured: false }, { edMeasured: "true" }, { edMeasured: null }])
+        expect(
+          await receiptEchoDropFacts(await receiptFile({ ED: "pass" }, extra)),
+        ).toBeUndefined();
+      const f = edgeOf({ ...pinnedPass, legs: { ...legsFor("pass"), ED: "pass" } });
+      expect(await edgeOnce(f.deps)).toBe("pass");
+      expect((await gatedOf(EDGE_DIR)).echoDropFacts).toBeUndefined();
+      const [r] = await ledger();
+      expect(r.echoDropFacts).toBeUndefined();
+    });
+
+    // Red: spread the old .gated's echoDropFacts into the new record.
+    test("a --regate never inherits the old .gated's echoDropFacts: it records this gate's reading only", async () => {
+      await setup();
+      const gatedFile = join(await current(), ".gated");
+      const old = JSON.parse(await readFile(gatedFile, "utf8"));
+      await writeFile(
+        gatedFile,
+        JSON.stringify({
+          ...old,
+          echoDropFacts: { "echo-drop-leg": "unmeasurable", "stale-fact": "matches" },
+        }),
+      );
+      const { deps } = fake({
+        outcome: "pass",
+        receiptSha: sha("alpha2"),
+        legs: { ...legsFor("pass"), ED: "pass" },
+        edMeasured: true,
+      });
+      deps.versionOf = async () => "alrunner 3.0.0-alpha.2 (91253f2d6)";
+      expect(await updateOnce(deps, { regateAt: REGATE_COMMIT })).toEqual(["pass"]);
+      const g = JSON.parse(await readFile(gatedFile, "utf8"));
+      expect(g.echoDropFacts).toEqual(ED_FACT);
+    });
+
+    test("a --regate whose gate did not pass ED does not move the record", async () => {
+      await setup();
+      const gatedFile = join(await current(), ".gated");
+      const old = JSON.parse(await readFile(gatedFile, "utf8"));
+      await writeFile(gatedFile, JSON.stringify({ ...old, echoDropFacts: ED_FACT }));
+      const { ED: _ed, ...rest } = legsFor("pass");
+      const { deps } = fake({ outcome: "pass", receiptSha: sha("alpha2"), legs: rest });
+      deps.versionOf = async () => "alrunner 3.0.0-alpha.2 (91253f2d6)";
+      const out = await updateOnce(deps, { regateAt: REGATE_COMMIT });
+      const g = JSON.parse(await readFile(gatedFile, "utf8"));
+      // no ED pass is no pass: the record is not moved (and so not carried over under a new commit)
+      expect(out[0]).not.toBe("pass");
+      expect(g.lethalCommit).toBe(old.lethalCommit);
+      expect(g.echoDropFacts).toEqual(ED_FACT);
+    });
+  });
+
+  // PR-680: leg EM's keys. Red: drop the legEchoMode call in gateOne (nothing recorded), accept an entry without
+  // `measured: true` or a non-`matches` one, skip a sha compare, or skip the delete of the output file.
+  describe("PR-680: leg EM's keys echo-drop:*", () => {
+    const BIN_SHA = sha("the-binary");
+    const SC_SHA = sha("the-sidecar");
+    const entry = (fact: string, verdict: string, measured: boolean) => ({
+      fact,
+      verdict,
+      detail: "d",
+      measured,
+    });
+    const ALL_MATCH = [
+      entry("echo-drop:sidecar", "matches", true),
+      entry("echo-drop:sidecar+stop", "matches", true),
+    ];
+    // The gate config's echo-mode entry: one real folder under the test's root (the gate compares realpaths).
+    const ASM_HASH = sha("the-listing");
+    const asmDirs = async (): Promise<string[]> => {
+      const { realpath } = await import("node:fs/promises");
+      await mkdir(join(root, "asm"), { recursive: true });
+      return [await realpath(join(root, "asm"))];
+    };
+    const echoConfig = async () => ({
+      assemblyDirs: await asmDirs(),
+      probeType: { assembly: "Probe.Assembly", type: "Probe.Type" },
+    });
+    const logsOf = (withConfig = true) => {
+      const logs: string[] = [];
+      return {
+        logs,
+        deps: (run: (binary: string, outFile: string, c: unknown) => Promise<void>): UpdateDeps =>
+          ({
+            log: async (s: string) => {
+              logs.push(s);
+            },
+            now: () => "t",
+            echoModeFacts: run,
+            ...(withConfig ? { echoModeConfig: echoConfig } : {}),
+          }) as unknown as UpdateDeps,
+      };
+    };
+    const on = (outFile: string) => ({
+      binary: "/b/al-runner",
+      binarySha256: BIN_SHA,
+      sidecarSha256: SC_SHA,
+      outFile,
+    });
+    const writeOut = async (outFile: string, over: Record<string, unknown> = {}) =>
+      writeFile(
+        outFile,
+        JSON.stringify({
+          binarySha256: BIN_SHA,
+          sidecarSha256: SC_SHA,
+          assemblyDirs: await asmDirs(),
+          assemblyHash: ASM_HASH,
+          assemblyFiles: 2,
+          requests: 600,
+          pool: 4,
+          facts: ALL_MATCH,
+          ...over,
+        }),
+      );
+
+    test("a key is taken only from an entry with measured: true AND matches", async () => {
+      await mkdir(root, { recursive: true });
+      const out = join(root, "em.json");
+      const { logs, deps } = logsOf();
+      const got = await legEchoMode(
+        deps(() =>
+          writeOut(out, {
+            facts: [
+              entry("echo-drop:sidecar", "matches", true),
+              entry("echo-drop:sidecar+stop", "diverged", true),
+            ],
+          }),
+        ),
+        "t",
+        on(out),
+      );
+      expect(got).toEqual({
+        facts: { "echo-drop:sidecar": "matches" },
+        sidecarSha: SC_SHA,
+        assemblyDirs: await asmDirs(),
+        assemblyHash: ASM_HASH,
+        assemblyFiles: 2,
+        requests: 600,
+        pool: 4,
+      });
+      expect(logs.join("\n")).toContain("echo-drop:sidecar+stop diverged");
+      // both: both kept
+      const all = await legEchoMode(
+        deps(() => writeOut(out)),
+        "t",
+        on(out),
+      );
+      expect(Object.keys(all?.facts ?? {}).sort()).toEqual([
+        "echo-drop:sidecar",
+        "echo-drop:sidecar+stop",
+      ]);
+      // not measured to its end: nothing, not even the sha
+      expect(
+        await legEchoMode(
+          deps(() =>
+            writeOut(out, {
+              facts: [
+                entry("echo-drop:sidecar", "matches", false),
+                entry("echo-drop:sidecar+stop", "matches", false),
+              ],
+            }),
+          ),
+          "t",
+          on(out),
+        ),
+      ).toBeUndefined();
+    });
+
+    // Red: drop the folder-list compare in legEchoMode.
+    test("an output whose assembly folder list is not the gate config's is refused by name, with no keys", async () => {
+      await mkdir(root, { recursive: true });
+      const out = join(root, "em.json");
+      const { logs, deps } = logsOf();
+      expect(
+        await legEchoMode(
+          deps(() => writeOut(out, { assemblyDirs: ["/some/other/folder"] })),
+          "t",
+          on(out),
+        ),
+      ).toBeUndefined();
+      expect(logs.join("\n")).toContain("LEG EM REFUSED: it measured the assembly folders");
+      expect(
+        await legEchoMode(
+          deps(() => writeOut(out, { assemblyDirs: [] })),
+          "t",
+          on(out),
+        ),
+      ).toBeUndefined();
+    });
+
+    // Review m2. Red: sort the config's folders before comparing them with the output's.
+    test("the output's folders must be the config's in the config's ORDER, each realpath'd", async () => {
+      await mkdir(root, { recursive: true });
+      const { realpath } = await import("node:fs/promises");
+      await mkdir(join(root, "zb"), { recursive: true });
+      await mkdir(join(root, "za"), { recursive: true });
+      const zb = await realpath(join(root, "zb"));
+      const za = await realpath(join(root, "za"));
+      const out = join(root, "em.json");
+      const { logs, deps } = logsOf();
+      const cfg = async () => ({
+        assemblyDirs: [join(root, "zb"), join(root, "za")], // zb first: not sorted
+        probeType: { assembly: "Probe.Assembly", type: "Probe.Type" },
+      });
+      const withCfg = (run: () => Promise<void>) =>
+        ({ ...deps(run), echoModeConfig: cfg }) as unknown as UpdateDeps;
+      const ok = await legEchoMode(
+        withCfg(() => writeOut(out, { assemblyDirs: [zb, za] })),
+        "t",
+        on(out),
+      );
+      expect(ok?.assemblyDirs).toEqual([zb, za]);
+      const sorted = await legEchoMode(
+        withCfg(() => writeOut(out, { assemblyDirs: [za, zb] })),
+        "t",
+        on(out),
+      );
+      expect(sorted).toBeUndefined();
+      expect(logs.join("\n")).toContain("LEG EM REFUSED: it measured the assembly folders");
+    });
+
+    // Orchestrator request. Red: log nothing, log only a present file, or log the path without the sha256.
+    test("the log names the echo-mode config file's path and the sha256 of its contents, and says missing when it is not there", async () => {
+      await mkdir(root, { recursive: true });
+      const d = realDeps(root);
+      const file = join(root, ECHO_MODE_CONFIG_FILE);
+      const out = join(root, "em.json");
+      // missing
+      await rm(file, { force: true });
+      expect(await d.echoModeConfigSource?.()).toEqual({ path: file, sha256: "missing" });
+      const miss = logsOf(false);
+      await legEchoMode(
+        {
+          ...miss.deps(async () => {}),
+          ...(d.echoModeConfigSource !== undefined
+            ? { echoModeConfigSource: d.echoModeConfigSource }
+            : {}),
+        } as UpdateDeps,
+        "t",
+        on(out),
+      );
+      expect(miss.logs.join("\n")).toContain(`leg EM config file ${file} sha256 missing`);
+      // present
+      const text = JSON.stringify({
+        assemblyDirs: await asmDirs(),
+        probeType: { assembly: "Probe.Assembly", type: "Probe.Type" },
+      });
+      await writeFile(file, text);
+      const want = createHash("sha256").update(text).digest("hex");
+      expect(await d.echoModeConfigSource?.()).toEqual({ path: file, sha256: want });
+      const there = logsOf(false);
+      await legEchoMode(
+        {
+          ...there.deps(async () => {}),
+          ...(d.echoModeConfigSource !== undefined
+            ? { echoModeConfigSource: d.echoModeConfigSource }
+            : {}),
+        } as UpdateDeps,
+        "t",
+        on(out),
+      );
+      expect(there.logs.join("\n")).toContain(`leg EM config file ${file} sha256 ${want}`);
+    });
+
+    // Review 8c. Red: drop a folder flag, change their order, or leave out the probe type flags.
+    test("realDeps' leg EM child gets one --assembly-dir per folder in the config's order, then the probe type", async () => {
+      await mkdir(root, { recursive: true });
+      const argvs: string[][] = [];
+      const d = realDeps(root, {
+        gateWorktree: join(root, "gw"),
+        run: async (argv: string[]) => {
+          argvs.push(argv);
+          return "";
+        },
+      });
+      await d.echoModeFacts?.("/b/al-runner", "/o/em.json", {
+        assemblyDirs: ["/zz/second", "/aa/first"],
+        probeType: { assembly: "Probe.Assembly", type: "Probe.Ns.Type" },
+      });
+      expect(argvs).toHaveLength(1);
+      const argv = argvs[0] ?? [];
+      expect(argv.slice(0, 3)).toEqual(["timeout", String(ECHO_MODE_TIMEOUT_S), "bun"]);
+      expect(argv.slice(3)).toEqual([
+        join(root, "gw", "scripts", "al-runner-v3-echo-mode-facts.ts"),
+        "--bin",
+        "/b/al-runner",
+        "--out",
+        "/o/em.json",
+        "--assembly-dir",
+        "/zz/second",
+        "--assembly-dir",
+        "/aa/first",
+        "--probe-assembly",
+        "Probe.Assembly",
+        "--probe-type",
+        "Probe.Ns.Type",
+      ]);
+    });
+
+    // Red: fall back to zero folders when the entry is missing, or start the child anyway.
+    test("a gate with no echo-mode entry (or an empty one) runs nothing: both keys unmeasurable, no daemon, nothing recorded", async () => {
+      await mkdir(root, { recursive: true });
+      const out = join(root, "em.json");
+      let calls = 0;
+      const run = async () => {
+        calls++;
+      };
+      const { logs, deps } = logsOf(false);
+      expect(await legEchoMode(deps(run), "t", on(out))).toBeUndefined();
+      const withEmpty = {
+        ...deps(run),
+        echoModeConfig: async () => ({ assemblyDirs: [], probeType: { assembly: "A", type: "T" } }),
+      } as unknown as UpdateDeps;
+      expect(await legEchoMode(withEmpty, "t", on(out))).toBeUndefined();
+      expect(calls).toBe(0);
+      expect(logs.join("\n")).toContain("no assembly folders configured");
+    });
+
+    test("a stale output file is deleted first and never read", async () => {
+      await mkdir(root, { recursive: true });
+      const out = join(root, "em.json");
+      await writeOut(out);
+      const { logs, deps } = logsOf();
+      expect(
+        await legEchoMode(
+          deps(async () => undefined),
+          "t",
+          on(out),
+        ),
+      ).toBeUndefined();
+      expect(existsSync(out)).toBe(false);
+      expect(logs.join("\n")).toContain("LEG EM FAILED");
+    });
+
+    test("another binary's output and another sidecar's output are refused by name, with no keys", async () => {
+      await mkdir(root, { recursive: true });
+      const out = join(root, "em.json");
+      const { logs, deps } = logsOf();
+      expect(
+        await legEchoMode(
+          deps(() => writeOut(out, { binarySha256: sha("other") })),
+          "t",
+          on(out),
+        ),
+      ).toBeUndefined();
+      expect(logs.join("\n")).toContain("LEG EM REFUSED: its output names binary sha256");
+      expect(
+        await legEchoMode(
+          deps(() => writeOut(out, { sidecarSha256: sha("other") })),
+          "t",
+          on(out),
+        ),
+      ).toBeUndefined();
+      expect(logs.join("\n")).toContain("LEG EM REFUSED: it measured sidecar sha256");
+    });
+
+    test("no echoModeFacts dep runs nothing; no sidecar runs nothing and says so", async () => {
+      const { logs } = logsOf();
+      expect(
+        await legEchoMode(
+          { log: async () => undefined, now: () => "t" } as unknown as UpdateDeps,
+          "t",
+          {
+            note: "n",
+          },
+        ),
+      ).toBeUndefined();
+      let calls = 0;
+      const { deps } = logsOf();
+      const d = deps(async () => {
+        calls++;
+      });
+      const d2 = { ...d, log: async (s: string) => void logs.push(s) } as UpdateDeps;
+      expect(await legEchoMode(d2, "t", { note: "sidecar build failed" })).toBeUndefined();
+      expect(calls).toBe(0);
+      expect(logs.join("\n")).toContain("leg EM not run: no .NET sidecar (sidecar build failed)");
+    });
+
+    test("mergeEchoDropFacts: ED's key and EM's keys, each alone or together", () => {
+      const ed = { "echo-drop-leg": "matches" };
+      const em = { "echo-drop:sidecar": "matches" };
+      expect(mergeEchoDropFacts(undefined, undefined)).toBeUndefined();
+      expect(mergeEchoDropFacts(ed, undefined)).toEqual(ed);
+      expect(mergeEchoDropFacts(undefined, em)).toEqual(em);
+      expect(mergeEchoDropFacts(ed, em)).toEqual({ ...ed, ...em });
+    });
+
+    /** The dep a real gate would run: names the binary's and the sidecar's own sha256 from disk. */
+    const realish =
+      (facts: unknown[], over: Record<string, unknown> = {}) =>
+      async (binary: string, outFile: string) => {
+        const h = async (p: string) => sha((await readFile(p)).toString());
+        await writeFile(
+          outFile,
+          JSON.stringify({
+            binarySha256: await h(binary),
+            sidecarSha256: await h(join(dirname(binary), "dotnet-sidecar", "AlDotNetSidecar.dll")),
+            assemblyDirs: await asmDirs(),
+            assemblyHash: ASM_HASH,
+            assemblyFiles: 2,
+            requests: 600,
+            pool: 4,
+            facts,
+            ...over,
+          }),
+        );
+      };
+    /** A gate's deps with the echo-mode entry the gate config would hold. */
+    const withEm = <T extends UpdateDeps>(d: T, extra: Record<string, unknown>): T =>
+      ({ ...d, echoModeConfig: echoConfig, ...extra }) as T;
+
+    test("a candidate's pass runs leg EM on its binary and records the keys, ED's key and the sidecar sha in .gated and the row", async () => {
+      await setupPinned();
+      const f = edgeOf({
+        ...pinnedPass,
+        legs: { ...legsFor("pass"), ED: "pass" },
+        edMeasured: true,
+      });
+      const deps = withEm(f.deps, {
+        buildSidecar: sidecarBuilt,
+        echoModeFacts: realish(ALL_MATCH),
+      });
+      expect(await edgeOnce(deps)).toBe("pass");
+      const want = {
+        "echo-drop-leg": "matches",
+        "echo-drop:sidecar": "matches",
+        "echo-drop:sidecar+stop": "matches",
+      };
+      const dirs = await asmDirs();
+      const g = await gatedOf(EDGE_DIR);
+      expect(g.echoDropFacts).toEqual(want);
+      expect(g.echoDropSidecarSha).toBe(sha("dll"));
+      // the folders and the depth the keys were measured under go with them (the consumer matches both)
+      expect([
+        g.echoDropAssemblyDirs,
+        g.echoDropAssemblyHash,
+        g.echoDropAssemblyFiles,
+        g.echoDropRequests,
+      ]).toEqual([dirs, ASM_HASH, 2, 600]);
+      const [r] = await ledger();
+      expect(r.echoDropFacts).toEqual(want);
+      expect(r.echoDropSidecarSha).toBe(sha("dll"));
+      expect([r.echoDropAssemblyHash, r.echoDropAssemblyFiles, r.echoDropRequests]).toEqual([
+        ASM_HASH,
+        2,
+        600,
+      ]);
+      // S1. Red: spread the path fields (echoModeRecordFields, emSource) into the ledger row again: a machine path is
+      // committed to a public repo. The row keeps the list only as its sha.
+      expect(r.echoDropAssemblyDirs).toBeUndefined();
+      expect(r.echoDropConfigPath).toBeUndefined();
+      const strings: string[] = [];
+      const walk = (v: unknown): void => {
+        if (typeof v === "string") strings.push(v);
+        else if (Array.isArray(v)) for (const x of v) walk(x);
+        else if (v !== null && typeof v === "object") for (const x of Object.values(v)) walk(x);
+      };
+      walk(r);
+      expect(strings.length).toBeGreaterThan(5);
+      for (const s of strings) {
+        expect(s.startsWith("/"), s).toBe(false);
+        expect(/^[A-Za-z]:[\\/]/.test(s), s).toBe(false);
+      }
+      // Red: leave the sha out of the row, or hash the list another way (one per line, joined with "\n").
+      const listSha = createHash("sha256").update(dirs.join("\n")).digest("hex");
+      expect(r.echoDropAssemblyDirsSha).toBe(listSha);
+      expect(g.echoDropAssemblyDirsSha).toBe(listSha);
+      // Red: leave echoDropPool out of echoModeRecordFields (or off the ledger row): the provenance would be lost.
+      expect([g.echoDropPool, r.echoDropPool]).toEqual([4, 4]);
+    });
+
+    test("the folder-list sha keeps the config ORDER and joins with a newline (several folders)", () => {
+      // Red: sort the list before hashing, or join with "," (one folder cannot tell either apart).
+      const dirs = ["/z/later", "/a/first"];
+      expect(assemblyDirsSha(dirs)).toBe(sha("/z/later\n/a/first"));
+      expect(assemblyDirsSha(dirs)).not.toBe(assemblyDirsSha(["/a/first", "/z/later"]));
+      expect(assemblyDirsSha(dirs)).not.toBe(sha("/z/later,/a/first"));
+    });
+
+    test("a leg EM that throws, or names another sidecar, records nothing and the pass stands", async () => {
+      for (const echoModeFacts of [
+        async () => {
+          throw new Error("timeout: exit 124");
+        },
+        realish(ALL_MATCH, { sidecarSha256: sha("other") }),
+        realish(ALL_MATCH, { assemblyDirs: ["/not/the/configured/folder"] }),
+      ]) {
+        await rm(root, { recursive: true, force: true });
+        await setupPinned();
+        const f = edgeOf(pinnedPass);
+        expect(await edgeOnce(withEm(f.deps, { buildSidecar: sidecarBuilt, echoModeFacts }))).toBe(
+          "pass",
+        );
+        const g = await gatedOf(EDGE_DIR);
+        expect(g.echoDropFacts).toBeUndefined();
+        expect(g.echoDropSidecarSha).toBeUndefined();
+        expect(g.echoDropAssemblyDirs).toBeUndefined();
+      }
+    });
+
+    test("a gate with no echo-mode entry records no echo-drop:* key, and the pass stands", async () => {
+      await setupPinned();
+      const f = edgeOf(pinnedPass);
+      let calls = 0;
+      const deps = {
+        ...f.deps,
+        buildSidecar: sidecarBuilt,
+        echoModeFacts: async () => {
+          calls++;
+        },
+      };
+      expect(await edgeOnce(deps)).toBe("pass");
+      expect(calls).toBe(0);
+      const g = await gatedOf(EDGE_DIR);
+      expect(g.echoDropSidecarSha).toBeUndefined();
+      expect(g.echoDropAssemblyDirs).toBeUndefined();
+    });
+
+    // R1371 (PR-718): a skipped EM may not read as a full pass. Red: drop `not(...)` on the no-config exit (nothing
+    // noted), drop the status from the record, the not-a-full-pass line or the pass line's suffix, or the final suffix.
+    test("a skipped leg EM shows in the record, a line of its own, the pass line and the final line", async () => {
+      resetEmNotMeasured();
+      await setupPinned();
+      const f = edgeOf(pinnedPass);
+      const deps = { ...f.deps, buildSidecar: sidecarBuilt, echoModeFacts: async () => {} };
+      expect(await edgeOnce(deps)).toBe("pass");
+      const why = `skipped (no echo-mode config: ${ECHO_MODE_CONFIG_FILE} is missing or empty)`;
+      const tag = [...f.seen.logs.join("\n").matchAll(/ (\S+): EM: /g)].map((m) => m[1])[0];
+      expect(tag).toBeDefined();
+      expect(emNotMeasuredOf(tag ?? "")).toBe(why);
+      expect((await gatedOf(EDGE_DIR)).echoModeStatus).toBe(why);
+      const logs = f.seen.logs.join("\n");
+      expect(logs).toContain(`EM: ${why}: not a full pass`);
+      expect(logs).toMatch(
+        new RegExp(`current -> .*\\(a line for R586\\); EM: ${why.replace(/[()]/g, "\\$&")}`),
+      );
+      expect(emFinalSuffix()).toBe(`; EM: ${why} on ${tag}`);
+      resetEmNotMeasured();
+    });
+
+    // R1371: the other direction. Red: note every leg EM, or keep an earlier note for a tag whose EM then measured.
+    test("a leg EM that records keys leaves no status, no suffix and no not-a-full-pass line", async () => {
+      resetEmNotMeasured();
+      await setupPinned();
+      const f = edgeOf({
+        ...pinnedPass,
+        legs: { ...legsFor("pass"), ED: "pass" },
+        edMeasured: true,
+      });
+      const deps = withEm(f.deps, {
+        buildSidecar: sidecarBuilt,
+        echoModeFacts: realish(ALL_MATCH),
+      });
+      expect(await edgeOnce(deps)).toBe("pass");
+      expect((await gatedOf(EDGE_DIR)).echoModeStatus).toBeUndefined();
+      expect(f.seen.logs.join("\n")).not.toContain("not a full pass");
+      expect(emFinalSuffix()).toBe("");
+    });
+
+    // R1371: each kind of shortfall is named. Red: note any of them as a skip of another kind, or not at all.
+    test("leg EM names why it measured nothing: no sidecar, refused, failed, no matching key", async () => {
+      resetEmNotMeasured();
+      const { deps } = logsOf();
+      const out = join(root, "em.json");
+      await mkdir(root, { recursive: true });
+      await legEchoMode(
+        deps(async () => {}),
+        "a",
+        { note: "n" },
+      );
+      await legEchoMode(
+        deps(() => writeOut(out, { binarySha256: sha("other") })),
+        "b",
+        on(out),
+      );
+      await legEchoMode(
+        deps(async () => undefined),
+        "c",
+        on(out),
+      );
+      await legEchoMode(
+        // both facts (the parser refuses a missing one), neither measured as matching
+        deps(() =>
+          writeOut(out, {
+            facts: [
+              entry("echo-drop:sidecar", "diverged", true),
+              entry("echo-drop:sidecar+stop", "matches", false),
+            ],
+          }),
+        ),
+        "d",
+        on(out),
+      );
+      await legEchoMode(
+        deps(() => writeOut(out)),
+        "e",
+        on(out),
+      );
+      expect(["a", "b", "c", "d", "e"].map(emNotMeasuredOf)).toEqual([
+        "skipped (no .NET sidecar)",
+        "refused (its output names another binary)",
+        "failed (nothing recorded)",
+        "ran, but no key was measured as matching (nothing recorded)",
+        undefined,
+      ]);
+      // a later EM on the same tag that measures clears the earlier note
+      await legEchoMode(
+        deps(() => writeOut(out)),
+        "a",
+        on(out),
+      );
+      expect(emNotMeasuredOf("a")).toBeUndefined();
+      resetEmNotMeasured();
+    });
+
+    // The config file leg EM read goes into .gated and the row whenever leg EM RAN, whatever its outcome.
+    // Red: write the two fields only when leg EM recorded keys (the throwing run and the no-config run would lose them),
+    // or drop them from the ledger row.
+    test("a leg EM that ran records the config file's path and sha256, present or missing, with or without keys", async () => {
+      const file = join(root, ECHO_MODE_CONFIG_FILE);
+      const want = sha("the-config-text");
+      // present, and leg EM fails: no keys, yet the file it read is named
+      await setupPinned();
+      const f1 = edgeOf(pinnedPass);
+      const present = withEm(f1.deps, {
+        buildSidecar: sidecarBuilt,
+        echoModeConfigSource: async () => ({ path: file, sha256: want }),
+        echoModeFacts: async () => {
+          throw new Error("timeout: exit 124");
+        },
+      });
+      expect(await edgeOnce(present)).toBe("pass");
+      const g1 = await gatedOf(EDGE_DIR);
+      expect(g1.echoDropFacts).toBeUndefined();
+      expect([g1.echoDropConfigPath, g1.echoDropConfigSha]).toEqual([file, want]);
+      const [r1] = await ledger();
+      // S1: the committed row names no path, only the sha (the path stays in .gated)
+      expect(r1.echoDropConfigPath).toBeUndefined();
+      expect(r1.echoDropConfigSha).toBe(want);
+      // missing: the no-config exit still says what it looked for
+      await rm(root, { recursive: true, force: true });
+      await setupPinned();
+      const f2 = edgeOf(pinnedPass);
+      const missing = {
+        ...f2.deps,
+        buildSidecar: sidecarBuilt,
+        echoModeConfigSource: async () => ({ path: file, sha256: "missing" }),
+        echoModeFacts: async () => {},
+      };
+      expect(await edgeOnce(missing)).toBe("pass");
+      const g2 = await gatedOf(EDGE_DIR);
+      expect([g2.echoDropConfigPath, g2.echoDropConfigSha]).toEqual([file, "missing"]);
+      expect(g2.echoDropSidecarSha).toBeUndefined();
+      const [r2] = await ledger();
+      // S1: the committed row names no path, only the sha
+      expect(r2.echoDropConfigPath).toBeUndefined();
+      expect(r2.echoDropConfigSha).toBe("missing");
+    });
+
+    // Red: spread the old .gated's two fields into a re-gate's record.
+    test("a --regate replaces the old config path and sha256, and a leg EM that did not run leaves none", async () => {
+      await setup();
+      const gatedFile = join(await current(), ".gated");
+      const old = JSON.parse(await readFile(gatedFile, "utf8"));
+      await writeFile(
+        gatedFile,
+        JSON.stringify({
+          ...old,
+          echoDropConfigPath: "/old/echo-mode.config.json",
+          echoDropConfigSha: sha("old-config"),
+        }),
+      );
+      const file = join(root, ECHO_MODE_CONFIG_FILE);
+      const { deps } = fake({ outcome: "pass", receiptSha: sha("alpha2") });
+      deps.versionOf = async () => "alrunner 3.0.0-alpha.2 (91253f2d6)";
+      const regated = withEm(deps, {
+        buildSidecar: sidecarBuilt,
+        echoModeConfigSource: async () => ({ path: file, sha256: "missing" }),
+        echoModeFacts: realish(ALL_MATCH),
+      });
+      expect(await updateOnce(regated, { regateAt: REGATE_COMMIT })).toEqual(["pass"]);
+      const g = JSON.parse(await readFile(gatedFile, "utf8"));
+      expect([g.echoDropConfigPath, g.echoDropConfigSha]).toEqual([file, "missing"]);
+      const { deps: d2 } = fake({ outcome: "pass", receiptSha: sha("alpha2") });
+      d2.versionOf = async () => "alrunner 3.0.0-alpha.2 (91253f2d6)";
+      expect(
+        await updateOnce({ ...d2, buildSidecar: sidecarBuilt }, { regateAt: REGATE_COMMIT }),
+      ).toEqual(["pass"]);
+      const g2 = JSON.parse(await readFile(gatedFile, "utf8"));
+      expect(g2.echoDropConfigPath).toBeUndefined();
+      expect(g2.echoDropConfigSha).toBeUndefined();
+    });
+
+    // R1371 (PR-718): the carry rule. Red: never carry (the second regate starts a daemon), carry without comparing EM's
+    // code sha (the third regate keeps the old keys with no daemon), or write no echoDropCodeSha (nothing ever carries).
+    test("a --regate with the same binary, sidecar, config, folders and EM code carries EM's keys with no daemon; new EM code re-runs it", async () => {
+      await setup();
+      const gatedFile = join(await current(), ".gated");
+      const file = join(root, ECHO_MODE_CONFIG_FILE);
+      let calls = 0;
+      // the folders' real fingerprint, as the real leg EM records it (the carry compares it: PR-718 review #1)
+      await writeFile(join((await asmDirs())[0] ?? "", "A.dll"), "a");
+      const fp = await assemblyFingerprint(await asmDirs());
+      const counted = async (binary: string, outFile: string) => {
+        calls++;
+        await realish(ALL_MATCH, { assemblyHash: fp.hash, assemblyFiles: fp.files })(
+          binary,
+          outFile,
+        );
+      };
+      const regate = async (code: string) => {
+        const { deps, seen } = fake({ outcome: "pass", receiptSha: sha("alpha2") });
+        deps.versionOf = async () => "alrunner 3.0.0-alpha.2 (91253f2d6)";
+        const d = withEm(deps, {
+          buildSidecar: sidecarBuilt,
+          echoModeConfigSource: async () => ({ path: file, sha256: sha("the-config") }),
+          echoModeFacts: counted,
+          emCodeSha: async () => code,
+        });
+        expect(await updateOnce(d, { regateAt: REGATE_COMMIT })).toEqual(["pass"]);
+        return { g: JSON.parse(await readFile(gatedFile, "utf8")), logs: seen.logs.join("\n") };
+      };
+      const keys = { "echo-drop:sidecar": "matches", "echo-drop:sidecar+stop": "matches" };
+      const first = await regate(sha("code-1"));
+      expect(calls).toBe(1);
+      expect(first.g.echoDropFacts).toMatchObject(keys);
+      expect(first.g.echoDropCodeSha).toBe(sha("code-1"));
+      const second = await regate(sha("code-1"));
+      expect(calls).toBe(1);
+      expect(second.logs).toContain("leg EM carried from the record gated at");
+      expect(second.g.echoDropFacts).toMatchObject(keys);
+      expect(second.g.echoDropSidecarSha).toBe(first.g.echoDropSidecarSha);
+      expect(second.g.echoDropAssemblyDirsSha).toBe(first.g.echoDropAssemblyDirsSha);
+      expect(second.g.echoDropCodeSha).toBe(sha("code-1"));
+      expect(second.g.echoModeStatus).toBeUndefined();
+      const third = await regate(sha("code-2"));
+      expect(calls).toBe(2);
+      expect(third.logs).not.toContain("leg EM carried");
+      expect(third.g.echoDropCodeSha).toBe(sha("code-2"));
+      // new DLL bytes at the same folder path, same size, later mtime: EM runs again
+      const dll = join((await asmDirs())[0] ?? "", "A.dll");
+      await writeFile(dll, "b");
+      const { utimes } = await import("node:fs/promises");
+      await utimes(dll, new Date(), new Date(Date.now() + 60_000));
+      await regate(sha("code-2"));
+      expect(calls).toBe(3);
+    });
+
+    // R1371: each carry-key input, one at a time. Red: drop any one compare in carryEchoMode.
+    test("carryEchoMode carries only when every input equals the record's", async () => {
+      resetEmNotMeasured();
+      const dirs = await asmDirs();
+      await writeFile(join(dirs[0] ?? "", "A.dll"), "a");
+      const fp = await assemblyFingerprint(dirs);
+      const base = {
+        binarySha256: sha("bin"),
+        echoDropFacts: { "echo-drop-leg": "matches", "echo-drop:sidecar": "matches" },
+        echoDropSidecarSha: sha("sc"),
+        echoDropConfigSha: sha("cfg"),
+        echoDropCodeSha: sha("code"),
+        echoDropAssemblyDirs: dirs,
+        echoDropAssemblyDirsSha: assemblyDirsSha(dirs),
+        echoDropAssemblyHash: fp.hash,
+        echoDropAssemblyFiles: fp.files,
+        echoDropRequests: 600,
+        echoDropPool: 4,
+        gatedAt: "g",
+      } as unknown as GatedBuild;
+      const { deps } = logsOf();
+      const d = {
+        ...deps(async () => {}),
+        echoModeConfigSource: async () => ({ path: "/x", sha256: sha("cfg") }),
+      } as UpdateDeps;
+      const on = { binarySha256: sha("bin"), sidecarSha256: sha("sc"), codeSha: sha("code") };
+      const got = await carryEchoMode(d, "t", base, on);
+      // only EM's own keys are carried (ED's key is leg ED's, measured fresh every pass)
+      expect(got?.facts).toEqual({ "echo-drop:sidecar": "matches" });
+      expect(got?.requests).toBe(600);
+      const other = sha("other");
+      const differs: [
+        string,
+        GatedBuild,
+        typeof on | (Omit<typeof on, "codeSha"> & { codeSha: undefined }),
+        UpdateDeps,
+      ][] = [
+        ["binary", base, { ...on, binarySha256: other }, d],
+        ["sidecar", base, { ...on, sidecarSha256: other }, d],
+        ["code", base, { ...on, codeSha: other }, d],
+        ["code unknown", base, { ...on, codeSha: undefined }, d],
+        [
+          "config",
+          base,
+          on,
+          { ...d, echoModeConfigSource: async () => ({ path: "/x", sha256: other }) },
+        ],
+        [
+          "config missing",
+          base,
+          on,
+          { ...d, echoModeConfigSource: async () => ({ path: "/x", sha256: "missing" }) },
+        ],
+        ["folders", { ...base, echoDropAssemblyDirsSha: other } as GatedBuild, on, d],
+        ["folder contents", { ...base, echoDropAssemblyHash: other } as GatedBuild, on, d],
+        [
+          "folder file count",
+          { ...base, echoDropAssemblyFiles: fp.files + 1 } as GatedBuild,
+          on,
+          d,
+        ],
+        [
+          "no EM key",
+          { ...base, echoDropFacts: { "echo-drop-leg": "matches" } } as unknown as GatedBuild,
+          on,
+          d,
+        ],
+        [
+          "no code sha recorded",
+          { ...base, echoDropCodeSha: undefined } as unknown as GatedBuild,
+          on,
+          d,
+        ],
+      ];
+      for (const [what, g, o, dd] of differs)
+        expect([what, await carryEchoMode(dd, "t", g, o)]).toEqual([what, undefined]);
+    });
+
+    // R1371: what the code sha covers. Red: leave a file out of the hash loop, hash only one of the two checkouts, or
+    // leave out the worktree's fact list (PR-718 review #2).
+    test("emCodeSha moves when any EM code file changes in the worktree OR this checkout, or the worktree's fact list does", async () => {
+      const made: string[] = [];
+      const checkout = async (facts?: readonly string[]) => {
+        const repo = await mkdtemp(join(tmpdir(), "lethal-r1371-code-"));
+        made.push(repo);
+        for (const f of EM_CODE_FILES) {
+          await mkdir(dirname(join(repo, f)), { recursive: true });
+          await writeFile(join(repo, f), `// ${f}\n`);
+        }
+        if (facts !== undefined) {
+          const pins = join(repo, "packages/runner/src/al-runner-v3-pins.ts");
+          await mkdir(dirname(pins), { recursive: true });
+          await writeFile(pins, `export const ECHO_MODE_FACTS = ${JSON.stringify(facts)};\n`);
+        }
+        return repo;
+      };
+      try {
+        const two = ["echo-drop:sidecar", "echo-drop:sidecar+stop"];
+        const wt = await checkout(two);
+        const self = await checkout();
+        const a = await emCodeSha(wt, self);
+        expect(await emCodeSha(wt, self)).toBe(a);
+        for (const root of [wt, self])
+          for (const f of EM_CODE_FILES) {
+            await writeFile(join(root, f), `// ${f} changed\n`);
+            expect([root, f, await emCodeSha(wt, self)]).not.toEqual([root, f, a]);
+            await writeFile(join(root, f), `// ${f}\n`);
+          }
+        expect(await emCodeSha(wt, self)).toBe(a);
+        // the same files, another fact list in the worktree (a fresh folder: an imported module is cached by path)
+        expect(await emCodeSha(await checkout(two), self)).toBe(a);
+        expect(await emCodeSha(await checkout(["echo-drop:sidecar"]), self)).not.toBe(a);
+        // a worktree whose pins export no fact list: refused, so the carry (which catches) runs EM
+        const none = await checkout();
+        await writeFile(
+          join(none, "packages/runner/src/al-runner-v3-pins.ts"),
+          "export const X = 1;\n",
+        );
+        await expect(emCodeSha(none, self)).rejects.toThrow("exports no ECHO_MODE_FACTS");
+      } finally {
+        for (const d of made) await rm(d, { recursive: true, force: true });
+      }
+    });
+
+    // R1371: the file list keeps up with EM's imports, followed import by import (PR-718 review #3). Red: add a repo
+    // import to a listed file without listing it, or check only the two EM files' own imports.
+    test("every repo import of every EM code file is in EM_CODE_FILES or EM_CODE_EXEMPT", async () => {
+      const repo = dirname(import.meta.dir);
+      const listed = new Set([...EM_CODE_FILES, ...Object.keys(EM_CODE_EXEMPT)]);
+      // the walk's reach: al-runner-rows.ts is imported only by listed files, never by the two EM files themselves
+      expect(EM_CODE_FILES).toContain("packages/runner/src/al-runner-rows.ts");
+      // the ruling (option b): the backend is hashed, and only it goes unwalked; an unwalked file must be hashed
+      expect(EM_CODE_FILES).toContain("packages/runner/src/al-runner-v3-backend.ts");
+      expect(Object.keys(EM_CODE_UNWALKED)).toEqual([
+        "packages/runner/src/al-runner-v3-backend.ts",
+      ]);
+      for (const f of EM_CODE_FILES) {
+        if (f in EM_CODE_UNWALKED) continue;
+        const src = await readFile(join(repo, f), "utf8");
+        for (const m of src.matchAll(/from "([^"]+)"/g)) {
+          const spec = m[1] ?? "";
+          if (spec.startsWith("node:")) continue;
+          const target = spec.startsWith(".")
+            ? relative(repo, resolve(dirname(join(repo, f)), spec)).replace(/(\.ts)?$/, ".ts")
+            : spec;
+          expect([f, spec, listed.has(target)]).toEqual([f, spec, true]);
+        }
+      }
+    });
+
+    // Red: log nothing of the evidence, log more than its first 500 chars, or copy it into the record or the row.
+    test("the log prints the first 500 chars of each unmeasurable key's evidence; .gated and the ledger row carry none", async () => {
+      const long = `EVIDENCE-HEAD ${"y".repeat(600)} EVIDENCE-TAIL`;
+      const withEvidence = [
+        { ...entry("echo-drop:sidecar", "unmeasurable", false), evidence: long },
+        { ...entry("echo-drop:sidecar+stop", "unmeasurable", false), evidence: long },
+      ];
+      // the leg alone: the log line
+      await mkdir(root, { recursive: true });
+      const out = join(root, "em.json");
+      const { logs, deps } = logsOf();
+      expect(
+        await legEchoMode(
+          deps(() => writeOut(out, { facts: withEvidence })),
+          "t",
+          on(out),
+        ),
+      ).toBeUndefined();
+      const lines = logs.filter((l) => l.includes("evidence: EVIDENCE-HEAD"));
+      expect(lines).toHaveLength(2);
+      for (const l of lines) {
+        expect(l).toContain(long.slice(0, 500));
+        expect(l).not.toContain(long.slice(0, 501));
+        expect(l).not.toContain("EVIDENCE-TAIL");
+      }
+      // Red (gap 6): log only unmeasurable keys' evidence (a diverged key's rows would never reach the log).
+      const divLog = logsOf();
+      await legEchoMode(
+        divLog.deps(() =>
+          writeOut(out, {
+            facts: [
+              { ...entry("echo-drop:sidecar", "diverged", true), evidence: long },
+              entry("echo-drop:sidecar+stop", "matches", true),
+            ],
+          }),
+        ),
+        "t",
+        on(out),
+      );
+      const divLines = divLog.logs.filter((l) =>
+        l.includes("echo-drop:sidecar evidence: EVIDENCE-HEAD"),
+      );
+      expect(divLines).toHaveLength(1);
+      expect(divLines[0]).toContain(long.slice(0, 500));
+      expect(divLines[0]).not.toContain(long.slice(0, 501));
+      // a whole gate whose leg EM carries evidence on one key and records the other: no evidence in either record
+      await rm(root, { recursive: true, force: true });
+      await setupPinned();
+      const f = edgeOf(pinnedPass);
+      const gate = withEm(f.deps, {
+        buildSidecar: sidecarBuilt,
+        echoModeFacts: realish([
+          { ...entry("echo-drop:sidecar", "unmeasurable", false), evidence: long },
+          entry("echo-drop:sidecar+stop", "matches", true),
+        ]),
+      });
+      expect(await edgeOnce(gate)).toBe("pass");
+      const g = await gatedOf(EDGE_DIR);
+      expect(g.echoDropFacts).toEqual({ "echo-drop:sidecar+stop": "matches" });
+      expect(JSON.stringify(g)).not.toContain("EVIDENCE-HEAD");
+      expect(JSON.stringify(g)).not.toContain("evidence");
+      const [r] = await ledger();
+      expect(JSON.stringify(r)).not.toContain("EVIDENCE-HEAD");
+      expect(JSON.stringify(r)).not.toContain("evidence");
+    });
+
+    // Red: drop `!ran ||` in echoModeSourceFields (a gate whose leg EM did not run would still name a config file).
+    test("with no sidecar built and both leg EM deps wired, no config path or sha256 is recorded", async () => {
+      await setupPinned();
+      const f = edgeOf(pinnedPass);
+      let calls = 0;
+      const deps = withEm(f.deps, {
+        buildSidecar: async () => {
+          throw new Error("dotnet publish: exit 1");
+        },
+        echoModeConfigSource: async () => ({
+          path: join(root, ECHO_MODE_CONFIG_FILE),
+          sha256: sha("config"),
+        }),
+        echoModeFacts: async () => {
+          calls++;
+        },
+      });
+      expect(await edgeOnce(deps)).toBe("pass");
+      expect(calls).toBe(0);
+      const g = await gatedOf(EDGE_DIR);
+      expect(g.echoDropConfigPath).toBeUndefined();
+      expect(g.echoDropConfigSha).toBeUndefined();
+      const [r] = await ledger();
+      expect(r.echoDropConfigPath).toBeUndefined();
+      expect(r.echoDropConfigSha).toBeUndefined();
+    });
+
+    test("with no sidecar built, leg EM does not run", async () => {
+      await setupPinned();
+      const f = edgeOf(pinnedPass);
+      let calls = 0;
+      const deps = withEm(f.deps, {
+        buildSidecar: async () => {
+          throw new Error("dotnet publish: exit 1");
+        },
+        echoModeFacts: async () => {
+          calls++;
+        },
+      });
+      expect(await edgeOnce(deps)).toBe("pass");
+      expect(calls).toBe(0);
+      expect((await gatedOf(EDGE_DIR)).echoDropFacts).toBeUndefined();
+    });
+
+    test("a gate that does not pass runs no leg EM", async () => {
+      await setupPinned();
+      let calls = 0;
+      const f = edgeOf({
+        ...pinnedPass,
+        legs: { ...legsFor("pass"), K: "gate-fail" } as Record<string, string>,
+      });
+      const deps = withEm(f.deps, {
+        buildSidecar: sidecarBuilt,
+        echoModeFacts: async () => {
+          calls++;
+        },
+      });
+      expect(await edgeOnce(deps)).toBe("gate-fail");
+      expect(calls).toBe(0);
+    });
+
+    // Red: spread the old .gated's echoDropFacts or echoDropSidecarSha into a re-gate's record.
+    test("a --regate replaces the old keys and the old sidecar sha with this gate's", async () => {
+      await setup();
+      const gatedFile = join(await current(), ".gated");
+      const old = JSON.parse(await readFile(gatedFile, "utf8"));
+      await writeFile(
+        gatedFile,
+        JSON.stringify({
+          ...old,
+          echoDropFacts: { "echo-drop:sidecar": "matches", "echo-drop:sidecar+stop": "matches" },
+          echoDropSidecarSha: sha("old-sidecar"),
+          echoDropAssemblyDirs: ["/old/folder"],
+          echoDropAssemblyHash: sha("old-listing"),
+          echoDropAssemblyFiles: 9,
+          echoDropRequests: 40,
+          echoDropPool: 9,
+        }),
+      );
+      const { deps } = fake({ outcome: "pass", receiptSha: sha("alpha2") });
+      deps.versionOf = async () => "alrunner 3.0.0-alpha.2 (91253f2d6)";
+      const regated = withEm(deps, {
+        buildSidecar: sidecarBuilt,
+        // a file names exactly the two facts: one that did not match is present but not recorded
+        echoModeFacts: realish([
+          entry("echo-drop:sidecar", "diverged", true),
+          entry("echo-drop:sidecar+stop", "matches", true),
+        ]),
+      });
+      expect(await updateOnce(regated, { regateAt: REGATE_COMMIT })).toEqual(["pass"]);
+      const g = JSON.parse(await readFile(gatedFile, "utf8"));
+      expect(g.echoDropFacts).toEqual({ "echo-drop:sidecar+stop": "matches" });
+      expect(g.echoDropSidecarSha).toBe(sha("dll"));
+      expect(g.echoDropAssemblyDirs).toEqual(await asmDirs());
+      expect(g.echoDropAssemblyHash).toBe(ASM_HASH);
+      expect(g.echoDropRequests).toBe(600);
+      // Red: spread the old .gated's echoDropPool (9) into a re-gate's record instead of this run's.
+      expect(g.echoDropPool).toBe(4);
+      // and a re-gate whose leg EM records nothing leaves none of the old ones
+      const { deps: d2 } = fake({ outcome: "pass", receiptSha: sha("alpha2") });
+      d2.versionOf = async () => "alrunner 3.0.0-alpha.2 (91253f2d6)";
+      expect(
+        await updateOnce({ ...d2, buildSidecar: sidecarBuilt }, { regateAt: REGATE_COMMIT }),
+      ).toEqual(["pass"]);
+      const g2 = JSON.parse(await readFile(gatedFile, "utf8"));
+      expect(g2.echoDropFacts).toBeUndefined();
+      expect(g2.echoDropSidecarSha).toBeUndefined();
+      expect(g2.echoDropAssemblyDirs).toBeUndefined();
+      expect(g2.echoDropAssemblyHash).toBeUndefined();
+      expect(g2.echoDropAssemblyFiles).toBeUndefined();
+      expect(g2.echoDropRequests).toBeUndefined();
+      expect(g2.echoDropPool).toBeUndefined();
+    });
+  });
+
   test("R886: no buildSidecar dep, no sidecar fields at all", async () => {
     await setupPinned();
     expect(await edgeOnce(edgeOf(pinnedPass).deps)).toBe("pass");
@@ -2058,7 +3644,7 @@ linuxOnly("R814: the two tracks", () => {
     await setupPinned();
     const { deps, seen } = edgeOf({
       ...pinnedPass,
-      pinsMovedAt: [GATED_COMMIT],
+      inputsMovedAt: { [GATED_COMMIT]: ["packages/runner/src/al-runner-v3-pins.ts"] },
       realSha: true,
     });
     expect(await edgeOnce(deps)).toBe("pass");
@@ -2211,6 +3797,25 @@ linuxOnly("R814: the two tracks", () => {
     fail = false;
     await publishPending(deps);
     expect(await readFile(join(root, "gated-builds.published"), "utf8")).toBe("edge-c893e3633\n");
+  });
+
+  test("R1208: red reader tests are logged as a REFUSAL a person decides, never as a retry", async () => {
+    await setupPinned();
+    const { deps, seen } = edgeOf({
+      ...pinnedPass,
+      tags: ["edge"],
+      publish: async (e) => {
+        throw new GatedBuildsReaderTestsError(
+          e.map((x) => x.id),
+          "(fail) PR-256 rule 7 > pin",
+        );
+      },
+    });
+    await dailyOnce(deps);
+    const log = seen.logs.join("\n");
+    expect(log).toContain("gated-builds rows REFUSED: gated-builds publish refused (R1208)");
+    expect(log).toContain("(fail) PR-256 rule 7 > pin; a person decides");
+    expect(log).not.toContain("next run retries");
   });
 
   test("release candidates count the ledger too: a passed release is not re-gated", async () => {
@@ -2442,8 +4047,10 @@ linuxOnly("PR-255: --main", () => {
 
   test("the lock: a held .gate.lock skips the run, gates nothing", async () => {
     const bin = await setupEdge();
-    await writeFile(join(root, ".gate.lock"), JSON.stringify({ pid: 4242, startedAt: "t" }));
-    const { deps, seen } = mainFake({ procs: { 4242: "bun scripts/al-runner-v3-update.ts" } });
+    await writeFile(join(root, ".gate.lock"), JSON.stringify({ pid: otherPid(), startedAt: "t" }));
+    const { deps, seen } = mainFake({
+      procs: { [otherPid()]: "bun scripts/al-runner-v3-update.ts" },
+    });
     expect(await mainOnce(deps, bin)).toBe("skipped");
     expect(seen.gates).toEqual([]);
   });
@@ -2452,6 +4059,8 @@ linuxOnly("PR-255: --main", () => {
 describe("R814: publishToMaster, on real git repositories", () => {
   /** Master's hand pins, as `--pin-digests` reports them. */
   const digestsOf = async () => ({ "root-pin": sha("d") });
+  /** R1208: master's reader tests, green. */
+  const readerTestsOf = async () => {};
   const row = (id: string, from = "root-pin") => ({
     id,
     track: "edge",
@@ -2503,7 +4112,7 @@ describe("R814: publishToMaster, on real git repositories", () => {
   test("adds the row in one [skip ci] commit touching only the file; a second run adds nothing", async () => {
     const { clone, worktree } = await repos();
     const e = row("b") as unknown as GatedBuildEntry;
-    const o = { repo: clone, worktree, digestsOf };
+    const o = { repo: clone, worktree, digestsOf, readerTestsOf };
     expect(await publishToMaster([e], o)).toEqual({ published: ["b"], refused: [] });
     expect(onMaster(clone)).toEqual(["b"]);
     expect(git(clone, "log", "-1", "--format=%s", "origin/master")).toContain("[skip ci]");
@@ -2518,7 +4127,12 @@ describe("R814: publishToMaster, on real git repositories", () => {
     const { clone, worktree } = await repos();
     const bad = row("a", "unmerged-pin") as unknown as GatedBuildEntry;
     const good = row("b") as unknown as GatedBuildEntry;
-    const r = await publishToMaster([bad, good], { repo: clone, worktree, digestsOf });
+    const r = await publishToMaster([bad, good], {
+      repo: clone,
+      worktree,
+      digestsOf,
+      readerTestsOf,
+    });
     expect(r.published).toEqual(["b"]);
     expect(r.refused.map((x) => x.id)).toEqual(["a"]);
     expect(r.refused[0]?.why).toContain("is no hand pin");
@@ -2532,7 +4146,12 @@ describe("R814: publishToMaster, on real git repositories", () => {
       readingsDigest: sha("an older pin"),
     } as unknown as GatedBuildEntry;
     const good = row("b") as unknown as GatedBuildEntry;
-    const r = await publishToMaster([stale, good], { repo: clone, worktree, digestsOf });
+    const r = await publishToMaster([stale, good], {
+      repo: clone,
+      worktree,
+      digestsOf,
+      readerTestsOf,
+    });
     expect(r.published).toEqual(["b"]);
     expect(r.refused[0]?.why).toContain("is not the pin a was gated by");
     expect(onMaster(clone)).toEqual(["b"]);
@@ -2567,6 +4186,7 @@ describe("R814: publishToMaster, on real git repositories", () => {
       repo: clone,
       worktree,
       digestsOf,
+      readerTestsOf,
     });
     expect(r.published).toEqual(["b"]);
     expect(onMaster(clone)).toEqual(["b"]);
@@ -2581,6 +4201,7 @@ describe("R814: publishToMaster, on real git repositories", () => {
         repo: clone,
         worktree,
         digestsOf,
+        readerTestsOf,
       }),
     ).rejects.toThrow();
     expect((await readFile(count, "utf8")).trim()).toBe("3");
@@ -2593,6 +4214,7 @@ describe("R814: publishToMaster, on real git repositories", () => {
       repo: clone,
       worktree,
       digestsOf,
+      readerTestsOf,
     });
     const other = join(top, "other");
     git(top, "clone", "-q", join(top, "origin.git"), other);
@@ -2607,10 +4229,82 @@ describe("R814: publishToMaster, on real git repositories", () => {
       repo: clone,
       worktree,
       digestsOf,
+      readerTestsOf,
     });
     git(clone, "fetch", "-q", "origin");
     expect(git(clone, "merge-base", "--is-ancestor", laneHead, "origin/master")).toBe("");
     expect(onMaster(clone)).toEqual(["b", "c"]);
+  });
+
+  test("R1208: the reader tests run on the worktree WITH the new row, before any commit", async () => {
+    const { clone, worktree } = await repos();
+    const seen: { ids: string[]; head: string }[] = [];
+    await publishToMaster([row("b") as unknown as GatedBuildEntry], {
+      repo: clone,
+      worktree,
+      digestsOf,
+      readerTestsOf: async (w) => {
+        const ids = JSON.parse(await readFile(join(w, GATED_BUILDS_FILE), "utf8")).map(
+          (e: { id: string }) => e.id,
+        );
+        seen.push({ ids, head: git(w, "log", "-1", "--format=%s") });
+      },
+    });
+    expect(seen).toEqual([{ ids: ["b"], head: "init" }]);
+    expect(onMaster(clone)).toEqual(["b"]);
+  });
+
+  test("R1208: a red reader test refuses by name; nothing is committed or pushed, and no retry runs", async () => {
+    const { clone, worktree } = await repos();
+    let runs = 0;
+    const planted = row("planted") as unknown as GatedBuildEntry;
+    const err = await publishToMaster([planted], {
+      repo: clone,
+      worktree,
+      digestsOf,
+      readerTestsOf: async () => {
+        runs++;
+        throw new ReaderTestsRedError("(fail) PR-256 rule 7 > pr256 pin");
+      },
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(GatedBuildsReaderTestsError);
+    expect(String(err)).toContain("row(s) planted");
+    expect(String(err)).toContain("(fail) PR-256 rule 7 > pr256 pin");
+    expect(runs).toBe(1);
+    expect(onMaster(clone)).toEqual([]);
+    expect(git(worktree, "log", "-1", "--format=%s")).toBe("init");
+  });
+
+  test("R1208: a setup failure (not a red test) propagates as itself, never blamed on the row; nothing pushed", async () => {
+    const { clone, worktree } = await repos();
+    const err = await publishToMaster([row("b") as unknown as GatedBuildEntry], {
+      repo: clone,
+      worktree,
+      digestsOf,
+      readerTestsOf: async () => {
+        throw new Error("bun scripts/build-native-parser.ts: exit 1: LLVM_BIN not set");
+      },
+    }).catch((e: unknown) => e);
+    expect(err).not.toBeInstanceOf(GatedBuildsReaderTestsError);
+    expect(String(err)).toBe("Error: bun scripts/build-native-parser.ts: exit 1: LLVM_BIN not set");
+    expect(onMaster(clone)).toEqual([]);
+  });
+
+  test("R1208: no reader run when every row is already on master (nothing to commit)", async () => {
+    const { clone, worktree } = await repos();
+    const e = row("b") as unknown as GatedBuildEntry;
+    await publishToMaster([e], { repo: clone, worktree, digestsOf, readerTestsOf });
+    let runs = 0;
+    const r = await publishToMaster([e], {
+      repo: clone,
+      worktree,
+      digestsOf,
+      readerTestsOf: async () => {
+        runs++;
+      },
+    });
+    expect(r).toEqual({ published: ["b"], refused: [] });
+    expect(runs).toBe(0);
   });
 });
 
@@ -2723,6 +4417,75 @@ describe("PR-236: privatePinRefusal", () => {
   });
 });
 
+// PR-635 amendment 5: the real table entry (main-10dd50ecb against main-ef9f6a222), and each condition failing alone.
+describe("PR-635 amendment 5: privatePinRefusal with a pre-committed pin delta", () => {
+  const ID = "main-10dd50ecb";
+  const pin = handV3Pin(ID);
+  const root = handV3Pin("main-ef9f6a222");
+  const entry = PRIVATE_PIN_DELTAS[ID];
+  if (pin === undefined || root === undefined || entry === undefined)
+    throw new Error("pin, root or delta missing");
+  const PINNED =
+    "C: pinned: refusal-cascade = gone (https://github.com/aldevtools/BusinessCentral.AL.Runner/issues/10150)";
+  const refusal = (
+    p: V3BuildPin = pin,
+    d: Partial<{ entry: PrivatePinDelta; ancestor: boolean; receiptLines: string[] }> = {},
+  ) =>
+    privatePinRefusal(ID, p, root, pin.version, pin.binarySha256, {
+      entry,
+      ancestor: true,
+      receiptLines: ["C: pinned: sleep-is-noop = gone (as BC)", PINNED],
+      ...d,
+    });
+
+  test("the s4 receipt's shape: pre-committed, an ancestor, read as pinned, the root otherwise: accepted", () => {
+    expect(refusal()).toBeUndefined();
+  });
+  test("without the delta it is refused as before (the s4 infra-fail text)", () => {
+    expect(privatePinRefusal(ID, pin, root, pin.version, pin.binarySha256)).toBe(
+      `pin ${ID} carries no o1.partnerLoginRefusal`,
+    );
+  });
+  test("a pre-commitment that is not an ancestor of the run's commit: refused", () => {
+    expect(refusal(pin, { ancestor: false })).toMatch(/is not an ancestor of the run's commit/);
+  });
+  test("the listed fact not read as pinned by this receipt (absent, or a pin-mismatch line): refused", () => {
+    expect(refusal(pin, { receiptLines: [] })).toMatch(/refusal-cascade not read as pinned/);
+    expect(
+      refusal(pin, { receiptLines: ["C: pin-mismatch: refusal-cascade: pinned gone, read gone"] }),
+    ).toMatch(/not read as pinned/);
+  });
+  test("an extra reading the entry does not list (legT, or another leg C fact): refused", () => {
+    expect(refusal({ ...pin, legT: { ...pin.legT, total: pin.legT.total + 1 } })).toMatch(
+      /less its pre-committed leg C reading\(s\) refusal-cascade, differ from main-ef9f6a222's/,
+    );
+    const other = pin.legC["refusal-cascade"];
+    if (other === undefined) throw new Error("no refusal-cascade");
+    expect(refusal({ ...pin, legC: { ...pin.legC, "sleep-is-noop": other } })).toMatch(
+      /differ from/,
+    );
+  });
+  test("a delta against another root: refused", () => {
+    expect(refusal(pin, { entry: { ...entry, root: "main-ccd0f823d" } })).toMatch(
+      /delta is against main-ccd0f823d, not main-ef9f6a222/,
+    );
+  });
+  test("PR-236's partner-login pin is still accepted, delta or not", () => {
+    const ROOT = "alpha.12-d4bc8d3a5";
+    const V = "al-runner 3.0.0-alpha.3 (c893e3633)";
+    const S = sha("alpha3");
+    const c = pr236CandidatePin(ROOT, V, S);
+    expect(privatePinRefusal(c.id, c, pr236RootPin(ROOT), V, S)).toBeUndefined();
+    expect(
+      privatePinRefusal(c.id, c, pr236RootPin(ROOT), V, S, {
+        entry,
+        ancestor: false,
+        receiptLines: [],
+      }),
+    ).toBeUndefined();
+  });
+});
+
 // R859: `--refresh-rows`, with fakes. A row is replaced only on its own gate's pass.
 linuxOnly("R859: refreshRows", () => {
   const PIN = "edge-d72d3197d";
@@ -2774,6 +4537,71 @@ linuxOnly("R859: refreshRows", () => {
     expect(log).toMatch(/infra-fail: a pass that applied pin pr236-cand, not edge-d72d3197d$/m);
     expect(log).not.toMatch(/PR-236/);
     expect(await readFile(p, "utf8")).toBe(before);
+  });
+
+  // Red: keep sidecarFacts in refreshRows' strip-list destructure (the old reading would survive under a new lethalCommit).
+  test("PR-676: a refresh drops the old row's sidecarFacts and runs no leg SC", async () => {
+    const p = await world({ sidecarFacts: { "entry-no-cross-sidecar-static": "matches" } });
+    let calls = 0;
+    const { deps } = mk(p);
+    const withSc = {
+      ...deps,
+      sidecarFact: async () => {
+        calls++;
+        return { verdict: "matches", measured: "" };
+      },
+    };
+    expect(await refreshRows(withSc, ["edge-aaaaaaaaa"])).toEqual(["pass"]);
+    const [a] = JSON.parse(await readFile(p, "utf8"));
+    expect("sidecarFacts" in a).toBe(false);
+    expect(calls).toBe(0);
+  });
+
+  // PR-679. Red: keep echoDropFacts in refreshRows' strip-list destructure (the old reading would survive under a new lethalCommit).
+  describe("PR-679: a refresh", () => {
+    test("drops the old row's echoDropFacts, even when its receipt passes ED, and runs no leg ED", async () => {
+      const p = await world({ echoDropFacts: { "echo-drop-leg": "matches" } });
+      const { deps } = mk(p, { legs: { ...legsFor("pass"), ED: "pass" }, edMeasured: true });
+      expect(await refreshRows(deps, ["edge-aaaaaaaaa"])).toEqual(["pass"]);
+      const [a] = JSON.parse(await readFile(p, "utf8"));
+      expect("echoDropFacts" in a).toBe(false);
+    });
+
+    // PR-680. Red: keep echoDropSidecarSha or one of the folder fields in the strip-list destructure.
+    test("PR-680: drops the old row's echo-drop:* keys, echoDropSidecarSha and the folder fields, and runs no leg EM", async () => {
+      const p = await world({
+        echoDropFacts: { "echo-drop-leg": "matches", "echo-drop:sidecar": "matches" },
+        echoDropSidecarSha: sha("sidecar"),
+        echoDropAssemblyDirsSha: sha("dirs"),
+        echoDropAssemblyHash: sha("listing"),
+        echoDropAssemblyFiles: 3,
+        echoDropRequests: 600,
+        echoDropPool: 4,
+        echoDropConfigSha: sha("config"),
+      });
+      let calls = 0;
+      const { deps } = mk(p, { legs: { ...legsFor("pass"), ED: "pass" }, edMeasured: true });
+      const withEm = {
+        ...deps,
+        echoModeFacts: async () => {
+          calls++;
+        },
+      };
+      expect(await refreshRows(withEm, ["edge-aaaaaaaaa"])).toEqual(["pass"]);
+      const [a] = JSON.parse(await readFile(p, "utf8"));
+      expect("echoDropFacts" in a).toBe(false);
+      expect("echoDropSidecarSha" in a).toBe(false);
+      for (const k of [
+        "echoDropAssemblyDirsSha", // Red: keep the dirs sha in the strip-list destructure
+        "echoDropAssemblyHash",
+        "echoDropAssemblyFiles",
+        "echoDropRequests",
+        "echoDropPool", // Red: keep echoDropPool in the strip-list destructure
+        "echoDropConfigSha", // Red: keep the config sha in the strip-list destructure
+      ])
+        expect(k in a).toBe(false);
+      expect(calls).toBe(0);
+    });
   });
 
   test("PR-117 (M-1): a refresh drops the old row's batchFacts when its receipt does not qualify, and writes this gate's when it does", async () => {
@@ -2889,9 +4717,9 @@ linuxOnly("R859: refreshRows", () => {
     expect(await refreshRows(busy.deps, ["edge-aaaaaaaaa"])).toEqual(["skipped"]);
     await writeFile(
       join(root, ".gate.lock"),
-      JSON.stringify({ pid: 4242, startedAt: "2026-10-20T00:00:00Z", argv: [] }),
+      JSON.stringify({ pid: otherPid(), startedAt: "2026-10-20T00:00:00Z", argv: [] }),
     );
-    const held = mk(p, { procs: { 4242: "bun scripts/al-runner-v3-update.ts --edge" } });
+    const held = mk(p, { procs: { [otherPid()]: "bun scripts/al-runner-v3-update.ts --edge" } });
     expect(await refreshRows(held.deps, ["edge-aaaaaaaaa"])).toEqual(["skipped"]);
     expect(busy.seen.gates.length + held.seen.gates.length).toBe(0);
     expect(await readFile(p, "utf8")).toBe(before);
@@ -3366,6 +5194,8 @@ linuxOnly("PR-226: privateGateOnce", () => {
       candidateAs?: "file" | "folder";
       /** PR-236: the deps' `handPin` seam (absent: the real pin table). */
       handPin?: (id: string) => V3BuildPin | undefined;
+      /** PR-635 amendment 5: the deps' `privatePinDeltas` seam (absent: the real table). */
+      privatePinDeltas?: Readonly<Record<string, PrivatePinDelta>>;
     } = {},
   ) {
     await setup();
@@ -3390,6 +5220,7 @@ linuxOnly("PR-226: privateGateOnce", () => {
     const deps: UpdateDeps = {
       ...f.deps,
       ...(opt.handPin !== undefined ? { handPin: opt.handPin } : {}),
+      ...(opt.privatePinDeltas !== undefined ? { privatePinDeltas: opt.privatePinDeltas } : {}),
       root: priv,
       gateWorktree: join(priv, "gate-worktree"),
       listReleases: async () => {
@@ -3571,6 +5402,57 @@ linuxOnly("PR-226: privateGateOnce", () => {
     expect(V3_BUILD_PINS.some((p) => p.id === candPin.id)).toBe(false);
   });
 
+  // PR-635 amendment 5, end to end: a candidate pin with one pre-committed leg C reading, and the receipt line it needs.
+  for (const [what, lines, ancestor, want] of [
+    ["read as pinned, pre-committed", ["C: pinned: sleep-is-noop = gone (as BC)"], true, "pass"],
+    ["not read as pinned", [], true, "infra-fail"],
+    [
+      "read as pinned, NOT an ancestor",
+      ["C: pinned: sleep-is-noop = gone (as BC)"],
+      false,
+      "infra-fail",
+    ],
+  ] as const) {
+    test(`PR-635: a private pass on a pin with a pre-committed leg C reading, ${what}: ${want}`, async () => {
+      const root12 = pr236RootPin(ROOT_PIN);
+      const { o1: _o1, ...rest } = pr236CandidatePin(
+        ROOT_PIN,
+        "al-runner 3.0.0-alpha.3 (c893e3633)",
+        sha("alpha3"),
+      );
+      const moved = root12.legC["refusal-cascade"];
+      if (moved === undefined) throw new Error("no refusal-cascade on the root");
+      const candPin: V3BuildPin = {
+        ...rest,
+        ...(root12.o1 !== undefined ? { o1: root12.o1 } : {}),
+        legC: { ...root12.legC, "sleep-is-noop": moved },
+      };
+      const w = await world(
+        {
+          pinApplied: candPin.id,
+          pinDigest: v3ReadingsDigest(candPin),
+          lines: [...lines],
+          ancestor: (a, b) => (a === "abc" ? ancestor : b === "origin/master"),
+        },
+        {
+          pinned: true,
+          handPin: pinLookup(candPin),
+          privatePinDeltas: {
+            [candPin.id]: { root: ROOT_PIN, legC: ["sleep-is-noop"], preCommitment: "abc" },
+          },
+        },
+      );
+      const r = await w.run();
+      expect(r.outcome).toBe(want);
+      const log = w.seen.logs.join("\n");
+      if (want === "pass")
+        expect(log).toMatch(
+          /PR-635: the pass applied pr236-cand, .* plus its pre-committed leg C reading\(s\) sleep-is-noop/,
+        );
+      else expect(log).toMatch(/infra-fail: a pass that applied pin pr236-cand/);
+    });
+  }
+
   test("PR-236: a private pass whose candidate pin differs from the root in one other reading is infra-fail, names why, and writes no .gated", async () => {
     const root12 = pr236RootPin(ROOT_PIN);
     const candPin = pr236CandidatePin(
@@ -3651,6 +5533,136 @@ linuxOnly("PR-226: privateGateOnce", () => {
     const g = JSON.parse(await readFile(join(dest, ".gated"), "utf8"));
     await writeFile(join(dest, ".gated"), JSON.stringify({ ...g, binarySha256: sha("other") }));
     await expect(checkGated(join(dest, "al-runner"), version, none)).rejects.toThrow(/pins/);
+  });
+
+  // R1254 (PR-517): a private copy gets the candidate's .NET sidecar as a daily-gated build does, or a note: never neither.
+  // Red: drop the sidecar step of the private pass (.gated then records no sidecar and no note, as before).
+  test("R1254: a pass builds the candidate's sidecar from its commit into builds/<tag>/dotnet-sidecar and records it; the gate ran without it", async () => {
+    const w = await world();
+    const asked: string[] = [];
+    const atGate: boolean[] = [];
+    const deps = {
+      ...w.deps,
+      buildSidecar: async (commit: string, out: string) => {
+        asked.push(commit);
+        await writeFile(join(out, "AlDotNetSidecar.dll"), "dll");
+        return join(out, "AlDotNetSidecar.dll");
+      },
+      runGate: async (...a: Parameters<typeof w.deps.runGate>) => {
+        atGate.push(
+          existsSync(join(dirname(a[1].LETHAL_ALRUNNER_V3_PATH ?? ""), "dotnet-sidecar")),
+        );
+        return w.deps.runGate(...a);
+      },
+    };
+    const r = await privateGateOnce(deps, {
+      sharedRoot: root,
+      candidate: join(w.candDir, "al-runner"),
+      env: {},
+      sharedCache: w.sharedCache,
+      copyCache: async (_from, to) => {
+        await mkdir(to, { recursive: true });
+      },
+    });
+    expect(r.outcome).toBe("pass");
+    const dest = join(priv, "builds", TAG);
+    const g = parseGated(await readFile(join(dest, ".gated"), "utf8"), "x");
+    expect(g.dotnetSidecar).toEqual({
+      file: "dotnet-sidecar/AlDotNetSidecar.dll",
+      sha256: sha("dll"),
+    });
+    expect(g.dotnetSidecarNote).toBeUndefined();
+    expect(await readFile(join(dest, "dotnet-sidecar", "AlDotNetSidecar.dll"), "utf8")).toBe("dll");
+    expect(asked).toEqual(["c893e3633"]);
+    expect(atGate).toEqual([false]); // R1016: the gate itself is measured sidecar-less
+    expect(w.seen.logs.join("\n")).toContain(
+      `private copy's .NET sidecar: dotnet-sidecar/AlDotNetSidecar.dll, sha256 ${sha("dll")}`,
+    );
+  });
+
+  // Red: keep the old record (no sidecar fields): the failed build would leave neither a sidecar nor a note.
+  test("R1254: a sidecar that fails to build still passes, with the reason as a note and no half-built folder", async () => {
+    const w = await world();
+    const deps = {
+      ...w.deps,
+      buildSidecar: async (_c: string, out: string) => {
+        await writeFile(join(out, "partial.dll"), "half");
+        throw new Error("dotnet publish: exit 1");
+      },
+    };
+    const r = await privateGateOnce(deps, {
+      sharedRoot: root,
+      candidate: join(w.candDir, "al-runner"),
+      env: {},
+      sharedCache: w.sharedCache,
+      copyCache: async (_from, to) => {
+        await mkdir(to, { recursive: true });
+      },
+    });
+    expect(r.outcome).toBe("pass");
+    const dest = join(priv, "builds", TAG);
+    const g = parseGated(await readFile(join(dest, ".gated"), "utf8"), "x");
+    expect(g.dotnetSidecar).toBeUndefined();
+    expect(g.dotnetSidecarNote).toContain("dotnet publish: exit 1");
+    expect(existsSync(join(dest, "dotnet-sidecar"))).toBe(false);
+    expect(w.seen.logs.join("\n")).toMatch(
+      /private copy's \.NET sidecar: none \(sidecar build failed: .*dotnet publish: exit 1/,
+    );
+  });
+
+  // Red: write no note when there is no builder (the daily path's R886 rule): the copy would again record neither.
+  test("R1254: with no sidecar builder the copy says so in a note, never neither", async () => {
+    const w = await world();
+    expect((await w.run()).outcome).toBe("pass");
+    const g = parseGated(await readFile(join(priv, "builds", TAG, ".gated"), "utf8"), "x");
+    expect(g.dotnetSidecar).toBeUndefined();
+    expect(g.dotnetSidecarNote).toBe("not built: this gate has no sidecar builder");
+  });
+
+  // Red: build into builds/<tag>/ itself (sidecarFields(deps, dest, ...)): the second pass deletes the first pass's
+  // sidecar before its own .gated exists, so a run on the first pass's copy finds it missing during the build.
+  test("R1254: a second pass of the same tag keeps the first pass's sidecar while it builds; after it, folder and .gated agree", async () => {
+    const w = await world();
+    const dest = join(priv, "builds", TAG);
+    const opts = {
+      sharedRoot: root,
+      candidate: join(w.candDir, "al-runner"),
+      env: {},
+      sharedCache: w.sharedCache,
+      copyCache: async (_from: string, to: string) => {
+        await mkdir(to, { recursive: true });
+      },
+    };
+    const first = await privateGateOnce(
+      {
+        ...w.deps,
+        buildSidecar: async (_c: string, out: string) => {
+          await writeFile(join(out, "AlDotNetSidecar.dll"), "first");
+          return join(out, "AlDotNetSidecar.dll");
+        },
+      },
+      opts,
+    );
+    expect(first.outcome).toBe("pass");
+    let duringBuild = "";
+    const second = await privateGateOnce(
+      {
+        ...w.deps,
+        buildSidecar: async () => {
+          duringBuild = await readFile(join(dest, "dotnet-sidecar", "AlDotNetSidecar.dll"), "utf8");
+          throw new Error("dotnet publish: exit 1");
+        },
+      },
+      opts,
+    );
+    expect(second.outcome).toBe("pass");
+    expect(duringBuild).toBe("first");
+    const g = parseGated(await readFile(join(dest, ".gated"), "utf8"), "x");
+    expect(g.dotnetSidecar).toBeUndefined();
+    expect(g.dotnetSidecarNote).toContain("dotnet publish: exit 1");
+    // No sidecar folder beside the binary (al-runner would find one there), and no temp folder left.
+    expect(existsSync(join(dest, "dotnet-sidecar"))).toBe(false);
+    expect((await readdir(dest)).filter((n) => n.includes(".tmp-"))).toEqual([]);
   });
 
   test("a changed copy (its sha256 not the receipt's) is infra-fail and leaves no .gated", async () => {
@@ -3855,7 +5867,9 @@ linuxOnly("PR-226: privateGateOnce", () => {
     expect(w.seen.gates).toEqual([]);
   });
 
-  test("a private gate never builds a sidecar and never runs upstream repros (even when the deps offer them)", async () => {
+  // R1254 (PR-517) changed the first half: a private gate now builds the candidate's sidecar once, after a pass, for the
+  // copy (it was never built, so every run on a private copy refused .NET). It still never runs the upstream repros.
+  test("a private gate builds the sidecar once, after the pass, and never runs upstream repros (even when the deps offer them)", async () => {
     const w = await world();
     let sidecar = 0;
     let repros = 0;
@@ -3874,7 +5888,7 @@ linuxOnly("PR-226: privateGateOnce", () => {
       },
     );
     expect(r.outcome).toBe("pass");
-    expect([sidecar, repros]).toEqual([0, 0]);
+    expect([sidecar, repros]).toEqual([1, 0]); // the gate-before order: the first R1254 test (R1016)
   });
 
   test("onPrivateDir: the folder is reported only when a receipt was kept (no receipt: no folder, no dir)", async () => {
@@ -3988,7 +6002,7 @@ linuxOnly("PR-226: privateGateOnce", () => {
     await mkdir(priv, { recursive: true });
     await writeFile(
       join(priv, ".gate.lock"),
-      JSON.stringify({ pid: 4242, startedAt: "2026-10-20T00:00:00Z", argv: [] }),
+      JSON.stringify({ pid: otherPid(), startedAt: "2026-10-20T00:00:00Z", argv: [] }),
     );
     expect((await w.run()).outcome).toBe("skipped");
     expect(w.calls.cwd).toEqual([join(priv, "gate-worktree")]);
@@ -4005,7 +6019,7 @@ linuxOnly("PR-226: privateGateOnce", () => {
     const f = fake({ outcome: "pass" });
     await writeFile(
       join(root, ".gate.lock"),
-      JSON.stringify({ pid: 4242, startedAt: "2026-10-20T00:00:00Z", argv: [] }),
+      JSON.stringify({ pid: otherPid(), startedAt: "2026-10-20T00:00:00Z", argv: [] }),
     );
     const deps = {
       ...f.deps,
@@ -4083,5 +6097,105 @@ linuxOnly("PR-226: privateGateOnce", () => {
     expect(existsSync(join(priv, "regate"))).toBe(false);
     // The lock was released on the refusal.
     expect(existsSync(join(priv, ".gate.lock"))).toBe(false);
+  });
+
+  // R1258 (PR-518), PR-515's case. Red: drop the gateInputsMovedSince line from missingLegsOf.
+  test("R1258: a keep rule changed since .gated: the candidate is judged at the script's commit, the file named", async () => {
+    const w = await world({
+      inputsMovedAt: { [GATED_COMMIT]: ["packages/runner/src/al-runner-server.ts"] },
+    });
+    const r = await w.run();
+    expect(r.outcome).toBe("pass");
+    expect(w.seen.gates).toEqual([FIXED_COMMIT]);
+    expect(w.seen.logs.join("\n")).toContain(
+      `private: .gated's lethalCommit ${GATED_COMMIT} predates a change to the gate's own input(s) packages/runner/src/al-runner-server.ts; the candidate is judged at ${FIXED_COMMIT}`,
+    );
+  });
+
+  // R1258, the other direction. Red (measured): make missingLegsOf add a moved file whatever git answered.
+  test("R1258: nothing moved: the candidate is judged at .gated's commit", async () => {
+    const w = await world({});
+    expect((await w.run()).outcome).toBe("pass");
+    expect(w.seen.gates).toEqual([GATED_COMMIT]);
+  });
+});
+
+describe("R1258: the gate's own input files (PR-518)", () => {
+  test("every listed file exists, and every glob matches the itest, its judge and the v3 baselines", () => {
+    const repo = dirname(import.meta.dir);
+    for (const f of V3_GATE_INPUT_FILES) {
+      const hits = f.includes("*") ? [...new Bun.Glob(f).scanSync({ cwd: repo })] : [f];
+      expect(hits.length).toBeGreaterThan(0);
+      for (const h of hits) expect(existsSync(join(repo, h))).toBe(true);
+    }
+    // Bun.Glob answers with the platform's separator (backslashes on Windows CI); git's pathspecs use "/".
+    const v3 = [...new Bun.Glob("packages/runner/itest/al-runner-v3*").scanSync({ cwd: repo })].map(
+      (p) => p.replaceAll("\\", "/"),
+    );
+    expect(v3).toContain("packages/runner/itest/al-runner-v3.itest.ts");
+    expect(v3).toContain("packages/runner/itest/al-runner-v3-gate.ts");
+    expect(v3).toContain("packages/runner/itest/al-runner-v3.tables.baseline.json");
+    expect(V3_GATE_INPUT_FILES).toContain("packages/runner/itest/gate-expected.ts");
+    expect(V3_GATE_INPUT_FILES).toContain("packages/runner/src/al-runner-v3-contract.ts");
+  });
+
+  test("staleCause names missing legs as before, and moved files apart", () => {
+    expect(staleCause("abc", ["O1", "N1S"])).toBe(
+      ".gated's lethalCommit abc predates leg(s) O1,N1S of V3_GATE_LEGS",
+    );
+    expect(staleCause("abc", ["O1", "changed since: scripts/refusal-family.ts"])).toBe(
+      ".gated's lethalCommit abc predates leg(s) O1 of V3_GATE_LEGS and a change to the gate's own input(s) scripts/refusal-family.ts",
+    );
+  });
+
+  // A real git history in a scratch repo: never the checkout's own.
+  linuxOnly("gateInputsMovedIn, against real git", () => {
+    let repo = "";
+    const git = async (...a: string[]) => runToLog(["git", "-C", repo, ...a]);
+    const commitFile = async (path: string, text: string) => {
+      await mkdir(dirname(join(repo, path)), { recursive: true });
+      await writeFile(join(repo, path), text);
+      await git("add", "-A");
+      await git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", path);
+      return (await git("rev-parse", "HEAD")).trim();
+    };
+    beforeEach(async () => {
+      repo = await mkdtemp(join(tmpdir(), "r1258-"));
+      await git("init", "-q");
+    });
+    afterEach(async () => {
+      await rm(repo, { recursive: true, force: true });
+    });
+
+    // Red: drop a file from V3_GATE_INPUT_FILES, or filter the output to nothing.
+    test("a keep-apps change after the gated commit is named; an unlisted file is not", async () => {
+      const gated = await commitFile("scripts/pr363-legc-keep-apps.ts", "v1\n");
+      await commitFile("README.md", "unrelated\n");
+      expect(await gateInputsMovedIn(repo, gated)).toEqual([]);
+      await commitFile("scripts/pr363-legc-keep-apps.ts", "v2\n");
+      expect(await gateInputsMovedIn(repo, gated)).toEqual(["scripts/pr363-legc-keep-apps.ts"]);
+    });
+
+    // The glob entry, through git's own pathspec matching. Red: drop the al-runner-v3* entry.
+    test("a v3 baseline change after the gated commit is named through the glob entry", async () => {
+      const gated = await commitFile(
+        "packages/runner/itest/al-runner-v3.tables.baseline.json",
+        "{}\n",
+      );
+      await commitFile("packages/runner/itest/bcdev.baseline.json", "{}\n");
+      expect(await gateInputsMovedIn(repo, gated)).toEqual([]);
+      await commitFile("packages/runner/itest/al-runner-v3.tables.baseline.json", '{"a":1}\n');
+      expect(await gateInputsMovedIn(repo, gated)).toEqual([
+        "packages/runner/itest/al-runner-v3.tables.baseline.json",
+      ]);
+    });
+
+    // Red: catch git's failure and return []. Unknown is not "unchanged".
+    test("an unknown commit throws by name, never reads as nothing moved", async () => {
+      await commitFile("README.md", "x\n");
+      await expect(gateInputsMovedIn(repo, "0".repeat(40))).rejects.toThrow(
+        /git .*diff --name-only/,
+      );
+    });
   });
 });

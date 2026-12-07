@@ -458,7 +458,8 @@ describe("R766 (b): the pull queue over procedure scopes", () => {
     const store = new ResultsStore(":memory:");
     const stub = new ParStub({ procOf });
     stub.store = store;
-    stub.baselineMs = 150_000; // two tests: 300 s a mutant, so two mutants to a 600 s window
+    // PR-644: two test methods a mutant and a cap of 4: two mutants to a window (time no longer cuts).
+    Object.assign(stub, { testWindowMethods: () => 4 });
     const par = await session(root, stub, { workers: 2, store });
     expect(table(par)).toEqual(table(one));
     const windows = stub.prefetchPlans;
@@ -474,6 +475,44 @@ describe("R766 (b): the pull queue over procedure scopes", () => {
     // Both lanes still worked.
     expect(new Set(stub.activations.map((a) => a.lane)).size).toBe(2);
   });
+
+  // PR-644 Amendment 1: --workers 2 without the split, under a time budget, also cuts at 600 s of estimate (two tests
+  // of 400 s: 800 s a mutant, one to a window); with no budget the same session is one window (test methods only).
+  for (const budget of [undefined, 10_000_000] as const)
+    test(`PR-644: --workers 2, no split, ${budget === undefined ? "no budget: one window" : "a far budget: one mutant a window"}; the table is the same`, async () => {
+      const root = await project();
+      const { procOf, report: one } = await learn(root);
+      const stub = new ParStub({ procOf });
+      stub.baselineMs = 400_000;
+      const par = await session(root, stub, {
+        workers: 2,
+        ...(budget !== undefined ? { timeBudgetSeconds: budget } : {}),
+      });
+      expect(table(par)).toEqual(table(one));
+      const windows = stub.prefetchPlans;
+      expect(windows.flat()).toEqual(one.mutants.map((m) => m.mutantCode));
+      if (budget === undefined) expect(windows).toHaveLength(1);
+      else expect(windows.map((w) => w.length)).toEqual(Array(one.mutants.length).fill(1));
+    });
+
+  // PR-644: the test-only cap reaches the N = 1 path too (the prefetch loop of `runMutantsLoop`), so a gate leg can
+  // force several windows at workers 1. Unset, the same session is one window.
+  for (const cap of [undefined, 4] as const)
+    test(`PR-644: at --workers 1 the test-only cap ${cap === undefined ? "unset cuts one window" : "of 4 cuts two mutants a window"}; the table is the same`, async () => {
+      const root = await project();
+      const { procOf, report: one } = await learn(root);
+      const stub = new ParStub({ procOf });
+      if (cap !== undefined) Object.assign(stub, { testWindowMethods: () => cap });
+      const par = await session(root, stub, { workers: 1 });
+      expect(table(par)).toEqual(table(one));
+      const windows = stub.prefetchPlans;
+      expect(windows.flat()).toEqual(one.mutants.map((m) => m.mutantCode));
+      if (cap === undefined) expect(windows).toHaveLength(1);
+      else {
+        expect(windows.length).toBeGreaterThanOrEqual(3);
+        expect(windows.every((w) => w.length <= 2)).toBe(true);
+      }
+    });
 
   test("each mutant is handed out exactly once: one first activation per mutant, across all lanes", async () => {
     const root = await project();
@@ -972,20 +1011,181 @@ describe("PR-99: the split prefetch, through a session", () => {
     expect(sorted(scored)).toEqual(codesOf(procOf, "P2"));
   });
 
-  test("r6 (§13): under the split a window holds N lanes' work (N x 600 s); the table equals N = 1", async () => {
+  test("r6 (§13): under the split a window holds N lanes' work (N x a lane's cap); the table equals N = 1", async () => {
     const root = await project();
     const { procOf, report: one } = await learn(root);
     const stub = new ParStub({ procOf });
-    stub.baselineMs = 150_000; // two tests: 300 s a mutant, so 2 to a 600 s window and 6 to a 3 x 600 s one
+    // PR-644: two test methods a mutant, a lane's cap of 4: 2 mutants a lane, 6 to a 3-lane window.
+    Object.assign(stub, { testWindowMethods: () => 4 });
     const split = splitOwner(stub, { barrierAfter: 1 });
     const par = await session(root, stub, { workers: 3 });
     expect(table(par)).toEqual(table(one));
     const n = one.mutants.length;
     expect(n).toBeGreaterThan(6); // so the two caps give different counts
-    // The window cut still uses the split caps: ceil(n / 6) windows (ceil(n / 2) with the 600 s cap).
+    // The window cut still uses the split caps: ceil(n / 6) windows (ceil(n / 2) with one lane's cap).
     expect(split.state.windows).toHaveLength(Math.ceil(n / 6));
     // PR-151: one queue per batch under the split (no window barrier), so one watch whatever the cap
     expect(split.state.watches).toBe(1);
+  });
+
+  // PR-644: the TEST-ONLY window cap reaches the cut. 2 test methods a lane x 3 lanes = 6: 3 mutants a window, so
+  // ceil(n / 3) windows. Verdicts are unchanged; the notice names the count, the test methods and the cap.
+  test("PR-644: a test-only window cap of 2 test methods a lane cuts ceil(n / 3) windows; the table equals N = 1", async () => {
+    const root = await project();
+    const { procOf, report: one } = await learn(root);
+    const stub = new ParStub({ procOf });
+    const notices: string[] = [];
+    Object.assign(stub, {
+      testWindowMethods: () => 2,
+      noteLanes: (m: string) => void notices.push(m),
+    });
+    const split = splitOwner(stub, { barrierAfter: 1 });
+    const par = await session(root, stub, { workers: 3 });
+    expect(table(par)).toEqual(table(one));
+    const n = one.mutants.length;
+    expect(split.state.windows).toHaveLength(Math.ceil(n / 3));
+    const text = notices.join("\n");
+    expect(text).toContain(
+      `; ${Math.ceil(n / 3)} window(s) in this call's split (${2 * n} test methods, cap 2 a lane)`,
+    );
+    expect(text).toContain(
+      "window cap set to 2 test methods a lane (LETHAL_V3_TEST_WINDOW_METHODS, PR-644; test-only, not for production)",
+    );
+  });
+
+  test("PR-644: with no test-only cap the notice names the production cap and no knob", async () => {
+    const root = await project();
+    const { procOf, report: one } = await learn(root);
+    const stub = new ParStub({ procOf });
+    const notices: string[] = [];
+    Object.assign(stub, { noteLanes: (m: string) => void notices.push(m) });
+    splitOwner(stub, { barrierAfter: 1 });
+    await session(root, stub, { workers: 3 });
+    const text = notices.join("\n");
+    expect(text).toContain(
+      `; 1 window(s) in this call's split (${2 * one.mutants.length} test methods, cap 75000 a lane)`,
+    );
+    expect(text).not.toContain("window cap set to");
+  });
+
+  // PR-592 (R1294): the owner's lookAheadWindows reaches the queue. One mutant a window (PR-644: 2 test methods a
+  // mutant, a 2 x 1 cap), so P2's and P3's first mutants sit two or more windows past P1's; P1 is slow.
+  for (const windows of [undefined, Number.POSITIVE_INFINITY] as const)
+    test(`PR-592: look-ahead ${windows === undefined ? "unset (1): no other unit starts while P1 runs" : "off: another unit starts while P1 still runs"}; the table equals N = 1`, async () => {
+      const root = await project();
+      const { procOf, report: one } = await learn(root);
+      const p1 = codesOf(procOf, "P1");
+      expect(p1.length).toBeGreaterThanOrEqual(2); // so P2 is beyond the bound of 1
+      const stub = new ParStub({ procOf, delay: (code) => (procOf.get(code) === "P1" ? 30 : 1) });
+      Object.assign(stub, { testWindowMethods: () => 1 });
+      const split = splitOwner(stub, { barrierAfter: 1 });
+      if (windows !== undefined) Object.assign(stub, { lookAheadWindows: () => windows });
+      const notices: string[] = [];
+      Object.assign(stub, { noteLanes: (m: string) => void notices.push(m) });
+      const par = await session(root, stub, { workers: 2 });
+      // the lanes notice names a non-default look-ahead, and only then
+      expect(notices).toHaveLength(1);
+      if (windows === undefined) expect(notices[0]).not.toContain("look-ahead");
+      else
+        expect(notices[0]).toContain("; split look-ahead unbounded (LETHAL_V3_LOOKAHEAD, PR-592)");
+      expect(table(par)).toEqual(table(one));
+      expect(split.state.windows).toHaveLength(one.mutants.length); // one mutant a window
+      // PR-592 (amendment): the notice states the split's own window count, so an A/B can check the bound could bind.
+      expect(notices[0]).toContain(`; ${one.mutants.length} window(s) in this call's split`);
+      const lastP1 = Math.max(...p1.map((c) => stub.activations.findIndex((a) => a.mutant === c)));
+      const firstOther = stub.activations.findIndex((a) => procOf.get(a.mutant) !== "P1");
+      expect(firstOther).toBeGreaterThan(-1);
+      if (windows === undefined) expect(firstOther).toBeGreaterThan(lastP1);
+      else expect(firstOther).toBeLessThan(lastP1);
+    });
+
+  // PR-599 (R1300): each lane's unit prefetch is charged to the mutants it served. The seamed clock moves 600 ms per
+  // prefetch call; the lanes prefetch at once, so a call's measured wall also takes in the others' moves (each lane's
+  // own wall, as on a real host). Each call charges at least its own 600 ms, split evenly over its unit's mutants.
+  test("PR-599: the split's unit prefetches are charged to their mutants (costMs.prefetch), summing to the calls' wall", async () => {
+    const root = await project();
+    const { procOf } = await learn(root);
+    let t = 0;
+    const stub = new ParStub({ procOf });
+    const split = splitOwner(stub, { barrierAfter: 1 });
+    const base = stub.lanes.bind(stub);
+    stub.lanes = (n: number) => {
+      const views = base(n) as ParView[];
+      for (const v of views) {
+        const inner = v.prefetchHook;
+        v.prefetchHook = async (plans, opts) => {
+          t += 600;
+          await inner?.(plans, opts);
+        };
+      }
+      return views;
+    };
+    const par = await session(root, stub, { workers: 3, clockMs: () => t });
+    expect(split.calls.length).toBeGreaterThan(0);
+    const shares = par.mutants.map((m) => m.costMs?.prefetch ?? 0);
+    const sum = shares.reduce((a, b) => a + b, 0);
+    expect(sum).toBeGreaterThanOrEqual(600 * split.calls.length - par.mutants.length);
+    // One unit's mutants (the same covering tests) carry equal shares of their call.
+    for (const c of split.calls) {
+      const mine = new Set(
+        c.ids.map((id) => par.mutants.find((m) => m.mutantCode === id)?.costMs?.prefetch),
+      );
+      expect(mine.size).toBe(1);
+    }
+    // Every covered mutant was served by one of them; each carries a share.
+    const covered = par.mutants.filter((m) => m.verdict !== "no-coverage");
+    expect(covered.every((m) => (m.costMs?.prefetch ?? 0) > 0)).toBe(true);
+    // Review 1: their covering rows came out of that prefetch, so their time is inside `prefetch`: `covering` is 0
+    // while `durationMs` keeps the rows' time (never counted twice in the totals).
+    expect(covered.some((m) => m.durationMs > 0)).toBe(true);
+    expect(covered.every((m) => m.costMs?.covering === 0)).toBe(true);
+  });
+
+  // PR-599 (review 8): one lane takes the window path (no split); its window prefetch is charged as well.
+  test("PR-599: one lane: the window prefetch is charged to the mutants it served", async () => {
+    const root = await project();
+    const { procOf } = await learn(root);
+    let t = 0;
+    const stub = new ParStub({ procOf });
+    const inner = stub.prefetchMutants.bind(stub);
+    stub.prefetchMutants = async (plans) => {
+      t += 600;
+      await inner(plans);
+    };
+    const one = await session(root, stub, { workers: 1, clockMs: () => t });
+    expect(stub.prefetchPlans.length).toBeGreaterThan(0);
+    const covered = one.mutants.filter((m) => m.verdict !== "no-coverage");
+    expect(covered.length).toBeGreaterThan(0);
+    expect(covered.every((m) => (m.costMs?.prefetch ?? 0) > 0)).toBe(true);
+  });
+
+  // PR-599 (review 8): a PACKED request (PR-241) is charged too, over every unit it carried.
+  test("PR-599: a packed prefetch request is charged to every mutant it served", async () => {
+    const root = await project();
+    const { procOf } = await learn(root);
+    let t = 0;
+    const stub = new ParStub({ procOf });
+    const split = splitOwner(stub, { barrierAfter: 1, packEntries: 1000 });
+    const base = stub.lanes.bind(stub);
+    stub.lanes = (n: number) => {
+      const views = base(n) as ParView[];
+      for (const v of views) {
+        const inner = v.prefetchHook;
+        v.prefetchHook = async (plans, opts) => {
+          t += 600;
+          await inner?.(plans, opts);
+        };
+      }
+      return views;
+    };
+    const par = await session(root, stub, { workers: 2, clockMs: () => t });
+    const packed = split.calls.filter((c) => (c.unitSizes?.length ?? 0) > 1);
+    expect(packed.length).toBeGreaterThan(0);
+    for (const c of packed)
+      for (const id of c.ids)
+        expect(par.mutants.find((m) => m.mutantCode === id)?.costMs?.prefetch ?? 0).toBeGreaterThan(
+          0,
+        );
   });
 
   test("PR-151 F1: one lane, the time budget spent between two units: no throw, the first unit is recorded, the rest is counted", async () => {
@@ -1078,6 +1278,7 @@ describe("PR-241: packing consecutive units, through a session on 2 lanes", () =
   // PR-395 (R1200): the notice says what the orchestrator decided, not only that a cap is set.
   const ON_LINE = "pack-entries 1000 (PR-241 A/B; experimental)";
   const OFF_LINE = "pack-entries 1000: off under --time-budget";
+  const RECHECK_LINE = "pack-entries 1000: off under the recheck's own time budget";
   const notices = async (packEntries: number | undefined, extra: Partial<SessionConfig>) => {
     const root = await project();
     const { procOf } = await learn(root);
@@ -1099,6 +1300,15 @@ describe("PR-241: packing consecutive units, through a session on 2 lanes", () =
   test("PR-395: a cap under a time budget says packing is off under --time-budget, never on", async () => {
     const lines = await notices(1000, { timeBudgetSeconds: 3600 });
     expect(lines.some((s) => s.includes(OFF_LINE))).toBe(true);
+    expect(lines.some((s) => s.includes(ON_LINE))).toBe(false);
+    expect(lines.some((s) => s.includes(RECHECK_LINE))).toBe(false);
+  });
+
+  // PR-725 (R1373): the nested recheck's budget is its own (`rescaleTimeBudget`): never blame a --time-budget.
+  test("PR-725: a cap under the recheck's own budget says so, never --time-budget", async () => {
+    const lines = await notices(1000, { timeBudgetSeconds: 3600, rescaleTimeBudget: () => 3600 });
+    expect(lines.some((s) => s.includes(RECHECK_LINE))).toBe(true);
+    expect(lines.some((s) => s.includes(OFF_LINE))).toBe(false);
     expect(lines.some((s) => s.includes(ON_LINE))).toBe(false);
   });
 

@@ -162,6 +162,12 @@ operators the warning lists, with one `--exclude-operator` each, or narrow the r
 - **`--lines` is not the lever here:** it narrows which mutants run, but a fold inside one procedure shrinks only guard by guard.
 - **Measured once:** a 23.9 MB method's publish was refused on BC 29 for Linux (System.OutOfMemoryException), and the tier stayed up
   (R826).
+- **What LethAL refuses is guards per method, not bytes (PR-461).** R826's ladder (BC 28.4 W1 Linux) passed one long chain up
+  to 10 MB, but one call that ran 12,507 guards was cut at the 300 s request ceiling. So on bcdev a run whose largest method
+  holds more than 4,800 guards is REFUSED by name before any publish, and `--allow-large-run` does not lift it. Unlike the byte
+  warning above, for this refusal `--lines` IS a lever (fewer mutants in that method means fewer guards), as are `--operator`
+  and `--exclude-operator`; `--only` helps only by leaving the whole file out. The figure is measured on BC 28.4 only, not on
+  BC 29 or Windows. al-runner-v3 does not refuse.
 
 **Know which flags can move a verdict.** `--only`, `--exclude`, `--operator`, `--exclude-operator`, `--lines` and
 `--changed-since` select which
@@ -250,7 +256,8 @@ compile-cache lines (with the workspace layer's miss reasons) and the slowest co
 It is for measurement runs and changes no verdict (measured on and off over the same scope).
 `"recheckWithheldKills"` (default `true` since PR-182; `false` opts out and saves about 10% of a run with many withheld
 rows) and `"recheckBudgetSeconds"` (default 3600) control and bound the recheck of withheld-kill rows after the main
-pass (PR-144; README, al-runner-v3 config list). Kills it recovers are not measured against BC and may be false where an
+pass (PR-144; README, al-runner-v3 config list). Since PR-621 (R1299) the budget scales with the recheck's own baseline
+time, up to twice the configured value; the `recheck` phase's `detail` prints the budget and its inputs. Kills it recovers are not measured against BC and may be false where an
 earlier test that al-runner refused would have set state on BC. A row the recheck does not recover stays `error`:
 unmeasured, never a kill. Evidence (PR-170): 42 of 58 recovered kills confirmed on BC, 0 false, 16 unmeasurable (9
 TestPage-only killers, 7 killers red at BC's baseline). The recheck is its own phase, `recheck`, after `teardown`: a
@@ -305,7 +312,7 @@ has the complete set.
 | `--tests` | `run`, `doctor`, `verify` |
 | `--config` | `run`, `clear-quarantine`, `clear-ceiling`, `force-reset-lease`, `doctor`, `verify` |
 | `--db` | `run`, `clear-ceiling`, `verify` |
-| `--out` | `run`, `init`, `export`, `confirm-merge` |
+| `--out` | `run`, `init`, `export`, `confirm-merge`, `hybrid-merge` |
 | `--credentials-env` | `init` |
 | `--progress-out` | `run` |
 | `--json` | `doctor`, `campaign` |
@@ -327,7 +334,10 @@ has the complete set.
 `lethal run --dry-run` executes no tests, so it refuses every execution flag by name (`--workers`,
 `--progress-out` and the rest: "has no effect with --dry-run"). Three of the real run's flags it
 reads, so a real command previews with `--dry-run` added (R917): `--allow-large-run` changes its
-large-scope note, `--tests` is checked and named, and `--time-budget` is said back. `--backend` is
+large-scope note, `--tests` is checked and named, and `--time-budget` is said back. R1252:
+`--selector-id`, `--control-id` and `--table-id` are read too, and checked against the target's `idRanges` (always
+when given; otherwise the config's or default ids are checked when a config and `--backend` are given), so a project
+whose ranges exclude the defaults `79197`-`79199` can be previewed with its own ids. `--backend` is
 optional there and changes the listing (every backend lists alc's build: none predefines a
 symbol). The other exception is `--out <file>`, which writes the dry-run listing as JSON:
 `{files, sites, deployed, perFile[{file, sites, deployed}], batches[{index, sites[{file, line,
@@ -373,9 +383,10 @@ The `instead` column is guidance.
 | `1` | Error, including an argv the parse refuses. The message is on stderr. |
 | `3` | **Quarantined.** The run refused to vouch for its own verdicts. |
 | `4` | **Nothing scored.** Every mutant errored; the run measured nothing. |
-| `7` | **Time budget reached.** `--time-budget` ran out; the report is partial, so run with `--resume` to continue. |
+| `7` | **Time budget reached.** `--time-budget` ran out; the report is partial, so run with `--resume` to continue (with a new `--progress-out` path: a resume refuses a file that already holds events, R1253). |
 | `8` | **No mutable lines.** `--lines` or `--changed-since` kept no mutation site; nothing ran and no report is written (`--dry-run` exits `8` too). A CI can treat it as a pass. Lines whose sites LethAL refused (hang-capable, an undecided `#if`) exit `1`, not `8`. With `--operator` or `--exclude-operator` an earlier check can exit `1` first. |
 | `9` | **Survivors on the changed lines.** Only with `--fail-on-survivors`, which is refused (exit `1`) without `--lines` or `--changed-since`. Survivors that al-runner-v3 caveats are listed apart and do not count. Advisory by default. |
+| `10` | **Prune audit mismatch.** Only with the bcdev reach prune in mode `on`: an audit found a dropped test that failed under a mutation or reached its line, so every pruned survivor is an `error` (`prune-unchecked`) and the survivor list is not complete (`validity.caveats` carries `prune-audit-mismatch`). Quarantine (`3`) wins over it; it wins over `4`, `7` and `9`. |
 
 `4` is returned when `validity.caveats` carries `all-errors`. When a run is both quarantined and
 scored nothing, `3` wins. `7` is returned when `validity.caveats` carries `time-budget-reached`; the
@@ -464,7 +475,7 @@ code.
 Each surface below is versioned separately and has a published JSON Schema in [`../schemas/`](../schemas/):
 
 - the report: [../schemas/report-v3.schema.json](../schemas/report-v3.schema.json)
-- `lethal explain`: [../schemas/explain-v35.schema.json](../schemas/explain-v35.schema.json)
+- `lethal explain`: [../schemas/explain-v38.schema.json](../schemas/explain-v38.schema.json)
 - the event stream: [../schemas/stream-v1.schema.json](../schemas/stream-v1.schema.json)
 - `lethal doctor --json`: [../schemas/doctor-v1.schema.json](../schemas/doctor-v1.schema.json),
   as the `data` of [../schemas/cli-envelope-v1.schema.json](../schemas/cli-envelope-v1.schema.json)
@@ -525,7 +536,7 @@ some mutants at all, and they read `no-coverage` rather than `survived`.
 
 ### `lethal explain report.json`: what it MEANS (checked)
 
-`explainSchemaVersion: 35`. The top level carries `contract`, `score`, `survivors`, `notMeasured`,
+`explainSchemaVersion: 38`. The top level carries `contract`, `score`, `survivors`, `notMeasured`,
 `survivorSelection` and `markIdentityScheme`. Each `survivors` row carries `executionProven`,
 `reach` and `markKey`. The top level can also carry `markKeysStale`. Each `survivors` row can
 also carry `mark`. Explain writes it for a report that records its numbering facts.
@@ -771,7 +782,7 @@ normal republish is not refused; for the target app, see [Restoring your app aft
 
 ### Reading a verify result (checked)
 
-`verifySchemaVersion: 9`. Schema: [../schemas/verify-v9.schema.json](../schemas/verify-v9.schema.json).
+`verifySchemaVersion: 10`. Schema: [../schemas/verify-v10.schema.json](../schemas/verify-v10.schema.json).
 
 | field | values |
 |---|---|
@@ -800,9 +811,18 @@ A glob the run recorded that now matches no test file stops verify with an error
 
 A kill by a runtime error is still a kill, and says only that no assertion caught it.
 `killedByNewTest` says whether the killing test is one your edit added. A row's `invalidBaseline`
-lists the requested tests that had no fresh green unmutated run. Verify then does not run the mutant at all:
-that survivor's row is `error`. Fix those tests (they must pass unmutated, in a fresh session) and
+lists the requested tests that had no fresh green unmutated run (schema v10, PR-650). Verify leaves
+those tests out and runs the mutant against the rest; they stay listed in `testsRun` but did not run.
+A kill by one of your NEW tests stands (it still has to be `stable`, below). A kill by an old test
+is `error`: that test passed against the mutant in the source run, so the kill may come from a
+different environment. A survival is `error` too, since a left-out test could have killed it. With
+no valid test left, the row is `error` and the mutant never ran. Any row with an `invalidBaseline`
+blocks exit `0`: it gives `5`, or `4` when every measured row is `error`. Fix those tests (they must pass unmutated, in a fresh session) and
 run verify again. If the test's state is `infra-error`, read both runs before editing it (below).
+
+The results database and the `--progress-out` events record what the run itself saw: for an old-test
+kill or a survival that verify turned into `error` here, they still say `killed` or `survived`. The
+JSON verify prints is the verdict.
 
 A row is `killed` by a NEW test only when that test's `newTests[].state` is `stable` (R873). If the
 test killed the mutant but is `flaky` (or any state but `stable`), the row is `error`: its
@@ -1069,18 +1089,31 @@ baseline (R486). `--skip-known-survivors` compares the read-back instead: after 
 an unreadable read-back, it skips nothing and warns `history-test-app-changed`. The run records the
 read-back's identity, or none when it could not be read.
 
-**A resume across a server restart is refused (R680).** On bcdev, each run records the server's
+**A resume across a server restart carries survivors only, or is refused (R680, PR-456).** On bcdev, each run records the server's
 generation (LethAL Control's `serverGeneration`), read once at the start of the session. The server
 mints a new generation when its lease row is created, as after a restart that lost an in-memory
 database, and on `ForceResetLease`.
 - **`--resume` and `--resume-run`** refuse with `ServerGenerationChangedError` (code
   `server-generation-changed`) when the run they would resume recorded another generation, or none.
   A run recorded before R680 has none, so it refuses too. The error names both values; drop the
-  flag to run from scratch. One exception (R969): each run also records the server's database id,
+  flag to run from scratch. Two exceptions. (R969) Each run also records the server's database id,
   which a `force-reset-lease` does not change. When the generation changed but both runs recorded
   the same database id, the database survived, so the resume carries, with the warning
-  `resume-across-lease-reset`, and every other resume check still applies. A different id, or a run
-  that recorded none, refuses as above.
+  `resume-across-lease-reset`, and every other resume check still applies.
+- **(PR-456) A restart that lost the database.** When the generation AND the database id both changed,
+  both runs recorded an id, and both ran on the SAME server (the same resource key), the resume goes on
+  in restart mode. Every app check still applies (the test app, its dependencies, the source). Then:
+  - Only `survived` rows carry, and only for a batch whose FRESH baseline equals, exactly, the baseline
+    the earlier run measured for the same instrumented source: the same tests, outcomes, start WorkDate
+    and stored coverage. Any difference re-runs that batch (the warning `resume-across-restart` names
+    it, once per batch, with both generations and ids). No saved baseline is reused in this mode.
+  - Kills and timeout kills are never carried: they are re-run, with the earlier killer tried first
+    (an ordering hint; it moves no verdict). `known-survivor`, no-coverage, error, degraded-window and
+    lost-batch rows never carry. A mutant a prior run stranded the tier on stays skipped (pass
+    `--retry-stranded` to try it).
+  - The report then carries the caveat `resumed-across-restart` (and a run that resumes that run keeps
+    it): the carried survivors were measured on the earlier database, and equality was checked on the
+    unmutated baseline only. A missing database id on either side, or another server, refuses as above.
 - **A saved baseline** is reused only from a run on the same generation.
 - **The lease** is asked at the generation the session recorded. A server that restarted since
   refuses it (`generation-changed`) before anything is deployed.

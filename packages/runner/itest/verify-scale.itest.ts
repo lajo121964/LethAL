@@ -21,10 +21,15 @@
  *   8. print and write every number;
  *   9. in a finally once 3 began: restore the committed tests app, checked by a fresh read-back;
  *      a restore that did not prove itself KEEPS the scratch dir (its run stores name the artifact).
+ *
+ * NO REPLAY (R1372, the orchestrator's ruling 2026-12-07). A failed run keeps its root (R1370: each full run's report
+ * and events, the stores, the scratch suite) for reading by hand, but there is no `LETHAL_ITEST_VERIFY_SCALE_REPLAY`.
+ * This is a measurement gate: every figure it exists for (verify's wall times, the scaling points, the library
+ * timeline, the restore's read-back) is taken live, and only two report-diff blocks (steps 3 and 7) could be re-run
+ * from disk. A replay of those would read as far more than it proves.
  */
 import assert from "node:assert/strict";
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { cp, mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { IDENTITY_SCHEME } from "@lethal/schemata";
@@ -66,7 +71,8 @@ import {
   readFixtureConfig,
 } from "./config-path";
 import { emitFailed, emitPassed, emitSkipped } from "./gate-receipt";
-import { assertKillsReproduced } from "./kill-reproduction";
+import { finishGateRoot, gateRoot, legRecorder } from "./gate-scratch";
+import { assertKillsReproduced, latestRunId } from "./kill-reproduction";
 import { keyOf } from "./mutant-equality";
 import { assertFreshFullRun } from "./verify-agreement";
 import {
@@ -150,7 +156,8 @@ async function writeScratchSuite(dest: string): Promise<void> {
 }
 
 if (import.meta.main && process.argv.includes("--compile-only")) {
-  const root = await mkdtemp(join(tmpdir(), "lethal-itest-verify-scale-compile-"));
+  const root = await gateRoot("itest-verify-scale-compile");
+  let passed = false;
   try {
     await assertSymbols();
     const tools = await defaultAlToolPaths();
@@ -167,8 +174,9 @@ if (import.meta.main && process.argv.includes("--compile-only")) {
     console.log(
       `compile-only PASS: scratch suite (${SCRATCH_TESTS} tests) compiled with ${tools.alcPath}: ${compiled.appPath} sha256 ${compiled.sha256}`,
     );
+    passed = true;
   } finally {
-    await rm(root, { recursive: true, force: true }).catch(() => {});
+    await finishGateRoot(root, passed, "verify-scale --compile-only").catch(() => {});
   }
   process.exit(0);
 }
@@ -228,7 +236,8 @@ async function main(): Promise<void> {
   if (!toolPaths) {
     throw new Error("could not locate alc.exe/altool.exe under the AL Language extension install");
   }
-  const scratch = await mkdtemp(join(tmpdir(), "lethal-itest-verify-scale-"));
+  const scratch = await gateRoot("itest-verify-scale");
+  let passed = false;
   /** ONE quarantine dir for A, B1, B2, the library runVerify and the restore, so the product's own
    *  consult refuses the restore when an earlier leg stranded the server, instead of publishing into
    *  it. A scratch dir, never the real ~/.lethal store (see bcdev.itest.ts). `verifyFromCli` takes
@@ -325,9 +334,12 @@ async function main(): Promise<void> {
     const started = Date.now();
     const backend = connect();
     const store = new ResultsStore(dbPath);
+    // R1370: what the leg checks lands in the root, so a failed run keeps it (read by hand).
+    const rec = await legRecorder(join(scratch, `leg-${leg}`));
     let report: SessionReport;
     try {
       report = await runSession({
+        emit: [rec.subscriber],
         backend,
         store,
         projectDir: PROJECT_DIR,
@@ -339,9 +351,11 @@ async function main(): Promise<void> {
         resourceServerInstance: bcdev.serverInstance,
         quarantineDir,
       });
+      await rec.saveReport(report);
       // R582: every kill was re-run under the mutant, by marker and by its 2 killer rows.
-      assertKillsReproduced(`verify-scale/${leg.toUpperCase()}`, report, store);
+      assertKillsReproduced(`verify-scale/${leg.toUpperCase()}`, report, store, latestRunId(store)); // scratch (R1241)
     } finally {
+      rec.close();
       store.close();
       await backend.close();
     }
@@ -579,12 +593,16 @@ async function main(): Promise<void> {
         ].join("\n"),
       );
     }
+    passed = true;
   } finally {
-    await finishScratch(scratch, restoreFailed, {
-      rm: (p) => rm(p, { recursive: true, force: true }).catch(() => {}),
-      list: (p) => readdir(p),
-      log: (line) => console.error(line),
-    });
+    // R1370: any failure keeps the root; a failed restore also says how to recover (finishScratch).
+    if (restoreFailed)
+      await finishScratch(scratch, true, {
+        rm: async () => {},
+        list: (p) => readdir(p),
+        log: (line) => console.error(line),
+      });
+    else await finishGateRoot(scratch, passed, "verify-scale").catch(() => {});
   }
 
   /** Step 9: `restoreResident` decides; this supplies the server touches and the publish. */

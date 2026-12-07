@@ -31,6 +31,12 @@ The host comes from one place, `packages/runner/src/bc-host.ts` (`DEFAULT_BC_HOS
 | `bc2` | 7148 | 7149 | 7152 |
 | `bc3` | 7248 | 7249 | 7252 |
 | `bc4` (BC 29) | 7448 | 7449 | 7452 |
+| `bc5` (BC 29) | 7548 | 7549 | 7552 |
+| `bc6` (BC 29) | 7648 | 7649 | 7652 |
+
+`bc5` carries DOTests' second half beside `bc4`, with the same per-server control pin. `bc6` was lent on 2026-12-02 for
+PR-605's P1-warm (the PR-585 prune spec) and has no pin, so it takes the control build the setup script pins for
+bc1-bc3. Both are BC 29, so `all` never reaches them, and neither runs any gate in the proof tables below.
 
 There is no BcContainerHelper and no Windows Docker context there: everything goes over the dev
 endpoint.
@@ -255,12 +261,24 @@ is republished. `lethal run` refuses at that point with `UpgradeNotRestoredError
    the old target build, after a strip with dependents ("a newer version ... was already installed"), and the same dependent build
    ("A duplicate package ID is detected") unless it was unpublished first.
 
-### BC for Linux cannot render RDLC reports (R908, R1121)
+### BC for Linux cannot render RDLC reports (R908, R1121, R1359)
 Every server here runs BC for Linux. Its startup hook stubs out the Windows Reporting Service, so any test that renders an RDLC
 report fails with "RDLC report rendering is not implemented on Linux BC".
 - **At baseline**, such a test is red and is left out (R908).
 - **Under a mutant**, a test that newly reaches a render fails on the stub, not on an assertion. LethAL keeps the kill and lists it
   under `platformArtifactKills`, mechanism `linux-rdlc-stub` (R1121), so a reader can discount it.
+- **A save whose result is used fails silently (R1359).** Measured on `bc1` (BC 28.4, 2026-12-06), for a report with an RDLC
+  layout:
+  - `Ok := Report.SaveAs(...)` returns false and writes 0 bytes. It raises nothing. `GetLastErrorText` then holds the stub text,
+    and `GetLastErrorCode` is `Report`.
+  - The statement form, `Report.SaveAs(...);`, raises the stub text.
+  - Word layouts (saved as Word or PDF) and Excel layouts render in both forms.
+
+  So code that tests the result sees "the save failed", and the test's failure text need not say why. LethAL keeps such a kill and
+  lists it under mechanism `linux-report-save` when the mutant sits in the procedure or trigger that holds the save (a
+  statement-form save counts too inside a `[TryFunction]`, which catches its error). The tag is
+  dropped only when the saved report is in the project and has no RDLC layout. It cannot see a mutant in a caller of that
+  procedure, or a layout chosen at run time. Survivors on such a path are not listed (R1363).
 - **To score these mutants honestly**, use BC for Windows, or tests that do not render the report.
 
 ## How a gate reads a server
@@ -305,8 +323,103 @@ pair is one ordinary run of the gate there; add the pair to this table when it p
 
 ### server1 (192.168.2.157), the default host since 2026-11-05
 
-**The current proof for `bc1`-`bc3` is coord PR-309's, on 2026-11-22, under LethAL Control 1.0.0.29 (R1138's renew without a
-lock during a run)** (the first table below).
+**The current proof for `bc1`-`bc3` is coord PR-590's, on 2026-12-02, under LethAL Control 1.0.0.34 (PR-590's
+`RunMutantManyWithCoverage` with per-method coverage, `elapsedMs` on every RunMany answer, the lease runway
+`MaxRunBoundMs` 960000; `RunMutantMany` unchanged)** (the table right below).
+- **Driver:** `/coord/handoff/PR-590/prove-nt.sh`, lane preproc, head f4a95fac6 (branch lethal/pr-590, merged), each
+  server under its own coord lease and in its OWN worktree (`pr590-bc1`, `pr590-bc2`, `pr590-bc3`).
+- **Setup:** `bc-linux-setup.ts --held-lease` published the pinned build (sha256 72ae681b…, `CARRIES-1.0.0.34` beside
+  the logs) and read it back as `already-pinned` at that build (`readback-before.log`, `readback-after.log`) before the
+  first gate and again after the last, along with doctor (clean; its three `--project` checks skipped, as in PR-479's proof).
+- **Gates:** each passed its own comparison with its baseline. A server1 suspend (06:43:48-07:18:59Z) voided `tables` on
+  all three servers, so `tables` was rerun clean on each; the void logs are kept as
+  `tables-VOID-suspend-0643-0718.log`. No other leg overlapped the suspend. Each lease was released healthy (bc1
+  11:09:42Z, bc2 11:39:54Z, bc3 11:41:02Z).
+- **`itest:hang` on `bc1`** still refuses, as on master: it is not in `bc1`'s row.
+- **Later run, same build:** `itest:bcdev-names` on `bc2` passed again on 2026-12-03 (coord PR-623, lane bugs, head
+  a1c599a6a, 48 killed, `/coord/handoff/PR-623/bcdev-names.log`); setup then kept its minted build, doctor clean
+  (`bc2-setup3.log`).
+- **`bc4` and `bc5` stay on 1.0.0.29** (the setup script's per-server pin): their proof rows are unchanged.
+
+| server | gate | LethAL Control | proof (log) |
+|---|---|---|---|
+| `bc1` | setup; `itest:bcdev`, `bcdev-names`, `bcdev-wrapped`, `tables`, `chunked`, `harden`, `lend`, `lease`, `verify`, `testapp`, `agreement`, `verify-scale`, `stale-publish` | 1.0.0.34 | `/coord/handoff/PR-590/prove/bc1/<gate>.log`, `run.log`, `setup.log`, `readback-*.log`, `doctor-*.log` beside them |
+| `bc2` | setup; the same 13, and `itest:hang` | 1.0.0.34 | `/coord/handoff/PR-590/prove/bc2/<gate>.log`, `run.log`, `setup.log`, `readback-*.log`, `doctor-*.log` beside them |
+| `bc3` | setup; the same 13, and `itest:hang` | 1.0.0.34 | `/coord/handoff/PR-590/prove/bc3/<gate>.log`, `run.log`, `setup.log`, `readback-*.log`, `doctor-*.log` beside them |
+| `bc1` | `itest:bcdev-prune` (PR-671 step 5): proven on bc1 only, 2026-12-06: recorded 06:10:10 to 07:08:43Z, confirmed (PASS) 07:09:57 to 08:09:33Z on fc1d03d7f; its fixture pair is published by hand (R1364); prove it on bc2 or bc3 before running it there | 1.0.0.34 | `/coord/handoff/PR-671/prove/bc1/bcdev-prune.record.log`, `bcdev-prune.confirm.log`, and the four stopped attempts beside them |
+
+**The proof before it, coord PR-479's, on 2026-11-28, under LethAL Control 1.0.0.32 (R1244: the paged
+`ReadClientAttestation`; headless unchanged)**, is history (the table right below).
+- **Driver:** `/coord/handoff/PR-479/prove-nt.sh` (PR-478's, with no outer timeout on a gate), lane preproc, head
+  799ba73bf (branch lethal/pr-479), each server under its own coord lease and in its OWN worktree (`pr479-bc1`,
+  `pr479-bc2`, `pr479-bc3`).
+- **Setup:** `bc-linux-setup.ts --held-lease` upgraded each server from 1.0.0.31 and read the pinned build back by sha256
+  (82750155… = local), before the first gate and again after the last, along with doctor's `control-version`.
+- **Gates:** each passed its own comparison with its baseline on the first attempt; doctor was clean (its three
+  `--project` checks skipped, as in PR-478's proof) and each lease was released healthy.
+- **After the proofs** the branch merged master and added only docs and tests (no source change on our side), so the
+  proof stands for the merged head.
+- **No `client-run` op was opened on bc1-bc3.** The client legs ran on `bcwin` (`/coord/handoff/PR-479/table/`,
+  `/coord/handoff/PR-479/forced/`).
+- **`bc4` and `bc5` stay on 1.0.0.29** (the setup script's per-server pin): their proof rows are unchanged.
+
+| server | gate | LethAL Control | proof (log) |
+|---|---|---|---|
+| `bc1` | setup; `itest:bcdev`, `bcdev-names`, `bcdev-wrapped`, `tables`, `chunked`, `harden`, `lend`, `lease`, `verify`, `testapp`, `agreement`, `verify-scale`, `stale-publish` | 1.0.0.32 | `/coord/handoff/PR-479/prove/bc1/<gate>.log`, `run.log`, `setup.log`, `readback-*.log` beside them |
+| `bc2` | setup; the same 13, and `itest:hang` | 1.0.0.32 | `/coord/handoff/PR-479/prove/bc2/<gate>.log`, `run.log`, `setup.log`, `readback-*.log` beside them |
+| `bc3` | setup; the same 13, and `itest:hang` | 1.0.0.32 | `/coord/handoff/PR-479/prove/bc3/<gate>.log`, `run.log`, `setup.log`, `readback-*.log` beside them |
+
+**The proof before it, coord PR-478's, on 2026-11-27/28, under LethAL Control 1.0.0.31 (R1170's client-session control
+half; headless unchanged)**, is history (the table right below).
+- **Driver:** `/coord/handoff/PR-478/prove.sh`, then `prove-nt.sh` (the same without an outer timeout), lane preproc, head
+  d7cb14959 (branch lethal/pr-478), each server under its own coord lease and, after R1241, in its OWN worktree
+  (`pr-478` for bc3, `pr478-bc2`, `pr478-bc1`).
+- **Setup:** `bc-linux-setup.ts --held-lease` upgraded each server from 1.0.0.30 and read the pinned build back by sha256
+  (cf0c059f… = local). After the last gate, the build was read back again, along with doctor's `control-version`.
+- **Gates:** each passed its own comparison with its baseline, then doctor was clean and each lease released healthy. Five
+  first attempts did not count, and each has its log kept beside the passing run:
+  - bc3 `itest:bcdev` and bc2 `itest:tables` failed R206's liveness check by reading the OTHER server's run in a shared store
+    (R1241, measured from the stores);
+  - bc3's and bc2's `itest:verify-scale` were killed mid-run, bc3's by the driver's outer timeout and bc2's by its stop. Both
+    servers were restarted and set up again, and both re-ran clean;
+  - bc1's verify-scale ran to its own PASS while the driver's timeout was held.
+- **R1241 evidence:** every passing run cited here was the newest run in its store when its gate checked it
+  (`/coord/handoff/PR-478/r1241-newest.ts`; the two failures are the only overlaps). Detail is in the PR-478 result.
+- **An older client against 1.0.0.31 (bc2):** lethal-bugs' DOTests pin `7c6364192` ran its own `itest:bcdev` and
+  `itest:lease` against its own baselines. Both PASS, and its doctor read 1.0.0.31 (`/coord/handoff/PR-478/older/`).
+- **No `client-run` op was opened on bc1-bc3** (amendment 6). The client legs ran on a throwaway Windows BC (`bcwin`,
+  `/coord/handoff/PR-478/bcwin/legs-*.json`).
+- **`bc4` and `bc5` stay on 1.0.0.29** while lethal-bugs' DOTests series runs there (the setup script's per-server pin): their
+  proof rows are unchanged.
+
+| server | gate | LethAL Control | proof (log) |
+|---|---|---|---|
+| `bc1` | setup; `itest:bcdev`, `bcdev-names`, `bcdev-wrapped`, `tables`, `chunked`, `harden`, `lend`, `lease`, `verify`, `testapp`, `agreement`, `verify-scale`, `stale-publish` | 1.0.0.31 | `/coord/handoff/PR-478/prove/bc1/<gate>.log`, `run.log`, `setup.log`, `readback-*.log` beside them |
+| `bc2` | setup; the same 13, and `itest:hang` | 1.0.0.31 | `/coord/handoff/PR-478/prove/bc2/<gate>.log`, `run.log`, `run-part1.log`, `setup.log`, `readback-*.log` beside them |
+| `bc3` | setup; the same 13, and `itest:hang` | 1.0.0.31 | `/coord/handoff/PR-478/prove/bc3/<gate>.log` (`bcdev-rerun1.log` for bcdev), `run.log`, `setup*.log`, `readback-*.log` beside them |
+
+**The proof before it, coord PR-462's, on 2026-11-26/27, under LethAL Control 1.0.0.30 (R1170's Generation counter;
+headless unchanged)**, is history (the table right below).
+- **Driver:** `/coord/handoff/PR-462/prove.sh` (PR-309's, lane preproc), one server at a time in one worktree (bc2, then bc3,
+  then bc1), each under its own coord lease. Head f605cbb2 (branch lethal/pr-462).
+- **Setup:** `bc-linux-setup.ts --held-lease` upgraded each server from 1.0.0.29 and read the build back by sha256 (eb830ade…
+  = local). The build was read back AGAIN after the last gate (`--predict`'s `already-pinned` line for the pinned build, and
+  doctor's `control-version`), so the figures are tied to that build at both ends.
+- **Gates:** every gate's first line named its server, and each passed its own comparison with its baseline. `lethal doctor`
+  was clean, and each lease was released healthy.
+- **An older client against 1.0.0.30 (bc2):** lethal-bugs' pinned DOTests client `ac413797d` ran its own `itest:bcdev` and
+  `itest:lease` against its own baselines: both PASS, its doctor read 1.0.0.30 (`/coord/handoff/PR-462/older/`).
+- **`bc4` stays on 1.0.0.29** while lethal-bugs' DOTests series runs there (the setup script's per-server pin, R1170): its
+  proof row is unchanged.
+
+| server | gate | LethAL Control | proof (log) |
+|---|---|---|---|
+| `bc1` | setup; `itest:bcdev`, `bcdev-names`, `bcdev-wrapped`, `tables`, `chunked`, `harden`, `lend`, `lease`, `verify`, `testapp`, `agreement`, `verify-scale`, `stale-publish` | 1.0.0.30 | `/coord/handoff/PR-462/prove/bc1/<gate>.log`, `run.log`, `setup.log`, `readback-*.log` beside them |
+| `bc2` | setup; the same 13, and `itest:hang` | 1.0.0.30 | `/coord/handoff/PR-462/prove/bc2/<gate>.log`, `run.log`, `setup.log`, `readback-*.log` beside them |
+| `bc3` | setup; the same 13, and `itest:hang` | 1.0.0.30 | `/coord/handoff/PR-462/prove/bc3/<gate>.log`, `run.log`, `setup.log`, `readback-*.log` beside them |
+
+**The proof before it, coord PR-309's, on 2026-11-22, under LethAL Control 1.0.0.29 (R1138's renew without a lock during a
+run)**, is history (the table right below).
 - **Driver:** `/coord/handoff/PR-309/prove.sh` (PR-198's, lane bugs), one server at a time in one worktree (bc3, then bc2, then
   bc1), each under its own coord lease. Head 49a635ec (branch lethal/pr309, master merged).
 - **Setup:** `bc-linux-setup.ts --held-lease` upgraded each server from 1.0.0.28 and read the build back by sha256 (545efbea…

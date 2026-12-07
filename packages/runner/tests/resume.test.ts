@@ -27,6 +27,7 @@ import type { RunEvent } from "../src/events";
 import { EXPLAIN_SCHEMA_VERSION, explain } from "../src/explain";
 import { ESTIMATE_NOT_A_BOUND, formatEstimate } from "../src/mutant-windows";
 import {
+  carriedReachOf,
   feedAttestation,
   isSeedableCarriedKill,
   resumeGuardMessage,
@@ -42,6 +43,7 @@ import {
   buildResumeIndex,
   carriedVerdictFor,
   isStrandedNote,
+  recordedVerdictOf,
   sessionFingerprint,
   wasStranded,
 } from "../src/resume";
@@ -57,6 +59,7 @@ import type { Trace } from "./helpers/characterize";
 import { buildFakeAppWithEntries } from "./helpers/fake-app";
 import { fakeMicrosoftMode } from "./helpers/microsoft-mode";
 import {
+  SERVED_BC_BUILD,
   TEST_APP,
   servedIsInstalled,
   servesTestApp,
@@ -203,12 +206,17 @@ class CountingBackend implements ExecutionBackend {
   /** R495: the served test-app package, installed at its own version, as a real bcdev backend's
    *  is, so a run's test-app identity is proven. `{ unread }` is a failed read. */
   served: Uint8Array | PackageUnread = testAppPackage();
+  /** PR-628 (R1317): the `reachedActive` every mutant run answers; unset, no run answers one. */
+  reachedActive?: boolean;
   async fetchPublishedAppPackage(): Promise<Uint8Array | PackageUnread> {
     return this.served;
   }
   microsoftMode(): MicrosoftMode {
     return servedIsInstalled(() => this.served);
   }
+  // R1281 (PR-561): one BC build, so history lends between this backend's runs.
+  installedVersions = servesTestApp().installedVersions;
+  controlVersion = servesTestApp().controlVersion;
   capabilities(): BackendCapabilities {
     return { ...CAPS, coverage: this.coverage };
   }
@@ -258,6 +266,9 @@ class CountingBackend implements ExecutionBackend {
       ref,
       outcome: active === null ? "pass" : this.outcome,
       durationMs: 5,
+      ...(active !== null && this.reachedActive !== undefined
+        ? { reachedActive: this.reachedActive }
+        : {}),
       ...(active === null
         ? {
             coverage: {
@@ -335,6 +346,7 @@ function row(over: Partial<MutantVerdictRow> = {}): MutantVerdictRow {
     operatorMajor: 1,
     file: "src/SandboxLogic.Codeunit.al",
     identityOrdinal: 0,
+    batchIndex: 0,
     verdict: "survived",
     durationMs: 42,
     memberHash: null,
@@ -383,6 +395,32 @@ function manifestEntry(astHash: string): MutantManifestEntry {
  * and resuming is the natural recovery from a stranded run and must keep working; only the OFF
  * direction drops.
  */
+// PR-505 (review): `resume-recorded-not-carried` must name a mutant whose record is reachable only through rule 2's
+// member site (its key moved). Red: drop the by-site branch of `recordedVerdictOf`: the second expect reads
+// undefined.
+describe("PR-505: recordedVerdictOf finds a recorded verdict by key or by rule 2's member site", () => {
+  test("by key; by member site when the key moved; nothing without a member hash", () => {
+    const index = buildResumeIndex(
+      [row({ astHash: "h1", identityOrdinal: 5, memberHash: "mh" })],
+      true,
+    );
+    const atKey = {
+      ...manifestEntry("h1"),
+      identityOrdinal: 5,
+      memberHash: "mh",
+    } as MutantManifestEntry;
+    expect(recordedVerdictOf(index, atKey)).toBe("survived");
+    const moved = {
+      ...manifestEntry("h1"),
+      identityOrdinal: 0,
+      memberHash: "mh",
+    } as MutantManifestEntry;
+    expect(recordedVerdictOf(index, moved)).toBe("survived");
+    const noMember = { ...manifestEntry("h1"), identityOrdinal: 0 } as MutantManifestEntry;
+    expect(recordedVerdictOf(index, noMember)).toBeUndefined();
+  });
+});
+
 describe("buildResumeIndex — timeout-killed across the stop flag (R53)", () => {
   const timeoutRow = row({ verdict: "timeout-killed", astHash: "hash-timeout" });
 
@@ -1118,6 +1156,7 @@ describe("ResultsStore resume queries (R47)", () => {
         operatorMajor: 2,
         file: "f.al",
         identityOrdinal: 0,
+        batchIndex: 0,
         verdict: "killed",
         killingTest: "T",
         durationMs: 77,
@@ -1554,6 +1593,62 @@ describe("runSession --resume (R47)", () => {
     const rescored = report.mutants.filter((m) => m.verdict === "killed");
     expect(rescored.length).toBeGreaterThan(0);
     expect(rescored.every((m) => m.killReproduced === true)).toBe(true);
+  });
+
+  test("R1227: a resume warns how many mutants the prior run's degraded window drops, and re-runs them", async () => {
+    const dirs = await makeProject();
+    const store = new ResultsStore(":memory:");
+    const first = await runSession({
+      backend: new CountingBackend("pass", 1),
+      store,
+      ...dirs,
+      selectorIds,
+    });
+    expect(first.quarantined).toBeDefined();
+    const firstId = (store.db.query("SELECT MAX(id) AS id FROM runs").get() as { id: number }).id;
+    const rows = (
+      store.db.query("SELECT COUNT(*) AS n FROM mutants WHERE run_id = ?").get(firstId) as {
+        n: number;
+      }
+    ).n;
+    expect(rows).toBeGreaterThan(1); // one scored, one stranded
+    store.markDegradedWindow(firstId, 0, 0, "lease-renew-unanswered: test window");
+    const events: RunEvent[] = [];
+    const again = new CountingBackend("pass", undefined, undefined, true);
+    const report = await runSession({
+      backend: again,
+      store,
+      ...dirs,
+      selectorIds,
+      resume: firstId,
+      emit: [(e) => events.push(e)],
+    });
+    const said = events.flatMap((e) =>
+      e.type === "warning" && e.code === "resume-degraded-window" ? [e.message] : [],
+    );
+    expect(said).toHaveLength(1);
+    expect(said[0]).toContain(`${rows} mutant(s)`);
+    expect(report.resumedFrom?.carriedMutants).toBe(0);
+    expect(report.resumedFrom?.skippedStranded).toBe(0); // the stranded row in the window is re-run
+    expect(again.mutantRuns).toBeGreaterThan(0);
+  });
+
+  test("R1227: a resume of a run with no window says nothing about one", async () => {
+    const dirs = await makeProject();
+    const store = new ResultsStore(":memory:");
+    await runSession({ backend: new CountingBackend("pass", 1), store, ...dirs, selectorIds });
+    const events: RunEvent[] = [];
+    await runSession({
+      backend: new CountingBackend("pass"),
+      store,
+      ...dirs,
+      selectorIds,
+      resume: "last",
+      emit: [(e) => events.push(e)],
+    });
+    expect(events.some((e) => e.type === "warning" && e.code === "resume-degraded-window")).toBe(
+      false,
+    );
   });
 
   test("recovers the verdicts an aborted run had already scored, and re-runs only the rest", async () => {
@@ -3923,7 +4018,7 @@ describe("R247: no verdict crosses a test-app change", () => {
         const backend = new PackageBackend(APP_B);
         await expect(again(r, backend, { resume: target(r.runId) })).rejects.toThrow(
           new RegExp(
-            `^${flag(r.runId)}: run ${r.runId} was measured against test app ${hashOf(APP_A)}, and this session's test app is ${hashOf(APP_B)}\\. .*version stamp.*byte for byte.*\\(R247, R495\\)\\. Drop the resume flag to run from scratch\\.$`,
+            `^${flag(r.runId)}: run ${r.runId} was measured against test app ${hashOf(APP_A)}, and this session's test app is ${hashOf(APP_B)}\\. .*A recompile that changes only the build timestamp no longer counts.*\\(R247, R495\\)\\. Note: the prior run's test-app identity is the pre-R1234 form.* Drop the resume flag to run from scratch\\.$`,
           ),
         );
         expect(backend.deploys).toBe(0);
@@ -4278,6 +4373,26 @@ describe("R389: no verdict or baseline crosses a closed-world guard flip", () =>
         expect(snapHashes(c.store, resumed).length).toBeGreaterThan(0);
         for (const h of snapHashes(c.store, resumed)) expect(h).toBe(c.base);
         for (const h of snapHashes(c.store, c.prior)) expect(h).toBe(c.h);
+        c.store.close();
+      });
+
+      // PR-476 (S2): the R496 dependency refusal is a TestAppRepublishedError. The pending prior is
+      // `package:<hex>|closed-world:..|pending` (old form, and unequal to this session's string), so
+      // the old-form clause rides on it. Revert: drop `withOldFormClause` at that throw.
+      test("PR-476: the R496 dependency refusal of an old-form pending prior carries the old-form clause", async () => {
+        const c = await crashed();
+        c.store.db.run("UPDATE runs SET test_app_deps = 'other-deps' WHERE id = ?", [c.prior]);
+        const b = new GuardBackend(() => 0);
+        const err = await resume(c, b).then(
+          () => undefined,
+          (e: unknown) => e as Error,
+        );
+        expect(err?.name).toBe("TestAppRepublishedError");
+        expect(err?.message).toContain("the test app's dependencies changed");
+        expect(err?.message).toContain(
+          "the prior run's test-app identity is the pre-R1234 form (package:<hex>), or a package LethAL does not content-hash (signed or of unknown shape)",
+        );
+        expect(nothingRan(b)).toBe(0);
         c.store.close();
       });
 
@@ -5721,7 +5836,7 @@ describe("R514: a reused baseline's durations set today's budgets", () => {
     expect(stale).toHaveLength(1);
     expect(renderConsole(report)).toContain(", reused-budget-stale 1])");
     const out = explain(report);
-    expect(out.explainSchemaVersion).toBe(35);
+    expect(out.explainSchemaVersion).toBe(38);
     const rows = out.notMeasured.filter((n) => n.cause === "reused-budget-stale");
     expect(rows).toHaveLength(1);
     for (const r of rows) {
@@ -6014,8 +6129,9 @@ describe("R514: a reused baseline's durations set today's budgets", () => {
     expect(slowBudgetsInOrder(await wallConfirm(false))).toEqual([8_000, 8_000, 8_000]);
   });
 
-  test("R963: where the in-run stop IS the budget (bcdev, v3 one-shot) the confirm's wall still raises it, as before", async () => {
-    expect(slowBudgetsInOrder(await wallConfirm(true))).toEqual([8_000, 1_240_000, 1_240_000]);
+  test("R963: where the in-run stop IS the budget (bcdev, v3 one-shot) the confirm's wall still raises it, as before; on a BC server only up to R1296's 420 s cap", async () => {
+    // 2 x the 620 s wall = 1,240 s, over BC's OData operation limit: this backend is a BC server, so it is capped.
+    expect(slowBudgetsInOrder(await wallConfirm(true))).toEqual([8_000, 420_000, 420_000]);
   });
 
   test("R515 H: a confirm faster than the baseline never lowers a budget below twice the baseline", async () => {
@@ -7089,8 +7205,12 @@ describe("R912: windows and --time-budget", () => {
     expect(n).toBeGreaterThanOrEqual(3);
     expect(all.backend.prefetches).toHaveLength(1);
 
-    const few = await runWith(250_000); // 250 s each: two to a 600 s window
-    const one = await runWith(400_000); // 400 s each: one to a window
+    // PR-644 Amendment 1: windows are time-capped (600 s) only under a time budget at N = 1; a budget far off is one.
+    const far = { timeBudgetSeconds: 10_000_000 };
+    const few = await runWith(250_000, far); // 250 s each: two to a 600 s window
+    const one = await runWith(400_000, far); // 400 s each: one to a window
+    // With no budget the same 400 s mutants share one window: test methods only (PR-644).
+    expect((await runWith(400_000)).backend.prefetches).toHaveLength(1);
     expect(few.backend.prefetches.flat()).toEqual(all.backend.prefetches.flat());
     expect(few.backend.prefetches.every((w) => w.length <= 2)).toBe(true);
     expect(few.backend.prefetches).toHaveLength(Math.ceil(n / 2));
@@ -7580,4 +7700,386 @@ describe("R1179: --resume seeds the kill ledger from carried kills", () => {
     );
     expect(isSeedableCarriedKill({ verdict: "survived" })).toBe(false);
   });
+});
+
+/** R1281 (PR-561): `--skip-known-survivors` lends only from a run on this session's BC build and control version. */
+describe("PR-561: history lends only on the same BC build and control version", () => {
+  async function finishedRun() {
+    const dirs = await makeProject({ secondFile: true });
+    await Bun.write(
+      join(dirs.testDir, "app.json"),
+      JSON.stringify({ name: "Sandbox Tests", publisher: "LethAL", version: "1.0.0.0" }),
+    );
+    const store = new ResultsStore(":memory:");
+    const first = await runSession({ backend: new CountingBackend(), store, ...dirs, selectorIds });
+    expect(first.counts.survived).toBeGreaterThan(0);
+    return { dirs, store, first };
+  }
+  async function history(r: Awaited<ReturnType<typeof finishedRun>>, backend: CountingBackend) {
+    const events: RunEvent[] = [];
+    const report = await runSession({
+      backend,
+      store: r.store,
+      ...r.dirs,
+      selectorIds,
+      skipKnownSurvivors: true,
+      emit: [(e: RunEvent) => events.push(e)],
+    });
+    return {
+      known: report.mutants.filter((m) => m.verdict === "known-survivor").length,
+      warned: events.flatMap((e) =>
+        e.type === "warning" && e.code === "history-bc-build-changed" ? [e.message] : [],
+      ),
+    };
+  }
+  const OTHER_BUILD = "28.4.53241.99999";
+
+  test("control: the same build and control version lend, with no warning", async () => {
+    const r = await finishedRun();
+    const h = await history(r, new CountingBackend());
+    expect(h.known).toBe(r.first.counts.survived);
+    expect(h.warned).toEqual([]);
+  });
+
+  test("another BC build lends nothing and names both builds and the count", async () => {
+    const r = await finishedRun();
+    const b = new CountingBackend();
+    b.installedVersions = async (id) =>
+      (await servesTestApp().installedVersions(id)).map(() => OTHER_BUILD);
+    const h = await history(r, b);
+    expect(h.known).toBe(0);
+    expect(h.warned).toHaveLength(1);
+    expect(h.warned[0]).toContain(`BC build ${SERVED_BC_BUILD.bcBuild}`);
+    expect(h.warned[0]).toContain(`BC build ${OTHER_BUILD}`);
+    expect(h.warned[0]).toContain(`none of its ${r.first.counts.survived} survivor(s) is skipped`);
+  });
+
+  test("another control version lends nothing", async () => {
+    const r = await finishedRun();
+    const b = new CountingBackend();
+    b.controlVersion = async () => "1.0.0.99";
+    const h = await history(r, b);
+    expect(h.known).toBe(0);
+    expect(h.warned[0]).toContain("LethAL Control 1.0.0.99");
+  });
+
+  test("a lending run with no recorded build (before PR-559) lends nothing", async () => {
+    const r = await finishedRun();
+    r.store.db.run("UPDATE runs SET bc_build = NULL");
+    const h = await history(r, new CountingBackend());
+    expect(h.known).toBe(0);
+    expect(h.warned[0]).toContain("BC build not recorded");
+  });
+
+  test("a session whose build cannot be read lends nothing", async () => {
+    const r = await finishedRun();
+    const b = new CountingBackend();
+    b.installedVersions = async () => {
+      throw new Error("pr561 read failed");
+    };
+    const h = await history(r, b);
+    expect(h.known).toBe(0);
+    expect(h.warned[0]).toContain("BC build unknown");
+    expect(h.warned[0]).toContain("pr561 read failed");
+  });
+
+  test("both sides unknown (no recorded build, unreadable now) lend nothing: unknown never equals unknown", async () => {
+    const r = await finishedRun();
+    r.store.db.run("UPDATE runs SET bc_build = NULL, control_version = NULL");
+    const b = new CountingBackend();
+    b.installedVersions = async () => {
+      throw new Error("pr561 read failed");
+    };
+    b.controlVersion = async () => {
+      throw new Error("pr561 control read failed");
+    };
+    const h = await history(r, b);
+    expect(h.known).toBe(0);
+    expect(h.warned[0]).toContain("BC build not recorded");
+    expect(h.warned[0]).toContain("BC build unknown");
+  });
+});
+
+// PR-627 (R1316): coverage-split's `resumeRecorded` lists exactly the covered mutants the resumed run recorded.
+describe("PR-627: coverage-split names the covered mutants the resumed run recorded", () => {
+  test("carried and re-measured mutants are listed; one the first run never reached is not", async () => {
+    const dirs = await makeProject({ secondFile: true });
+    const store = new ResultsStore(":memory:");
+    const first = await runSession({
+      backend: new CountingBackend("pass", undefined, 2), // aborts from batch 1's deploy: only batch 0 recorded
+      store,
+      ...dirs,
+      selectorIds,
+      maxGuardsPerBatch: 1,
+    });
+    const events: RunEvent[] = [];
+    await runSession({
+      backend: new CountingBackend("pass"),
+      store,
+      ...dirs,
+      selectorIds,
+      maxGuardsPerBatch: 1,
+      resume: "last",
+      emit: [(e) => events.push(e)],
+    });
+    // Mutant ids are minted per session (and bare per batch), so the first run's rows are matched by site.
+    const site = (file: string, line: number, op: string) => `${file}|${line}|${op}`;
+    const firstSites = new Set(first.mutants.map((m) => site(m.file, m.line, m.operatorName)));
+    const listed = new Set<string>();
+    let splits = 0;
+    for (const e of events)
+      if (e.type === "coverage-split") {
+        splits += 1;
+        expect(e.resumeRecorded).toBeDefined();
+        for (const id of e.resumeRecorded ?? []) listed.add(`${e.batchIndex}/${id}`);
+      }
+    expect(splits).toBeGreaterThan(0);
+    let carried = 0;
+    let newScored = 0;
+    for (const e of events) {
+      if (e.type === "mutant-carried") {
+        carried += 1;
+        expect(listed.has(`${e.batchIndex}/${e.mutant.mutantId}`)).toBe(true);
+      }
+      if (e.type === "mutant-scored" && e.coveringTests.length > 0) {
+        const isListed = listed.has(`${e.batchIndex}/${e.mutant.mutantId}`);
+        expect(isListed).toBe(
+          firstSites.has(site(e.mutant.file, e.mutant.startLine, e.mutant.operatorName)),
+        );
+        if (!isListed) newScored += 1;
+      }
+    }
+    // The controls: the sample holds a carry, and a mutant past the first run's frontier.
+    expect(carried).toBeGreaterThan(0);
+    expect(newScored).toBeGreaterThan(0);
+  });
+
+  // Review MAJOR: a recorded row that does NOT carry (an `error`) is listed and re-run, so it is re-measured.
+  test("a recorded error is listed and re-measured, not counted past the frontier", async () => {
+    const dirs = await makeProject({ secondFile: true });
+    const store = new ResultsStore(":memory:");
+    const first = await runSession({
+      backend: new CountingBackend("pass", 1), // mutant 1 survives; mutant 2's run is cut: a quarantined error
+      store,
+      ...dirs,
+      selectorIds,
+      maxGuardsPerBatch: 1,
+    });
+    expect(first.mutants.map((m) => m.verdict).sort()).toEqual(["error", "survived"]); // the control
+    const events: RunEvent[] = [];
+    await runSession({
+      backend: new CountingBackend("pass"),
+      store,
+      ...dirs,
+      selectorIds,
+      maxGuardsPerBatch: 1,
+      resume: "last",
+      retryStranded: true, // the quarantined error is re-run, not skipped (R53)
+      emit: [(e) => events.push(e)],
+    });
+    const listed = new Set(
+      events.flatMap((e) =>
+        e.type === "coverage-split"
+          ? (e.resumeRecorded ?? []).map((id) => `${e.batchIndex}/${id}`)
+          : [],
+      ),
+    );
+    const scoredListed = events.filter(
+      (e) => e.type === "mutant-scored" && listed.has(`${e.batchIndex}/${e.mutant.mutantId}`),
+    );
+    expect(events.filter((e) => e.type === "mutant-carried")).toHaveLength(1); // the survivor; an error never carries
+    expect(scoredListed).toHaveLength(1); // the error, re-measured
+  });
+
+  test("no --resume: no list", async () => {
+    const dirs = await makeProject();
+    const events: RunEvent[] = [];
+    await runSession({
+      backend: new CountingBackend("pass"),
+      store: new ResultsStore(":memory:"),
+      ...dirs,
+      selectorIds,
+      maxGuardsPerBatch: 1,
+      emit: [(e) => events.push(e)],
+    });
+    const splits = events.filter((e) => e.type === "coverage-split");
+    expect(splits.length).toBeGreaterThan(0);
+    for (const e of splits) expect("resumeRecorded" in e).toBe(false);
+  });
+});
+
+// PR-628 (R1317): a carried row keeps its measured reach, with the run that measured it. `DoNotify()` is an
+// unbraced then-call, so its void-method-call is ENCLOSING grain (no marker); the rest are statement grain.
+// The second file, because it is batch 0, the one run 1 scores.
+const ENCLOSING_EXTRA_AL = `codeunit 79002 "Sandbox Extra"
+{
+    procedure UnderLimit(Amount: Decimal; Limit: Decimal): Boolean
+    begin
+        if Amount < Limit then
+            DoNotify();
+        exit(Amount < Limit);
+    end;
+
+    procedure DoNotify()
+    begin
+    end;
+}
+`;
+
+describe("PR-628: a carried row keeps its measured reach, with the run that measured it", () => {
+  type Carried = Extract<RunEvent, { type: "mutant-carried" }>;
+  const REACHER = "Sandbox Tests.OverBudgetDetected";
+  const reachOf = (e: {
+    readonly guardReached?: boolean;
+    readonly reachedBy?: readonly string[];
+    readonly reachMeasuredInRun?: number;
+  }) => [e.guardReached, e.reachedBy, e.reachMeasuredInRun];
+  const lastRunId = (store: ResultsStore) =>
+    (store.db.query("SELECT MAX(id) AS id FROM runs").get() as { id: number }).id;
+
+  /** Run 1: batch 0 scored with every mutant run reaching its marker, batch 1 cut (the run stays unfinished). */
+  async function interruptedFirst(
+    store: ResultsStore,
+    dirs: Awaited<ReturnType<typeof makeProject>>,
+  ) {
+    const b = new CountingBackend("pass", undefined, 2);
+    b.reachedActive = true;
+    await runSession({ backend: b, store, ...dirs, selectorIds, maxGuardsPerBatch: 1 });
+    return lastRunId(store);
+  }
+
+  async function resumed(
+    store: ResultsStore,
+    dirs: Awaited<ReturnType<typeof makeProject>>,
+    b: CountingBackend,
+  ) {
+    b.reachedActive = false; // a re-measured mutant would read false, never the carried true
+    const events: RunEvent[] = [];
+    const report = await runSession({
+      backend: b,
+      store,
+      ...dirs,
+      selectorIds,
+      maxGuardsPerBatch: 1,
+      resume: "last",
+      emit: [(e) => events.push(e)],
+    });
+    return { report, carried: events.filter((e): e is Carried => e.type === "mutant-carried") };
+  }
+
+  test("through two resumes the reach names the FIRST run; a site whose grain has no marker carries none", async () => {
+    const dirs = await makeProject({ secondFile: true });
+    await Bun.write(join(dirs.projectDir, "SandboxExtra.Codeunit.al"), ENCLOSING_EXTRA_AL);
+    const store = new ResultsStore(":memory:");
+    const run1 = await interruptedFirst(store, dirs);
+    // A reach recorded for a row whose grain THIS run reads as having no marker must not be carried:
+    // planted on the survivors run 1 gave none (the enclosing ones).
+    const planted = store.db
+      .query(
+        "UPDATE mutants SET reach = ? WHERE run_id = ? AND verdict = 'survived' AND reach IS NULL",
+      )
+      .run(JSON.stringify({ guardReached: true, reachedBy: [REACHER], run: run1 }), run1).changes;
+    expect(planted).toBeGreaterThan(0); // the control: the sample holds an enclosing survivor
+
+    // Run 2 carries batch 0 and is cut in batch 1, so it stays resumable.
+    const second = await resumed(store, dirs, new CountingBackend("pass", 0));
+    const run2 = lastRunId(store);
+    expect(run2).toBeGreaterThan(run1);
+    // Run 3 resumes run 2, which carried the rows: the reach still names run 1.
+    const third = await resumed(store, dirs, new CountingBackend("pass"));
+    for (const { carried } of [second, third]) {
+      const statement = carried.filter((e) => e.mutant.reachGrain === "statement");
+      const other = carried.filter((e) => e.mutant.reachGrain !== "statement");
+      expect(statement.length).toBeGreaterThan(0);
+      expect(other.length).toBeGreaterThan(0);
+      for (const e of statement) expect(reachOf(e)).toEqual([true, [REACHER], run1]);
+      for (const e of other) expect(reachOf(e)).toEqual([undefined, undefined, undefined]);
+    }
+    // The store row of a carry keeps the measuring run, not the run it was carried from.
+    const runs2 = (
+      store.db
+        .query("SELECT reach FROM mutants WHERE run_id = ? AND carried = 1 AND reach IS NOT NULL")
+        .all(run2) as { reach: string }[]
+    ).map((r) => (JSON.parse(r.reach) as { run: number }).run);
+    expect(runs2.length).toBeGreaterThan(0);
+    expect(new Set(runs2)).toEqual(new Set([run1]));
+    // The report and explain read it: decided, with the run named; the enclosing one stays not decided.
+    const report = third.report as SessionReport;
+    const out = explain(report);
+    const carriedSurvivors = out.survivors.filter((s) =>
+      report.mutants.some(
+        (m) => m.mutantCode === s.mutantCode && m.batchIndex === s.batchIndex && m.carried,
+      ),
+    );
+    expect(carriedSurvivors.length).toBeGreaterThan(0);
+    for (const s of carriedSurvivors) {
+      if (s.reachGrain === "statement") {
+        expect([s.reach, s.reachMeasuredInRun, s.reachedBy]).toEqual([
+          "reached-unnoticed",
+          run1,
+          [REACHER],
+        ]);
+      } else {
+        expect([s.reach, s.reachMeasuredInRun]).toEqual(["not-decided", undefined]);
+      }
+    }
+  });
+
+  test("an old store without the column reads as before: nothing carried has a reach", async () => {
+    const dirs = await makeProject({ secondFile: true });
+    const dbPath = join(scratch("lethal-pr628-"), "store.sqlite");
+    const first = new ResultsStore(dbPath);
+    await interruptedFirst(first, dirs);
+    first.close();
+    const legacy = new Database(dbPath);
+    legacy.exec("ALTER TABLE mutants DROP COLUMN reach"); // a real pre-R1317 file: the column is gone
+    legacy.close();
+    const store = new ResultsStore(dbPath);
+    try {
+      const { carried, report } = await resumed(store, dirs, new CountingBackend("pass"));
+      expect(carried.length).toBeGreaterThan(0);
+      for (const e of carried) expect(reachOf(e)).toEqual([undefined, undefined, undefined]);
+      for (const s of explain(report as SessionReport).survivors) {
+        if (
+          report.mutants.some(
+            (m) => m.mutantCode === s.mutantCode && m.batchIndex === s.batchIndex && m.carried,
+          )
+        )
+          expect(s.reach).toBe("not-decided");
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+  // Review M1: R646 carries a survivor whose faced tests INCLUDE the covering ones; one faced test that no longer
+  // covers it (red at this baseline) must not be named, nor decide `guardReached`.
+  test("a carried survivor's reach is kept to this run's covering tests", () => {
+    const reach = { guardReached: true, reachedBy: ["T.B"], run: 4 };
+    expect(carriedReachOf(reach, ["T.A"])).toEqual({
+      guardReached: false,
+      reachedBy: [],
+      measuredInRun: 4,
+    });
+    expect(carriedReachOf({ ...reach, reachedBy: ["T.A", "T.B"] }, ["T.A", "T.C"])).toEqual({
+      guardReached: true,
+      reachedBy: ["T.A"],
+      measuredInRun: 4,
+    });
+  });
+
+  test("a corrupt reach column is refused, never read as no reach", async () => {
+    const dirs = await makeProject({ secondFile: true });
+    const store = new ResultsStore(":memory:");
+    const run1 = await interruptedFirst(store, dirs);
+    expect(store.mutantVerdicts(run1).some((r) => r.reach?.run === run1)).toBe(true); // the control
+    // guardReached true with no test named: a marker that fired names at least one test.
+    store.db
+      .query("UPDATE mutants SET reach = ? WHERE run_id = ?")
+      .run(JSON.stringify({ guardReached: true, reachedBy: [], run: run1 }), run1);
+    expect(() => store.mutantVerdicts(run1)).toThrow(/corrupt "reach"/);
+  });
+
+  // A resume on another BC build or LethAL Control version carries no verdict at all, so no reach either: R1280
+  // refuses it before any carry (orchestrator.test.ts, "PR-559: a resume refuses another BC build ...").
 });

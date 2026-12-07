@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { swapAdditive } from "@lethal/builtin-tier1";
 import type { ALSyntaxNode, MutationSpec } from "@lethal/engine";
@@ -52,12 +52,14 @@ import type {
 import * as baselineSnapshotModule from "../src/baseline-snapshot";
 import {
   SourceSnapshotUnreadableError,
+  appContentIdentity,
   hashPackage,
   hashTargetSource,
   testAppHashFor,
 } from "../src/baseline-snapshot";
 import { PublishFailedError } from "../src/bcdev-backend";
 import { type RunCliConfig, afterLeaseAcquiredFor, runFromCli, withEnvTeardown } from "../src/cli";
+import { clock } from "../src/clock";
 import { DeploymentVerifier, decidePublishOutcome } from "../src/deployment-verifier";
 // R-496 review: namespace import so T7f can craft two fingerprints that share a 16-hex prefix.
 import * as digestInputsModule from "../src/digest-inputs";
@@ -114,6 +116,7 @@ import {
   targetOf,
 } from "../src/digest-inputs";
 import { discoverTests } from "../src/discovery";
+import { BASE_APPLICATION_ID } from "../src/hybrid-gate";
 // Namespace import purely so the two-batch test can `spyOn` `planArtifacts` — Bun's ESM
 // implementation makes that reach `runSession`'s own intra-module call site, which is the only way
 // to drive more than one batch while `planArtifacts` still collapses everything into one artifact.
@@ -122,12 +125,15 @@ import {
   LostBatchNotStoredError,
   MIN_MUTANT_BUDGET_MS,
   NO_GREEN_BASELINE,
+  ResumeBcBuildChangedError,
   activateOnce,
+  assertSameBcBuild,
   generateMutationSet,
   identityOrdinalsOf,
   narrowFilesToSubset,
   noGreenBaselineNote,
   operatorTiers,
+  readSessionBuild,
   redeployClean,
   runNamedMutants,
   runOnce,
@@ -155,6 +161,7 @@ import {
 import type { SessionOutcome, SessionReport } from "../src/report";
 import { quarantineResourceKey } from "../src/resource-key";
 import { CARRYABLE_VERDICTS, STRANDED_SKIP_NOTE, isStrandedNote } from "../src/resume";
+import { RestartBatchGateError } from "../src/resume-restart";
 import { identityKeyOf, serializeKey } from "../src/selection";
 import { SessionSafety, SessionUnsafeError } from "../src/session-safety";
 import {
@@ -199,6 +206,7 @@ import type { Trace } from "./helpers/characterize";
 import { buildFakeAppWithEntries } from "./helpers/fake-app";
 import { legacyBuildReport } from "./helpers/legacy-report";
 import { fakeMicrosoftMode } from "./helpers/microsoft-mode";
+import { sameContentOtherBytes } from "./helpers/navx-package";
 import {
   TEST_APP,
   r932PkgA,
@@ -3961,6 +3969,44 @@ describe("runSession — Task 6 unsupported-baseline qualification (spec §9)", 
         ]);
       });
 
+      // PR-476 test 5 (the baseline re-read): two reads with the SAME c2 identity and another
+      // hashPackage are a republish. The re-read compares bytesHash, so it is TestAppChangedError and
+      // withdraws the proof; compared as c2 it would be "unchanged-endpoints" (or R686's refusal) and
+      // keep the proof. Revert: compare `identity` at the re-read or in `testAppRefusal`'s input.
+      test("PR-476: the same c2 and another hashPackage at the re-read is TestAppChangedError, and withdraws the proof", async () => {
+        const [W1, W2] = sameContentOtherBytes(testAppPackage("1.0.0.0"));
+        expect(appContentIdentity(W1)).toBe(appContentIdentity(W2));
+        expect(hashPackage(W1)).not.toBe(hashPackage(W2));
+        const dirs = await qualProject();
+        await Bun.write(join(dirs.testDir, "app.json"), testAppJson());
+        const backend = new QualificationBackend(missingFor);
+        const run = backend.run.bind(backend);
+        let baselineRan = false;
+        const served = () => (baselineRan ? W2 : W1);
+        const store = new ResultsStore(":memory:");
+        const err = await runSession({
+          backend: Object.assign(backend, {
+            fetchPublishedAppPackage: async () => served(),
+            microsoftMode: () => servedIsInstalled(served),
+            run: (ref: TestMethodRef, opts: RunOpts) => {
+              baselineRan = true;
+              return run(ref, opts);
+            },
+          }),
+          store,
+          ...dirs,
+          selectorIds,
+        }).then(
+          () => undefined,
+          (e: unknown) => e,
+        );
+        expect(err).toBeInstanceOf(TestAppChangedError);
+        expect((err as Error).message).toContain(`package:${hashPackage(W1)}`);
+        expect((err as Error).message).toContain(`package:${hashPackage(W2)}`);
+        const row = store.getRun(1);
+        expect([row?.testAppHash, row?.testAppProven]).toEqual([null, false]);
+      });
+
       test("12: A -> A is StaleTestAppError, cause unchanged-endpoints", async () => {
         const err = await refuse(A, A);
         expect(err).toBeInstanceOf(StaleTestAppError);
@@ -4090,9 +4136,15 @@ describe("PR-36 (R1048, #8160): the session scan labels tests BC would refuse un
     await Bun.write(join(dirs.projectDir, "SandboxLogic.Codeunit.al"), TWO_PROC_AL);
     await Bun.write(
       join(dirs.testDir, "app.json"),
-      JSON.stringify({ ...JSON.parse(testAppJson()), ...(withMock ? { dependencies: [MOCK_DEP] } : {}) }),
+      JSON.stringify({
+        ...JSON.parse(testAppJson()),
+        ...(withMock ? { dependencies: [MOCK_DEP] } : {}),
+      }),
     );
-    const backend = new QualificationBackend(() => ({ outcome: "pass" as const, procedure: "IsOverBudget" }));
+    const backend = new QualificationBackend(() => ({
+      outcome: "pass" as const,
+      procedure: "IsOverBudget",
+    }));
     Object.assign(backend, { capabilities: () => caps });
     if (caps.authoritative) Object.assign(backend, servesTestApp());
     return runSession({ backend, store: new ResultsStore(":memory:"), ...dirs, selectorIds });
@@ -4246,7 +4298,10 @@ describe("R-236c: a test with a reachable call that may open a TestPage is refus
   });
 
   // PR-387 test 9: a row whose body never ran gets `notRun: true` on the event; a red test's `error` does not.
-  const baselineRowFor = async (answer: Partial<TestVerdict>, caps: BackendCapabilities = FENCED) => {
+  const baselineRowFor = async (
+    answer: Partial<TestVerdict>,
+    caps: BackendCapabilities = FENCED,
+  ) => {
     const dirs = await makeProject(PAGE_TEST_AL.replace("Card.OpenView();", ""));
     await Bun.write(join(dirs.projectDir, "SandboxLogic.Codeunit.al"), TWO_PROC_AL);
     await Bun.write(join(dirs.testDir, "app.json"), testAppJson());
@@ -7210,6 +7265,8 @@ describe("runSession — Layer 5A deployment identity", () => {
     const real = baselineSnapshotModule.readTargetSource;
     let calls = 0;
     return spyOn(baselineSnapshotModule, "readTargetSource").mockImplementation(async (dir) => {
+      // PR-556: runSession also reads the TEST dir (`testSourceSha256`); only the target's reads are counted.
+      if (dir !== dirname(file)) return real(dir);
       calls += 1;
       if (calls !== failOnCall) return real(dir);
       return real(dir, async (p) => {
@@ -9758,7 +9815,11 @@ describe("runSession — Task 12 quarantine on in-flight-unknown deadline", () =
 
   test("PR-301: with --stop-hung-sessions ON, an overrun does not tell the user to turn it on (revert: the setting check)", async () => {
     const reason = await strandReason(
-      { outcome: "deadline-exceeded", durationMs: 999_999_999, failureMessage: "RunMutant failed: HTTP 408" },
+      {
+        outcome: "deadline-exceeded",
+        durationMs: 999_999_999,
+        failureMessage: "RunMutant failed: HTTP 408",
+      },
       true,
     );
     expect(reason).toContain("raise the floor with --mutant-timeout-ms");
@@ -10397,6 +10458,10 @@ function leaseBackend(overrides: Partial<ExecutionBackend> = {}): ExecutionBacke
         kind: "bcdev",
         authoritative: true,
       }),
+      // PR-559 (R1280): a BC server answers its build and its control version; a resume binds both.
+      installedVersions: async (id: string) =>
+        id === BASE_APPLICATION_ID ? ["28.4.53241.53758"] : [],
+      controlVersion: async () => "1.0.0.32",
       ...overrides,
     }),
     {
@@ -10890,6 +10955,8 @@ describe("runSession — Layer 5C-B1 Task 8: publish fence + op-gated release (d
       readonly post: Uint8Array | null;
       /** R680: the server's `serverGeneration` (HarnessInfo); default `FAKE_GENERATION`. */
       readonly generation?: string;
+      /** PR-559: the installed Base Application version the server reports (default 28.4.53241.53758). */
+      readonly bcBuild?: string;
       /** R969: the server's `databaseId` (HarnessInfo); absent wires no reader (none recorded). */
       readonly databaseId?: string;
       /** R680: the lease client's acquire answers, in order; default one grant. */
@@ -10949,6 +11016,8 @@ describe("runSession — Layer 5C-B1 Task 8: publish fence + op-gated release (d
       readonly unreadCause?: { readonly unread: string };
       /** R630 C7: the dependency `dep` publishes cannot be read back after the hook. */
       readonly depPostUnread?: boolean;
+      /** PR-456: backend members laid over the lease backend's (a run that kills, a dated baseline). */
+      readonly backendOver?: Partial<ExecutionBackend>;
     }
 
     async function envRun(o: EnvRun) {
@@ -11049,6 +11118,10 @@ describe("runSession — Layer 5C-B1 Task 8: publish fence + op-gated release (d
                 );
               },
             }),
+        // PR-559 (R1280): the BC build, read by app id; a resume binds it with the control version.
+        installedVersions: async (id: string) =>
+          id === BASE_APPLICATION_ID ? [o.bcBuild ?? "28.4.53241.53758"] : [],
+        ...o.backendOver,
       });
       const store = o.store ?? new ResultsStore(":memory:");
       // R618: --resume-run refuses a finished run; these resume their first run as an interrupted one.
@@ -11103,6 +11176,8 @@ describe("runSession — Layer 5C-B1 Task 8: publish fence + op-gated release (d
         depsWarning: warningsOf("test-app-dependencies-unproven"),
         identityWarning: warningsOf("test-app-identity-unproven"),
         leaseResetWarning: warningsOf("resume-across-lease-reset"),
+        warningsOf,
+        events,
         knownSurvivors: (
           store.db
             .query(
@@ -11369,6 +11444,120 @@ describe("runSession — Layer 5C-B1 Task 8: publish fence + op-gated release (d
       });
     });
 
+    // PR-559 (R1280): a resume binds the BC build and the control version the prior run recorded, in each direction.
+    describe("PR-559: a resume refuses another BC build or control version, or an unknown one", () => {
+      const B1 = "28.4.53241.53758";
+      const priorRun = async () => {
+        const first = await envRun({ post: P2, bcBuild: B1 });
+        expect(first.outcome).not.toBeInstanceOf(Error);
+        const row = first.store.getRun(first.runId);
+        expect(row?.bcBuild).toBe(B1);
+        expect(row?.controlVersion).toBe("1.0.0.32");
+        return first;
+      };
+      const resume = (first: Awaited<ReturnType<typeof priorRun>>, bcBuild: string) =>
+        envRun({
+          post: P2,
+          bcBuild,
+          dirs: first.dirs,
+          store: first.store,
+          extra: { resume: first.runId },
+        });
+      test("the same build and control version resume (control)", async () => {
+        const first = await priorRun();
+        const r = await resume(first, B1);
+        expect(r.outcome).not.toBeInstanceOf(Error);
+        // Review S4: the report labels what it carried with the prior run's own build, from the event, never inferred.
+        const report = r.outcome as SessionReport;
+        expect(report.resumedFrom?.bcBuild).toBe(B1);
+        expect(report.resumedFrom?.controlVersion).toBe("1.0.0.32");
+        expect(report.bcBuild).toBe(B1);
+        r.store.close();
+      });
+      test("another BC build refuses by name, naming both", async () => {
+        const first = await priorRun();
+        const r = await resume(first, "29.0.54011.57673");
+        expect(r.outcome).toBeInstanceOf(ResumeBcBuildChangedError);
+        expect((r.outcome as Error).message).toContain(B1);
+        expect((r.outcome as Error).message).toContain("29.0.54011.57673");
+        r.store.close();
+      });
+      test("another control version refuses", async () => {
+        const first = await priorRun();
+        first.store.db.run("UPDATE runs SET control_version = '1.0.0.31' WHERE id = ?", [
+          first.runId,
+        ]);
+        const r = await resume(first, B1);
+        expect(r.outcome).toBeInstanceOf(ResumeBcBuildChangedError);
+        r.store.close();
+      });
+      test("a prior run that recorded no build (before PR-559) refuses: unknown is not equal", async () => {
+        const first = await priorRun();
+        first.store.db.run("UPDATE runs SET bc_build = NULL WHERE id = ?", [first.runId]);
+        const r = await resume(first, B1);
+        expect(r.outcome).toBeInstanceOf(ResumeBcBuildChangedError);
+        expect((r.outcome as Error).message).toContain("not recorded");
+        r.store.close();
+      });
+      test("a session that cannot read its build now refuses", async () => {
+        const first = await priorRun();
+        const r = await envRun({
+          post: P2,
+          dirs: first.dirs,
+          store: first.store,
+          extra: { resume: first.runId },
+          backendOver: { installedVersions: async () => [] },
+        });
+        expect(r.outcome).toBeInstanceOf(ResumeBcBuildChangedError);
+        r.store.close();
+      });
+      test("assertSameBcBuild: no lease (undefined) compares nothing; each field must be known and equal", () => {
+        const row = { id: 1, bcBuild: "b", controlVersion: "c" };
+        expect(() => assertSameBcBuild(row, "--resume", undefined)).not.toThrow();
+        expect(() =>
+          assertSameBcBuild({ ...row, bcBuild: null }, "--resume", undefined),
+        ).not.toThrow();
+        expect(() =>
+          assertSameBcBuild(row, "--resume", { bcBuild: "b", controlVersion: "c" }),
+        ).not.toThrow();
+        for (const now of [
+          { bcBuild: "b2", controlVersion: "c" },
+          { bcBuild: "b", controlVersion: "c2" },
+          { bcBuild: "b" },
+          {},
+        ]) {
+          expect(() => assertSameBcBuild(row, "--resume", now)).toThrow(ResumeBcBuildChangedError);
+        }
+        expect(() =>
+          assertSameBcBuild({ ...row, controlVersion: null }, "--resume", {
+            bcBuild: "b",
+            controlVersion: "c",
+          }),
+        ).toThrow(ResumeBcBuildChangedError);
+      });
+      test("readSessionBuild: exactly one installed version; a failed or missing read is unknown", async () => {
+        const of = (over: Partial<ExecutionBackend>) => readSessionBuild(leaseBackend(over));
+        expect(await of({})).toEqual({ bcBuild: "28.4.53241.53758", controlVersion: "1.0.0.32" });
+        expect(await of({ installedVersions: async () => ["a", "b"] })).toEqual({
+          controlVersion: "1.0.0.32",
+          why: "the server lists 2 installed Base Application version(s), not exactly one",
+        });
+        // Review S3: an unknown keeps its cause (for the warning and the refusal), never a bare {}.
+        const failed = await of({
+          installedVersions: async () => {
+            throw new Error("auth 401");
+          },
+          controlVersion: async () => {
+            throw new Error("timeout");
+          },
+        });
+        expect(failed.bcBuild).toBeUndefined();
+        expect(failed.controlVersion).toBeUndefined();
+        expect(failed.why).toContain("auth 401");
+        expect(failed.why).toContain("timeout");
+      });
+    });
+
     // R680: a resume across a change of the server's generation (a restart of these in-memory
     // servers, or a ForceResetLease) carries nothing. Each prior run is proven, so the test-app
     // checks pass and only the generation can refuse; the refusals assert the class, not a message.
@@ -11527,7 +11716,9 @@ describe("runSession — Layer 5C-B1 Task 8: publish fence + op-gated release (d
           r.store.close();
         });
 
-        test("another database id across a changed generation refuses, as a lost database", async () => {
+        // PR-456 (superseding R959's refusal for this case): another database id on the SAME server is a
+        // restart that lost the database, so the resume goes on in restart mode, not as a lease reset.
+        test("another database id on the same server goes on in restart mode, not as a lease reset (PR-456)", async () => {
           const first = await priorWithId(D1);
           const r = await envRun({
             ...proven,
@@ -11536,6 +11727,22 @@ describe("runSession — Layer 5C-B1 Task 8: publish fence + op-gated release (d
             dirs: first.dirs,
             store: first.store,
             extra: { resume: first.runId },
+          });
+          expect(r.outcome).not.toBeInstanceOf(Error);
+          expect(r.leaseResetWarning).toEqual([]);
+          expect(r.warningsOf("resume-across-restart").length).toBeGreaterThan(0);
+          r.store.close();
+        });
+
+        test("another database id on ANOTHER server still refuses (PR-456: the resource key must match)", async () => {
+          const first = await priorWithId(D1);
+          const r = await envRun({
+            ...proven,
+            generation: G2,
+            databaseId: D2,
+            dirs: first.dirs,
+            store: first.store,
+            extra: { resume: first.runId, resourceServer: "http://another-server" },
           });
           refused(r, G1, G2);
           expect(r.leaseResetWarning).toEqual([]);
@@ -11574,6 +11781,458 @@ describe("runSession — Layer 5C-B1 Task 8: publish fence + op-gated release (d
           const r = await envRun({ post: P2, generation: G1, databaseId: "" });
           expect(r.outcome).toBeInstanceOf(LeaseUnavailableError);
           expect((r.outcome as Error).message).toContain("empty databaseId");
+          r.store.close();
+        });
+      });
+
+      // PR-456 (R1229): a restart that lost the database (generation AND database id changed, both
+      // recorded, same server) carries SURVIVORS only, per batch, against an exact baseline compare.
+      // Every case below uses invented names; the fake backend answers a dated baseline.
+      describe("PR-456: a resume across a restart that lost the database", () => {
+        const D1 = "a".repeat(32);
+        const D2 = "b".repeat(32);
+        const DATE = "2026-11-20";
+        const SLOWDOWN = "the tier slowed down (invented note)";
+
+        /** A backend whose unmutated runs pass on `date`, and whose runs of the victim mutant fail. */
+        const datedBackend = (o: {
+          date?: string;
+          /** Kill the first mutant ever activated (the prior run), or this one (the restart). */
+          killFirst?: boolean;
+          victim?: string;
+          log?: string[];
+        }) => {
+          let active: string | null = null;
+          let victim = o.victim;
+          const over: Partial<ExecutionBackend> = {
+            activate: async (id: string | null) => {
+              active = id;
+              if (id !== null) o.log?.push(`activate:${id}`);
+              if (id !== null && o.killFirst === true && victim === undefined) victim = id;
+            },
+            run: async (ref, opts) => {
+              const killed = active !== null && active === victim;
+              // an unmutated call (the baseline, or a confirm): no mutant is active
+              if (active === null) o.log?.push("baseline:test");
+              return {
+                ref,
+                outcome: killed ? "fail" : "pass",
+                durationMs: 1,
+                ...(killed ? { failureMessage: "asserted (invented)" } : {}),
+                ...(o.date !== undefined ? { workDate: o.date } : {}),
+                ...(opts.coverage === "none"
+                  ? { attestation: { observedAny: true, identityMismatch: false } }
+                  : {}),
+              };
+            },
+          };
+          return { over, victim: () => victim };
+        };
+
+        const rowsOf = (s: ResultsStore, runId: number) =>
+          s.db
+            .query(
+              "SELECT mutant_code AS code, verdict, COALESCE(carried, 0) AS carried, batch_index AS batch FROM mutants WHERE run_id = ? ORDER BY id",
+            )
+            .all(runId) as Array<{ code: string; verdict: string; carried: number; batch: number }>;
+
+        /** A finished first run on G1/D1 with one kill and the rest survivors. */
+        const priorRestart = async (date: string | undefined = DATE) => {
+          const fake = datedBackend({
+            ...(date !== undefined ? { date } : {}),
+            killFirst: true,
+          });
+          const first = await envRun({
+            post: P2,
+            generation: G1,
+            databaseId: D1,
+            backendOver: fake.over,
+          });
+          expect(first.outcome).not.toBeInstanceOf(Error);
+          const rows = rowsOf(first.store, first.runId);
+          expect(rows.filter((r) => r.verdict === "killed")).toHaveLength(1);
+          expect(rows.filter((r) => r.verdict === "survived").length).toBeGreaterThan(0);
+          return { first, killed: fake.victim() ?? "", rows };
+        };
+
+        const restart = (
+          p: Awaited<ReturnType<typeof priorRestart>>,
+          o: {
+            date?: string;
+            log?: string[];
+            extra?: Partial<SessionConfig>;
+            generation?: string;
+            databaseId?: string;
+            /** Backend members laid over the dated fake (an isolation knob). */
+            backend?: Partial<ExecutionBackend>;
+          } = {},
+        ) =>
+          envRun({
+            ...proven,
+            generation: o.generation ?? G2,
+            databaseId: o.databaseId ?? D2,
+            dirs: p.first.dirs,
+            store: p.first.store,
+            extra: { resume: p.first.runId, ...o.extra },
+            backendOver: {
+              ...datedBackend({
+                ...(o.date !== undefined ? { date: o.date } : { date: DATE }),
+                victim: p.killed,
+                ...(o.log !== undefined ? { log: o.log } : {}),
+              }).over,
+              ...o.backend,
+            },
+          });
+
+        test("survivors carry, the kill is re-run with its killer tried first, the caveat and the run flag are set", async () => {
+          const p = await priorRestart();
+          const r = await restart(p);
+          expect(r.outcome).not.toBeInstanceOf(Error);
+          const report = r.outcome as SessionReport;
+          const rows = rowsOf(r.store, r.runId);
+          const survivors = p.rows.filter((x) => x.verdict === "survived");
+          // every prior survivor is carried, none of the kills is
+          for (const s of survivors) {
+            expect(rows.find((x) => x.code === s.code)).toMatchObject({
+              verdict: "survived",
+              carried: 1,
+            });
+          }
+          expect(rows.find((x) => x.code === p.killed)).toMatchObject({
+            verdict: "killed",
+            carried: 0,
+          });
+          expect(report.resumedFrom?.carriedMutants).toBe(survivors.length);
+          expect(report.validity.caveats).toContain("resumed-across-restart");
+          expect(report.validity.caveats).toContain("resumed");
+          expect(r.store.getRun(r.runId)?.resumedAcrossRestart).toBe(true);
+          expect(r.store.getRun(p.first.runId)?.resumedAcrossRestart).toBe(false);
+          // one per-batch event, naming both generations and both ids
+          const said = r.warningsOf("resume-across-restart");
+          expect(said).toHaveLength(1);
+          expect(said[0]).toContain(`carried ${survivors.length} survivor(s)`);
+          expect(said[0]).toContain(`${G1} -> ${G2}`);
+          expect(said[0]).toContain(`${D1} -> ${D2}`);
+          // the lone covering test is the prior killer: it is seeded, once
+          expect(said[0]).toContain(
+            "1 prior kill(s) are re-run, 1 with the prior killer tried first",
+          );
+          // no baseline is reused in restart mode (allowReuse is off)
+          expect(r.reuseWarning).toEqual([]);
+          expect(r.leaseResetWarning).toEqual([]);
+          expect(renderConsole(report)).toContain("RESUMED ACROSS A RESTART");
+          r.store.close();
+        });
+
+        test("a start WorkDate that differs re-runs the batch, nothing carries, and the warning is not the caveat", async () => {
+          const p = await priorRestart();
+          const r = await restart(p, { date: "2026-11-21" });
+          expect(r.outcome).not.toBeInstanceOf(Error);
+          const report = r.outcome as SessionReport;
+          expect(rowsOf(r.store, r.runId).filter((x) => x.carried === 1)).toEqual([]);
+          const said = r.warningsOf("resume-across-restart");
+          expect(said).toHaveLength(1);
+          expect(said[0]).toContain("re-run, nothing carried");
+          expect(said[0]).toContain("start WorkDate");
+          // the caveat is derived from carried rows, never from the warning's code
+          expect(report.validity.caveats).not.toContain("resumed-across-restart");
+          expect(r.store.getRun(r.runId)?.resumedAcrossRestart).toBe(false);
+          r.store.close();
+        });
+
+        test("hub mode (no start WorkDate on the fresh baseline) re-runs the batch, by name", async () => {
+          const p = await priorRestart();
+          const r = await envRun({
+            ...proven,
+            generation: G2,
+            databaseId: D2,
+            dirs: p.first.dirs,
+            store: p.first.store,
+            extra: { resume: p.first.runId },
+            backendOver: datedBackend({ victim: p.killed }).over,
+          });
+          expect(r.outcome).not.toBeInstanceOf(Error);
+          expect(r.warningsOf("resume-across-restart")[0]).toContain("hub mode");
+          expect(rowsOf(r.store, r.runId).filter((x) => x.carried === 1)).toEqual([]);
+          r.store.close();
+        });
+
+        test("a prior run with no usable baseline snapshot re-runs the batch, by name", async () => {
+          const p = await priorRestart();
+          p.first.store.db.run("DELETE FROM baseline_snapshots WHERE run_id = ?", [p.first.runId]);
+          const r = await restart(p);
+          expect(r.outcome).not.toBeInstanceOf(Error);
+          expect(r.warningsOf("resume-across-restart")[0]).toContain("no usable baseline snapshot");
+          expect(rowsOf(r.store, r.runId).filter((x) => x.carried === 1)).toEqual([]);
+          r.store.close();
+        });
+
+        test("a different server (resource key) refuses, a missing id refuses, and carries nothing", async () => {
+          const p = await priorRestart();
+          const other = await restart(p, { extra: { resourceServer: "http://another-server" } });
+          refused(other, G1, G2);
+          expect(maxRunId(other.store)).toBe(p.first.runId);
+          const none = await envRun({
+            ...proven,
+            generation: G2,
+            dirs: p.first.dirs,
+            store: p.first.store,
+            extra: { resume: p.first.runId },
+          });
+          refused(none, G1, G2);
+          p.first.store.close();
+        });
+
+        test("an app check still refuses: a changed dependency fingerprint is refused by name (R496)", async () => {
+          const p = await priorRestart();
+          p.first.store.db.run("UPDATE runs SET test_app_deps = 'changed' WHERE id = ?", [
+            p.first.runId,
+          ]);
+          const r = await restart(p);
+          expect(r.outcome).toBeInstanceOf(TestAppRepublishedError);
+          expect(maxRunId(r.store)).toBeGreaterThanOrEqual(p.first.runId);
+          p.first.store.close();
+        });
+
+        test("a known-survivor row never carries in restart mode (it is re-run)", async () => {
+          const p = await priorRestart();
+          const victim = p.rows.find((x) => x.verdict === "survived");
+          if (victim === undefined) throw new Error("no survivor in the prior run");
+          p.first.store.db.run(
+            "UPDATE mutants SET verdict = 'known-survivor' WHERE run_id = ? AND mutant_code = ?",
+            [p.first.runId, victim.code],
+          );
+          const r = await restart(p);
+          expect(r.outcome).not.toBeInstanceOf(Error);
+          expect(rowsOf(r.store, r.runId).find((x) => x.code === victim.code)).toMatchObject({
+            carried: 0,
+          });
+          r.store.close();
+        });
+
+        test("a row recorded in a degraded window (a slowdown's note) never carries", async () => {
+          const p = await priorRestart();
+          // every prior mutant row is after the window; the baseline snapshot is kept. The window row is
+          // written WITHOUT `markDegradedWindow`'s rewrite of the rows, so only the read side excludes them.
+          p.first.store.db.run(
+            "INSERT INTO degraded_windows (run_id, after_mutant_id, after_snapshot_id, note) VALUES (?, 0, 1000000, ?)",
+            [p.first.runId, SLOWDOWN],
+          );
+          expect(rowsOf(p.first.store, p.first.runId).some((x) => x.verdict === "survived")).toBe(
+            true,
+          );
+          const r = await restart(p);
+          expect(r.outcome).not.toBeInstanceOf(Error);
+          expect(rowsOf(r.store, r.runId).filter((x) => x.carried === 1)).toEqual([]);
+          r.store.close();
+        });
+
+        test("a strand stays skipped across a restart (D1)", async () => {
+          const p = await priorRestart();
+          const victim = p.rows.find((x) => x.verdict === "survived");
+          if (victim === undefined) throw new Error("no survivor in the prior run");
+          p.first.store.db.run(
+            "UPDATE mutants SET verdict = 'error', failure_note = 'quarantined: invented strand' WHERE run_id = ? AND mutant_code = ?",
+            [p.first.runId, victim.code],
+          );
+          const r = await restart(p);
+          expect(r.outcome).not.toBeInstanceOf(Error);
+          const row = r.store.db
+            .query("SELECT verdict, failure_note FROM mutants WHERE run_id = ? AND mutant_code = ?")
+            .get(r.runId, victim.code) as { verdict: string; failure_note: string };
+          expect(row.verdict).toBe("error");
+          expect(row.failure_note).toBe(STRANDED_SKIP_NOTE);
+          r.store.close();
+        });
+
+        test("a survivor whose batch hashes to another snapshot fails loudly, and carries nothing (batch gate)", async () => {
+          const p = await priorRestart();
+          p.first.store.db.run(
+            "UPDATE mutants SET batch_index = 5 WHERE run_id = ? AND verdict = 'survived'",
+            [p.first.runId],
+          );
+          const r = await restart(p);
+          expect(r.outcome).toBeInstanceOf(RestartBatchGateError);
+          expect((r.outcome as Error).message).toContain("no batch snapshot");
+          expect(rowsOf(r.store, r.runId).filter((x) => x.carried === 1)).toEqual([]);
+          r.store.close();
+        });
+
+        test("the batch gate on ANOTHER hash: the row's batch has a snapshot of a different tree (SHOULD 6)", async () => {
+          const p = await priorRestart();
+          p.first.store.db.run(
+            "UPDATE mutants SET batch_index = 5 WHERE run_id = ? AND verdict = 'survived'",
+            [p.first.runId],
+          );
+          // the row's batch 5 now has a snapshot, of another tree
+          p.first.store.db.run(
+            `INSERT INTO baseline_snapshots (run_id, batch_index, batch_hash, test_app_hash, payload, backend_state, payload_format)
+             SELECT run_id, 5, 'another-tree-hash', test_app_hash, payload, backend_state, payload_format
+             FROM baseline_snapshots WHERE run_id = ? LIMIT 1`,
+            [p.first.runId],
+          );
+          const r = await restart(p);
+          expect(r.outcome).toBeInstanceOf(RestartBatchGateError);
+          expect((r.outcome as Error).message).toContain("whose tree hash is not");
+          expect(rowsOf(r.store, r.runId).filter((x) => x.carried === 1)).toEqual([]);
+          r.store.close();
+        });
+
+        test("a time budget that ends the restart session's baseline carries nothing and decides nothing (SHOULD 3a)", async () => {
+          const p = await priorRestart();
+          let stop = () => {};
+          const base = datedBackend({ date: DATE, victim: p.killed }).over;
+          const r = await envRun({
+            ...proven,
+            generation: G2,
+            databaseId: D2,
+            dirs: p.first.dirs,
+            store: p.first.store,
+            extra: {
+              resume: p.first.runId,
+              registerStopSignal: (s) => {
+                stop = s;
+                return () => {};
+              },
+            },
+            backendOver: {
+              ...base,
+              run: async (ref, opts) => {
+                stop(); // the budget is spent during the first baseline call
+                const run = base.run;
+                if (run === undefined) throw new Error("no run");
+                return run(ref, opts);
+              },
+            },
+          });
+          expect(r.outcome).not.toBeInstanceOf(Error);
+          expect((r.outcome as SessionReport).validity.caveats).toContain("time-budget-reached");
+          expect(rowsOf(r.store, r.runId).filter((x) => x.carried === 1)).toEqual([]);
+          expect(r.warningsOf("resume-across-restart")).toEqual([]);
+          expect(r.store.getRun(r.runId)?.resumedAcrossRestart).toBe(false);
+          r.store.close();
+        });
+
+        test("an isolation mode on the restart session re-runs the batch, by name, against a prior that HAS a snapshot (SHOULD 3b)", async () => {
+          const p = await priorRestart();
+          const stored = p.first.store.db
+            .query("SELECT COUNT(*) AS n FROM baseline_snapshots WHERE run_id = ?")
+            .get(p.first.runId) as { n: number };
+          expect(stored.n).toBeGreaterThan(0);
+          // (`isolatesTests` itself is in the run fingerprint, so a restart session with it is refused as
+          // "scoped differently" before any batch: its isolation reason is covered by the unit test.)
+          for (const knob of ["baselineBatchingKnobOff"] as const) {
+            const r = await restart(p, { backend: { [knob]: true } });
+            expect(r.outcome).not.toBeInstanceOf(Error);
+            const said = r.warningsOf("resume-across-restart");
+            expect(said).toHaveLength(1);
+            expect(said[0]).toContain("re-run, nothing carried");
+            expect(said[0]).toContain("isolation");
+            expect(rowsOf(r.store, r.runId).filter((x) => x.carried === 1)).toEqual([]);
+          }
+          p.first.store.close();
+        });
+
+        test("ordering: the batch's decision is said before any of its mutants is scheduled (call log)", async () => {
+          const p = await priorRestart();
+          const log: string[] = [];
+          let said = "";
+          const r = await restart(p, {
+            log,
+            extra: {
+              emit: [
+                createEmitter([
+                  (e) => {
+                    if (e.type === "warning" && e.code === "resume-across-restart") {
+                      log.push("decision");
+                      said = e.message;
+                    }
+                  },
+                ]),
+              ],
+            },
+          });
+          expect(r.outcome).not.toBeInstanceOf(Error);
+          expect(log.filter((x) => x === "decision")).toHaveLength(1);
+          const decided = log.indexOf("decision");
+          const firstScheduled = log.findIndex((x) => x.startsWith("activate:"));
+          // the baseline's own activate(null) is not logged; the first logged activation is a mutant's
+          expect(firstScheduled).toBeGreaterThan(-1);
+          // every baseline call precedes the decision, and the decision precedes the first mutant
+          const baselineCalls = log.flatMap((x, i) =>
+            x === "baseline:test" && i < firstScheduled ? [i] : [],
+          );
+          expect(baselineCalls.length).toBeGreaterThan(0);
+          expect(Math.max(...baselineCalls)).toBeLessThan(decided);
+          expect(decided).toBeLessThan(firstScheduled);
+          // and it was decided on the COMPLETE fresh baseline (one made before the baseline loop would say it did not complete)
+          expect(said).toMatch(/batch \d+: carried \d+ survivor/);
+          r.store.close();
+        });
+
+        test("no saved baseline is reused in restart mode, even one a run on THIS generation stored (allowReuse is off)", async () => {
+          const p = await priorRestart();
+          const earlier = await restart(p); // a run on G2: stores its own snapshot of the same tree
+          expect(earlier.outcome).not.toBeInstanceOf(Error);
+          const stored = earlier.store.db
+            .query("SELECT COUNT(*) AS n FROM baseline_snapshots WHERE run_id = ?")
+            .get(earlier.runId) as { n: number };
+          expect(stored.n).toBeGreaterThan(0);
+          // the prior run again, from the same generation: a reusable G2 snapshot now exists
+          const again = await restart(p);
+          expect(again.outcome).not.toBeInstanceOf(Error);
+          expect(again.reuseWarning).toEqual([]);
+          const n = p.rows.filter((x) => x.verdict === "survived").length;
+          expect(again.warningsOf("resume-across-restart")[0]).toContain(`carried ${n} survivor`);
+          expect(again.warningsOf("resume-across-restart")[0]).not.toContain("nothing carried");
+          again.store.close();
+        });
+
+        test("the label survives a later resume of the run that carried (same generation, no restart)", async () => {
+          const p = await priorRestart();
+          const r = await restart(p);
+          expect(r.outcome).not.toBeInstanceOf(Error);
+          const later = await envRun({
+            ...proven,
+            generation: G2,
+            databaseId: D2,
+            dirs: p.first.dirs,
+            store: p.first.store,
+            extra: { resume: r.runId },
+            backendOver: datedBackend({ date: DATE, victim: p.killed }).over,
+          });
+          expect(later.outcome).not.toBeInstanceOf(Error);
+          const report = later.outcome as SessionReport;
+          expect(report.resumedFrom?.carriedMutants).toBeGreaterThan(0);
+          expect(report.validity.caveats).toContain("resumed-across-restart");
+          // and a plain resume of a run that never crossed a restart does not get it
+          later.store.close();
+        });
+
+        test("control: a plain same-generation resume carries and does NOT get the caveat", async () => {
+          const fake = datedBackend({ date: DATE, killFirst: true });
+          const first = await envRun({
+            post: P2,
+            generation: G1,
+            databaseId: D1,
+            backendOver: fake.over,
+          });
+          const r = await envRun({
+            ...proven,
+            generation: G1,
+            databaseId: D1,
+            dirs: first.dirs,
+            store: first.store,
+            extra: { resume: first.runId },
+            backendOver: datedBackend({ date: DATE, victim: fake.victim() ?? "" }).over,
+          });
+          expect(r.outcome).not.toBeInstanceOf(Error);
+          const report = r.outcome as SessionReport;
+          expect(report.resumedFrom?.carriedMutants).toBeGreaterThan(0);
+          expect(report.validity.caveats).toContain("resumed");
+          expect(report.validity.caveats).not.toContain("resumed-across-restart");
+          expect(r.warningsOf("resume-across-restart")).toEqual([]);
+          expect(r.store.getRun(r.runId)?.resumedAcrossRestart).toBe(false);
           r.store.close();
         });
       });
@@ -12017,7 +12676,12 @@ describe("runSession — Layer 5C-B1 Task 8: publish fence + op-gated release (d
       // a rebuilt one with fresh bytes per read): unproven, so no drift check, and one warning.
       // Revert: let `provenWithoutHook` prove a source-less package (then (a) and (c) fail).
       const sourceLessN = (n: number) =>
-        testPkg({ version: "1.0.0.2", body: BODY_B, source: false, extra: { "stamp.txt": `${n}` } });
+        testPkg({
+          version: "1.0.0.2",
+          body: BODY_B,
+          source: false,
+          extra: { "stamp.txt": `${n}` },
+        });
       const extraBatchProject = async () => {
         const d = await makeProject(BODY_B);
         await Bun.write(
@@ -12042,7 +12706,9 @@ describe("runSession — Layer 5C-B1 Task 8: publish fence + op-gated release (d
         expect(r.identityWarning).toHaveLength(1);
         expect(r.identityWarning[0]).toContain("R932");
         expect(r.identityWarning[0]).toContain("No drift check");
-        expect(r.identityWarning[0]).toContain("build the test app so its .app includes its source");
+        expect(r.identityWarning[0]).toContain(
+          "build the test app so its .app includes its source",
+        );
         expect(r.identityWarning[0]).toContain("--resume refuses this run");
         // A later session cannot resume it: the run recorded no identity.
         const resumed = await envRun({
@@ -12151,6 +12817,125 @@ describe("runSession — Layer 5C-B1 Task 8: publish fence + op-gated release (d
         drifted(r, null);
         r.store.close();
       });
+      // PR-476 test 5, once per builder of `TestAppIdentity`. Two NAVX packages with the same c2
+      // identity and another hashPackage (a republish of unchanged source): within a session that is
+      // drift. Red if `assertNoTestAppDrift` compared c2 (nothing would throw), or if a builder left
+      // `bytesHash` out (a compile error: the field is required).
+      const [W1, W2] = sameContentOtherBytes(P2);
+      const sameC2 = () => {
+        expect(appContentIdentity(W1)).toBe(appContentIdentity(W2));
+        expect(hashPackage(W1)).not.toBe(hashPackage(W2));
+      };
+      const driftOf = (r: { outcome: unknown }) => {
+        expect(r.outcome).toBeInstanceOf(TestAppDriftedError);
+        const e = r.outcome as TestAppDriftedError;
+        expect([e.proven, e.now]).toEqual([
+          `package:${hashPackage(W1)}`,
+          `package:${hashPackage(W2)}`,
+        ]);
+      };
+      test("PR-476 (5, no-hook builder): the same c2 and another hashPackage at a batch is drift", async () => {
+        sameC2();
+        const r = await envRun({
+          noHook: true,
+          pre: W1,
+          post: W1,
+          installed: { [APP_ID]: ["1.0.0.2"] },
+          preSequence: [W1, W1, W1, W2],
+          dirs: await twoBatches(),
+          extra: { maxGuardsPerBatch: 1 },
+        });
+        driftOf(r);
+        expect(r.store.getRun(r.runId)?.testAppHash).toBeNull();
+        r.store.close();
+      });
+      test("PR-476 (5, env-tool hook builder): the same c2 and another hashPackage after the read-back is drift", async () => {
+        sameC2();
+        const r = await envRun({
+          post: W1,
+          postSequence: [W1, W1, W2],
+          installed: { [APP_ID]: ["1.0.0.2"] },
+          dirs: await twoBatches(),
+          extra: { maxGuardsPerBatch: 1 },
+        });
+        driftOf(r);
+        expect(r.store.getRun(r.runId)?.testAppHash).toBeNull();
+        r.store.close();
+      });
+      // PR-476 S1: a NAVX-shaped served package whose zip cannot be walked degrades BY NAME: the
+      // session finishes with the published-test-app-unreadable warning and records no identity.
+      // Revert: compute `appContentIdentity` outside `reportPublishedTestApp`'s guard (a raw zip
+      // error then ends the session).
+      test("PR-476 (S1): an unwalkable NAVX served package is an unreadable test app, not a crash", async () => {
+        const b = Buffer.from(W1);
+        b.writeUInt32LE(0, b.length - 22);
+        const broken = new Uint8Array(b);
+        const r = await envRun({
+          noHook: true,
+          pre: broken,
+          post: broken,
+          installed: { [APP_ID]: ["1.0.0.2"] },
+        });
+        expect(r.outcome).not.toBeInstanceOf(Error);
+        expect(r.unreadableWarning.length).toBeGreaterThan(0);
+        expect(r.unreadableWarning[0]).toContain("could not be read");
+        expect(r.store.getRun(r.runId)?.testAppHash).toBeNull();
+        r.store.close();
+      });
+      // PR-476 test 7 (r2a #4), the env-tool resume's TestAppRepublishedError: the prior recorded
+      // `package:<hex>` (a run before R1234, or a package LethAL does not content-hash), this session
+      // proves a c2 identity. The refusal names both causes. Red if the sentence is dropped there.
+      test("PR-476 (7): an old-form prior refused by the env-tool resume names both causes", async () => {
+        const a = await envRun({ post: P2 });
+        expect(a.outcome).not.toBeInstanceOf(Error);
+        expect(a.store.getRun(a.runId)?.testAppHash).toMatch(/^package:[0-9a-f]{64}$/);
+        const r = await envRun({
+          post: W1,
+          installed: { [APP_ID]: ["1.0.0.2"] },
+          dirs: a.dirs,
+          store: a.store,
+          extra: { resume: a.runId },
+        });
+        expect(r.outcome).toBeInstanceOf(TestAppRepublishedError);
+        const msg = (r.outcome as Error).message;
+        expect(msg).toContain(
+          "the prior run's test-app identity is the pre-R1234 form (package:<hex>)",
+        );
+        expect(msg).toContain(
+          "or a package LethAL does not content-hash (signed or of unknown shape)",
+        );
+        r.store.close();
+      });
+      // PR-476 r2a #3 and test 9: a session that reads a NAVX-shaped package stores the c2 identity
+      // (the shared function's value for those bytes) in the run row AND in every snapshot row, and
+      // never its `hashPackage` twin. Red if `bytesHash` is stored in either place.
+      for (const builder of ["no-hook", "env-tool hook"] as const) {
+        test(`PR-476 (r2a #3, 9): a ${builder} session stores package:c2 in the run row and the snapshot rows`, async () => {
+          const r =
+            builder === "no-hook"
+              ? await envRun({
+                  noHook: true,
+                  pre: W1,
+                  post: W1,
+                  installed: { [APP_ID]: ["1.0.0.2"] },
+                })
+              : await envRun({ post: W1, installed: { [APP_ID]: ["1.0.0.2"] } });
+          expect(r.outcome).not.toBeInstanceOf(Error);
+          const c2 = await testAppHashFor(async () => W1, "/nonexistent");
+          expect(c2).toMatch(/^package:c2:[0-9a-f]{64}$/);
+          const row = r.store.getRun(r.runId);
+          expect(row?.testAppProven).toBe(true);
+          expect(row?.testAppHash).toBe(c2 as string);
+          const snaps = r.store.db
+            .query("SELECT test_app_hash AS h FROM baseline_snapshots WHERE run_id = ?")
+            .all(r.runId) as Array<{ h: string }>;
+          expect(snaps.length).toBeGreaterThan(0);
+          for (const s of snaps) expect(s.h).toBe(c2 as string);
+          const stored = [row?.testAppHash, ...snaps.map((s) => s.h)].join("\n");
+          expect(stored).not.toContain(hashPackage(W1));
+          r.store.close();
+        });
+      }
       // R630 C2 (review I1): an unread package at a batch is the same refusal, `.now` stays
       // undefined (never the `source:` fall-through), and the message names the read's cause.
       // Revert (drop `testAppHashFor`'s unread branch): `.now` is a `source:` hash.
@@ -14318,6 +15103,133 @@ describe("R504: a lease answer whose body never finishes, through a real LeaseCl
     });
     expect(warnings(events, "lease-renew-unanswered")).toHaveLength(1);
     expect(warnings(events, "lease-renew-blip")).toHaveLength(0);
+  });
+
+  /**
+   * R1227: three stalled ticks during the FIRST mutant's run, 61 s apart on the monotonic clock
+   * (stepped, never waited for): the stop fires at the third, while that mutant is still in flight.
+   */
+  async function renewStopSession(
+    prepare?: (s: ResultsStore) => void,
+    /** The mutant (1-based) whose run the three stalled ticks fire in. */
+    stallInMutant = 1,
+  ) {
+    const { calls, client } = wired({ RenewLease: () => "stall" });
+    const events: RunEvent[] = [];
+    const timers = new FakeTimers();
+    const dir = freshTmpDir();
+    const { lease } = leaseCfg(client, { timers });
+    const store = new ResultsStore(":memory:");
+    prepare?.(store);
+    const realMono = clock.mono;
+    let bump = 0;
+    clock.mono = () => realMono() + bump;
+    let active: string | null = null;
+    let fired = false;
+    let activations = 0; // mutants activated: none may start after the stop
+    const backend = leaseBackend({
+      activate: async (id) => {
+        active = id;
+        if (id !== null) activations += 1;
+      },
+      run: async (ref, opts) => {
+        if (active !== null && activations >= stallInMutant && !fired) {
+          fired = true;
+          for (let i = 0; i < 3; i++) {
+            bump += 61_000;
+            await timers.fire();
+          }
+        }
+        return pass(ref, opts);
+      },
+    });
+    try {
+      const report = await runSessionForTest(backend, {
+        store,
+        quarantineDir: dir,
+        lease,
+        emit: [(e) => events.push(e)],
+      }).catch((e: unknown) => e as Error);
+      return { report, events, store, dir, calls, activations };
+    } finally {
+      clock.mono = realMono;
+    }
+  }
+
+  test("R1227: the seq is wired end to end: mutant 1 scored before the stall keeps its verdict, mutant 2 reads as error, in the report and the store", async () => {
+    const { report, store, activations } = await renewStopSession(undefined, 2);
+    if (report instanceof Error) throw report;
+    expect(activations).toBe(2); // no mutant ran after the stop
+    expect(report.mutants).toHaveLength(2);
+    const [m1, m2] = [...report.mutants].sort((a, b) => a.mutantCode.localeCompare(b.mutantCode));
+    expect(m1?.verdict).not.toBe("error");
+    expect(m2?.verdict).toBe("error");
+    expect(m2?.failureNote?.startsWith("lease-renew-unanswered:")).toBe(true);
+    const rows = store.db
+      .query("SELECT mutant_code AS c, verdict AS v FROM mutants ORDER BY id")
+      .all();
+    expect(rows).toEqual([
+      { c: m1?.mutantCode, v: m1?.verdict },
+      { c: m2?.mutantCode, v: "error" },
+    ]);
+  });
+
+  test("R1227: the stop quarantines, drops the window from the report and the store, records the recycle and is no lease loss", async () => {
+    const { report, events, store, dir, calls, activations } = await renewStopSession();
+    if (report instanceof Error) throw report;
+    expect(activations).toBe(1); // no mutant ran after the stop
+    expect(report.quarantined?.reason.startsWith("lease-renew-unanswered:")).toBe(true);
+    expect(warnings(events, "lease-renew-unanswered-stop")).toHaveLength(1);
+    expect(events.filter((e) => e.type === "degraded-window")).toHaveLength(1);
+    expect(events.some((e) => e.type === "batch-invalidated")).toBe(false);
+    // the in-flight mutant was scored AFTER the stop: the report and the raw store row both say error
+    expect(report.mutants.length).toBeGreaterThan(0);
+    for (const m of report.mutants) {
+      expect(m.verdict).toBe("error");
+      expect(m.failureNote?.startsWith("lease-renew-unanswered:")).toBe(true);
+    }
+    const rows = store.db.query("SELECT verdict, failure_note FROM mutants").all() as Array<{
+      verdict: string;
+      failure_note: string;
+    }>;
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((r) => r.verdict === "error")).toBe(true);
+    expect(store.db.query("SELECT COUNT(*) AS n FROM lost_batches").get()).toEqual({ n: 0 });
+    const rec = await new QuarantineStore(dir).read(TIER);
+    expect(rec?.opKind).toBe("container-needs-recycle");
+    expect(rec?.detail).toContain("stopped answering lease renews");
+    expect(rec?.detail).not.toContain("ForceResetLease");
+    expect(calls.ReleaseLease).toBe(1); // the lease released cleanly
+  });
+
+  test("R1227: a store write that throws inside pulse does not reject; the teardown writes it again", async () => {
+    let first = true;
+    const { report, events, store } = await renewStopSession((s) => {
+      const real = s.markDegradedWindow.bind(s);
+      s.markDegradedWindow = (...a) => {
+        if (first) {
+          first = false;
+          throw new Error("disk full");
+        }
+        return real(...a);
+      };
+    });
+    expect(report).not.toBeInstanceOf(Error);
+    expect(warnings(events, "degraded-window-store-not-corrected")).toHaveLength(1);
+    const rows = store.db.query("SELECT verdict FROM mutants").all() as Array<{ verdict: string }>;
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((r) => r.verdict === "error")).toBe(true);
+  });
+
+  test("R1227: when the teardown's write fails too, the session throws DegradedWindowNotStoredError", async () => {
+    const { report, events } = await renewStopSession((s) => {
+      s.markDegradedWindow = () => {
+        throw new Error("disk full");
+      };
+    });
+    expect(report).toBeInstanceOf(orchestratorModule.DegradedWindowNotStoredError);
+    expect((report as Error).message).toContain("do not --resume run");
+    expect(warnings(events, "degraded-window-store-not-corrected")).toHaveLength(1);
   });
 
   /**
@@ -16848,7 +17760,13 @@ describe("runSession — Layer 5C-B2: a proven-complete lost ack earns one fresh
       run: async (ref) => {
         if (activeMutant === "M0002") {
           m2Ran = true;
-          return { ref, outcome: "fail" as const, durationMs: 1, failureMessage: "x", attestation: ATTESTED };
+          return {
+            ref,
+            outcome: "fail" as const,
+            durationMs: 1,
+            failureMessage: "x",
+            attestation: ATTESTED,
+          };
         }
         // The confirmation (no mutant, after M0002's kill) starts on another date.
         if (m2Ran && activeMutant === null) {
@@ -18294,7 +19212,219 @@ describe("R198: grouped covering runs", () => {
     expect(await warned(undefined)).toBe(false);
     expect(await warned(270_000)).toBe(false);
     expect(await warned(270_001)).toBe(true);
-    expect(await warned(270_001, 600_000)).toBe(false);
+    expect(await warned(270_001, 420_000)).toBe(false);
+  });
+
+  // R1296 (PR-593): on a BC server no call may outlive BC's OData operation limit (480 s, minus a 30 s margin).
+  test("R1296: a request ceiling, budget floor or baseline timeout that keeps a call open past the limit is refused by name, before any deploy; at the limit it runs", async () => {
+    const refused = async (o: { ceiling?: number; floor?: number; baseline?: number }) => {
+      let statusCalls = 0;
+      const backend = new (class extends StubBackend {
+        override async status(): Promise<BackendStatus> {
+          statusCalls += 1;
+          return super.status();
+        }
+      })(CAPS_NST, script, ["IsOverBudget"]);
+      const dirs = await makeProject(FIVE_TESTS_AL);
+      const store = new ResultsStore(":memory:");
+      const err = await runSession({
+        backend,
+        store,
+        ...dirs,
+        selectorIds,
+        ...(o.ceiling !== undefined ? { groupRuns: { requestCeilingMs: o.ceiling } } : {}),
+        ...(o.floor !== undefined ? { mutantTimeoutMs: o.floor } : {}),
+        ...(o.baseline !== undefined ? { baselineTimeoutMs: o.baseline } : {}),
+      }).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      store.close();
+      if (err !== undefined) {
+        expect(statusCalls).toBe(0); // before any BC call, status() included
+        expect(backend.deploys).toEqual([]);
+      }
+      return err === undefined ? "ran" : String(err);
+    };
+    // 420 s + the 30 s stop grace = 450 s: exactly the limit, runs. One ms more is refused, naming the setting.
+    expect(await refused({ ceiling: 420_000 })).toBe("ran");
+    expect(await refused({ ceiling: 420_001 })).toMatch(
+      /^BcOperationLimitError: lethal-bc-operation-limit: --request-ceiling-ms 420001 keeps one call open up to 450001 ms/,
+    );
+    expect(await refused({ floor: 420_000 })).toBe("ran");
+    expect(await refused({ floor: 420_001 })).toMatch(
+      /lethal-bc-operation-limit: --mutant-timeout-ms 420001 /,
+    );
+    expect(await refused({ baseline: 420_000 })).toBe("ran");
+    expect(await refused({ baseline: 420_001 })).toMatch(
+      /lethal-bc-operation-limit: --baseline-timeout-ms 420001 /,
+    );
+  });
+
+  test("R1296: the same settings run on a local runner (no BC limit applies)", async () => {
+    const dirs = await makeProject(FIVE_TESTS_AL);
+    const store = new ResultsStore(":memory:");
+    const local = new StubBackend(
+      { ...CAPS_NST, kind: "al-runner-v3", authoritative: false },
+      script,
+      ["IsOverBudget"],
+    );
+    const report = await runSession({
+      backend: local,
+      store,
+      ...dirs,
+      selectorIds,
+      groupRuns: { requestCeilingMs: 900_000 },
+      mutantTimeoutMs: 900_000,
+    });
+    expect(report.mutants.length).toBeGreaterThan(0);
+    store.close();
+  });
+
+  test("R1296: a derived budget over the limit is capped at 420 s and said once per test; one under it is sent as is", async () => {
+    const run = async (baselineMs: number, caps: BackendCapabilities = CAPS_NST) => {
+      const sent: number[] = [];
+      const backend = new (class extends StubBackend {
+        override async run(ref: TestMethodRef, opts: RunOpts): Promise<TestVerdict> {
+          const v = await super.run(ref, opts);
+          const unmutated = (this.activations.at(-1) ?? null) === null;
+          if (!unmutated) sent.push(opts.timeoutMs);
+          return unmutated ? { ...v, durationMs: baselineMs, measuredDurationMs: baselineMs } : v;
+        }
+      })(caps, script, ["IsOverBudget"]);
+      const dirs = await makeProject(FIVE_TESTS_AL);
+      const store = new ResultsStore(":memory:");
+      const events: RunEvent[] = [];
+      await runSession({
+        backend,
+        store,
+        ...dirs,
+        selectorIds,
+        baselineTimeoutMs: 400_000,
+        emit: [createEmitter([(e) => events.push(e)])],
+      });
+      store.close();
+      const capped = events.filter((e) => e.type === "warning" && e.code === "bc-budget-capped");
+      return { sent, capped };
+    };
+    // 2 x 300 s = 600 s: over 420 s, so capped. Each of the five tests is said once, however many mutants.
+    const over = await run(300_000);
+    expect(over.sent.length).toBeGreaterThan(5);
+    expect(new Set(over.sent)).toEqual(new Set([420_000]));
+    expect(over.capped).toHaveLength(5);
+    expect(over.capped[0]?.type === "warning" ? over.capped[0].message : "").toContain(
+      "budget 600000 ms (from 300000 ms) is capped at 420000 ms",
+    );
+    // 2 x 200 s = 400 s: under the cap, sent as is, nothing said. 2 x 210 s = 420 s: exactly the cap, the same.
+    const under = await run(200_000);
+    expect(new Set(under.sent)).toEqual(new Set([400_000]));
+    expect(under.capped).toHaveLength(0);
+    const at = await run(210_000);
+    expect(new Set(at.sent)).toEqual(new Set([420_000]));
+    expect(at.capped).toHaveLength(0);
+    // A local runner never hits BC: the same 300 s baseline is never cut to 420 s, and nothing is said.
+    const local = await run(300_000, { ...CAPS_NST, kind: "al-runner-v3", authoritative: false });
+    expect(local.sent.length).toBeGreaterThan(5);
+    expect(local.sent.every((ms) => ms >= 600_000)).toBe(true);
+    expect(local.capped).toHaveLength(0);
+  });
+
+  // PR-599 (red-check gap, mutation 2): a TIMEOUT at group position > 1 takes the other warm-replay site. Its replay
+  // is charged as warmReplay, never as confirm (the cold confirm's role).
+  test("PR-599: a warm timeout's replay is charged as warmReplay, not confirm", async () => {
+    let t = 0;
+    const timeoutScript = (mutant: string | null, ref: TestMethodRef): TestVerdict["outcome"] =>
+      mutant === "M0001" && ref.method === "T3" ? "timeout" : "pass";
+    const backend = new GroupStubBackend(CAPS_NST, timeoutScript, ["IsOverBudget"]);
+    backend.manyOverride = (_call, opts, composed) => {
+      t += opts.confirmation === true ? 1_000 : 100;
+      return composed;
+    };
+    const dirs = await makeProject(FIVE_TESTS_AL);
+    const store = new ResultsStore(":memory:");
+    const report = await runSession({ backend, store, ...dirs, selectorIds, clockMs: () => t });
+    store.close();
+    const m1 = report.mutants.find((m) => m.mutantCode === "M0001");
+    // The replay ran (one confirmation call), whatever it decided; its cost is the warm replay's.
+    expect(backend.manyCalls.some((c) => c.confirmation === true)).toBe(true);
+    expect(m1?.costMs?.warmReplay).toBeGreaterThanOrEqual(1_000);
+    expect(m1?.costMs?.confirm).toBe(0);
+  });
+
+  // PR-599 (review 8): a position-1 timeout takes the cold unmutated confirm (R516); its calls are charged as confirm.
+  test("PR-599: a position-1 timeout's cold confirm is charged as confirm", async () => {
+    let t = 0;
+    const backend = new GroupStubBackend(
+      CAPS_NST,
+      (mutant) => (mutant === "M0001" ? "timeout" : "pass"),
+      ["IsOverBudget"],
+    );
+    backend.manyOverride = (_call, _opts, composed) => {
+      t += 100;
+      return composed;
+    };
+    const single = backend.run.bind(backend);
+    backend.run = async (ref, opts) => {
+      t += 100;
+      return single(ref, opts);
+    };
+    const dirs = await makeProject(FIVE_TESTS_AL);
+    const store = new ResultsStore(":memory:");
+    const report = await runSession({ backend, store, ...dirs, selectorIds, clockMs: () => t });
+    store.close();
+    const m1 = report.mutants.find((m) => m.mutantCode === "M0001");
+    expect(m1?.costMs?.confirm).toBeGreaterThanOrEqual(100);
+    expect(m1?.costMs?.warmReplay).toBe(0);
+  });
+
+  // PR-599 (R1300): a warm kill's confirmation calls are charged to its mutant by role. The seamed clock moves 1,000 ms
+  // per confirmation replay and 100 ms per other grouped call, so each role's cost is exact.
+  test("PR-599: costMs charges the warm replay and the reproduction to the mutant; durationMs stays the covering calls", async () => {
+    let t = 0;
+    // R577 on: a kill is reproduced, so the reproduction's cost is there to charge.
+    const backend = Object.assign(withGroup(), { killsMustReproduce: true as const });
+    backend.manyOverride = (_call, opts, composed) => {
+      t += opts.confirmation === true ? 1_000 : 100;
+      return composed;
+    };
+    // The reproduction runs the killer alone (a single call): 10 ms each.
+    const single = backend.run.bind(backend);
+    backend.run = async (ref, opts) => {
+      t += 10;
+      return single(ref, opts);
+    };
+    const dirs = await makeProject(FIVE_TESTS_AL);
+    const store = new ResultsStore(":memory:");
+    const report = await runSession({ backend, store, ...dirs, selectorIds, clockMs: () => t });
+    store.close();
+    const m1 = report.mutants.find((m) => m.mutantCode === "M0001"); // killed by T3 at position 3: warm
+    const m2 = report.mutants.find((m) => m.mutantCode === "M0002"); // killed by T1 at position 2: warm
+    for (const m of [m1, m2]) {
+      expect(m?.verdict).toBe("killed");
+      // One confirmation replay (1,000 ms) plus the replay's own single calls (10 ms each), nothing from covering.
+      expect(m?.costMs?.warmReplay).toBeGreaterThanOrEqual(1_000);
+      expect(m?.costMs?.warmReplay).toBeLessThan(1_100);
+      expect(m?.costMs?.reproduce ?? 0).toBeGreaterThan(0); // the reproduction's grouped call
+      expect(m?.costMs?.confirm).toBe(0); // a warm kill takes no cold confirm
+      expect(m?.costMs?.prefetch).toBe(0); // bcdev prefetches nothing
+      expect(m?.costMs?.covering).toBe(m?.durationMs);
+    }
+    // A survivor ran covering calls only.
+    const survivor = report.mutants.find((m) => m.verdict === "survived");
+    expect(survivor?.costMs?.warmReplay).toBe(0);
+    expect(survivor?.costMs?.reproduce).toBe(0);
+    // The report's totals: two warm replays, and the per-role sums equal the rows.
+    const c = report.timings.costByRoleMs;
+    expect(c?.warmReplay).toBe((m1?.costMs?.warmReplay ?? 0) + (m2?.costMs?.warmReplay ?? 0));
+    expect(c?.warmReplay).toBeGreaterThanOrEqual(2_000);
+    expect(c?.mutants).toBe(report.mutants.filter((m) => m.costMs !== undefined).length);
+    expect(c?.totalMs).toBe(
+      (c?.covering ?? 0) +
+        (c?.warmReplay ?? 0) +
+        (c?.reproduce ?? 0) +
+        (c?.confirm ?? 0) +
+        (c?.prefetch ?? 0),
+    );
   });
 
   test("groupRuns.enabled false keeps the sequential loop on a backend that has the call", async () => {
@@ -18951,7 +20081,9 @@ describe("R206: the warm confirmation and the session guard", () => {
     seq.store.close();
   });
 
-  test("a prefix method failing in the replay is warm-prefix-unstable naming THAT method; the killer failing is unstable with the warm wording and no R59 note", async () => {
+  // PR-538 (flipped on purpose, R1273): the killer failing in the replay is a batch-only failure, now re-run alone and
+  // decided there (here it passes alone under the mutant: the injected failure was batch-only, so survived, marked).
+  test("a prefix method failing in the replay is warm-prefix-unstable naming THAT method; the killer failing is re-run alone (PR-538), with no R59 note", async () => {
     const prefix = makeBackend();
     prefix.manyOverride = (call, _opts, composed) => {
       if (call !== 0 || composed.kind !== "verdicts") return composed;
@@ -18986,10 +20118,11 @@ describe("R206: the warm confirmation and the session guard", () => {
     };
     const b = await session(killer);
     const kb = m1(b);
-    expect(kb?.verdict).toBe("error");
-    expect(kb?.cause).toBe("unstable");
-    expect(kb?.failureNote).toContain("fails unmutated at position 2 of the replay");
-    expect(b.report.counts.unstable).toBe(1);
+    expect(kb?.verdict).toBe("survived");
+    expect(kb?.cause).toBeUndefined();
+    expect(kb?.killingTest).toBeUndefined();
+    expect(kb?.aloneRecheck?.tests).toHaveLength(1);
+    expect(b.report.counts.unstable).toBe(0);
     expect(b.report.runnerDisagreement).toBeUndefined();
     b.store.close();
   });
@@ -20170,11 +21303,9 @@ describe("GH-24: per-mutant reach", () => {
   });
 
   test("R926: coverage mode none leaves reach undecided", async () => {
-    const backend = new StubBackend(
-      { ...CAPS_NST_WORKERS, coverage: "none" },
-      () => "pass",
-      ["IsOverBudget"],
-    );
+    const backend = new StubBackend({ ...CAPS_NST_WORKERS, coverage: "none" }, () => "pass", [
+      "IsOverBudget",
+    ]);
     backend.lineCoverageFor = () => [REACH_LINE];
     const { scored } = await runReach(backend);
     for (const e of scored) expect(reachOf(e)).toEqual({});
@@ -20806,6 +21937,21 @@ describe("C02-04b: runNamedMutants", () => {
     }
     expect(calls(fx.trace)).toEqual([]);
     expect(rowCount(fx.store, "mutants", fx.cfg.runId)).toBe(0);
+  });
+
+  // R1296 (PR-593): the same BC operation-limit refusal as runSession's, before any backend call.
+  test("runNamedMutants refuses a request ceiling or budget floor past BC's operation limit before any backend call", async () => {
+    for (const over of [
+      { groupRuns: { requestCeilingMs: 420_001 } },
+      { mutantTimeoutMs: 420_001 },
+      { baselineTimeoutMs: 420_001 }, // review: unmutated reruns and R516's confirms are sent with it
+    ]) {
+      const fx = await installedFixture();
+      const err = await runNamedMutants({ ...fx.cfg, ...over }).catch((e: unknown) => e);
+      expect(String(err)).toMatch(/^BcOperationLimitError: lethal-bc-operation-limit: --/);
+      expect(calls(fx.trace)).toEqual([]);
+      expect(rowCount(fx.store, "mutants", fx.cfg.runId)).toBe(0);
+    }
   });
 
   // Review r1 fix 1: verdicts written under a finished run, or under the source run itself, land
@@ -21934,6 +23080,7 @@ const COMPILED: CompiledTestApp = {
   appPath: "C:/out/x-testapp.app",
   sha256: hashPackage(NEW),
   packageHash: hashPackage(NEW),
+  identity: `package:${hashPackage(NEW)}`,
   appId: TESTS_ID,
   name: "LethAL Sandbox Tests",
   publisher: "LethAL",
@@ -22643,8 +23790,101 @@ describe("C02-06 Task 5.4: runVerify", () => {
     expect(m1?.verdict).toBe("error");
     expect(m1?.invalidBaseline).toEqual(["Sandbox Tests.RedAtBaseline"]);
     expect(m1?.testsRun).toContain("Sandbox Tests.OverBudgetDetected");
+    // PR-650 (e): M0001 RAN against its valid green tests and survived; a survival with a test left out is `error`.
+    expect(m1?.failureNote).toContain("valid green test(s) and survived");
+    expect(m1?.failureNote).toContain("Sandbox Tests.RedAtBaseline (");
+    expect(calls(fx.trace) as unknown[]).toContainEqual({
+      call: "activate",
+      tag: "b",
+      id: "M0001",
+    });
     expect(m2?.verdict).toBe("killed");
     expect(out.exitCode).toBe(5);
+  });
+
+  /** PR-650: the methods run under an active mutant (single runs and group calls), in call order. */
+  const mutantMethods = (fx: Awaited<ReturnType<typeof verifyFixture>>): string[] => {
+    const tr = calls(fx.trace) as Array<{
+      call: string;
+      id?: string | null;
+      method?: string;
+      methods?: Array<[string, number]>;
+    }>;
+    let active: string | null = null;
+    const out: string[] = [];
+    for (const c of tr) {
+      if (c.call === "activate") active = c.id ?? null;
+      else if (active !== null && c.call === "run" && c.method !== undefined) out.push(c.method);
+      else if (active !== null && c.call === "runMany")
+        out.push(...(c.methods ?? []).map((m) => m[0]));
+    }
+    return out;
+  };
+
+  test("PR-650 (a, b): a stable NEW test's kill stands while a red old test is left out, which never runs under a mutant, and exit is 5", async () => {
+    const fx = await verifyFixture({
+      withNewTest: true,
+      killerRef: NEWT,
+      unmutated: () => undefined,
+    });
+    const out = await fx.verify(["0/M0001"]);
+    const [m1] = out.results;
+    expect(m1?.verdict).toBe("killed");
+    expect(m1?.killingTest).toEqual(NEWT);
+    expect(m1?.killedByNewTest).toBe(true);
+    expect(m1?.invalidBaseline).toEqual(["Sandbox Tests.RedAtBaseline"]);
+    expect(out.newTests.map((t) => [t.test, t.state])).toEqual([
+      ["New Tests.OverBudgetDetected", "stable"],
+    ]);
+    // (b) the left-out test ran at baseline only, never under a mutant (the confirmation included).
+    const under = mutantMethods(fx);
+    expect(under.length).toBeGreaterThan(0);
+    expect(under).not.toContain("RedAtBaseline");
+    expect(out.exitCode).toBe(5);
+  });
+
+  test("PR-650 (d): a kill by an unchanged OLD test while a test is left out is error, not killed", async () => {
+    // Default killer M0001, any covering method (the old OverBudgetDetected kills); RedAtBaseline is red.
+    const fx = await verifyFixture({ unmutated: () => undefined });
+    const out = await fx.verify(["0/M0001"]);
+    const [m1] = out.results;
+    expect(m1?.verdict).toBe("error");
+    expect(m1?.killingTest).toBeUndefined();
+    expect(m1?.failureNote).toContain("is unchanged since the source run");
+    expect(m1?.invalidBaseline).toEqual(["Sandbox Tests.RedAtBaseline"]);
+    expect(out.exitCode).toBe(4);
+  });
+
+  test("PR-650 (g): a survivor whose every method lacks a valid green baseline is error and never activated", async () => {
+    const fx = await verifyFixture({ killer: "M0002", unmutated: () => undefined });
+    fx.store.db
+      .query("UPDATE mutants SET covering_tests = ? WHERE run_id = ? AND mutant_code = ?")
+      .run(JSON.stringify(["Sandbox Tests.RedAtBaseline"]), fx.installed.fromRunId, "M0002");
+    const out = await fx.verify(["0/M0002"]);
+    const [m2] = out.results;
+    expect(m2?.verdict).toBe("error");
+    expect(m2?.failureNote).toContain("invalid baseline: every requested test method needs");
+    expect(m2?.invalidBaseline).toEqual(["Sandbox Tests.RedAtBaseline"]);
+    expect(calls(fx.trace)).not.toContainEqual({ call: "activate", tag: "b", id: "M0002" });
+    expect(out.exitCode).toBe(4);
+  });
+
+  test("PR-650 (h): a non-stable NEW killer with a test left out is R873's error", async () => {
+    const fx = await verifyFixture({
+      withNewTest: true,
+      killerRef: NEWT,
+      // As R873's own test: the new test kills, then fails its unmutated rerun (nth 3); RedAtBaseline is red.
+      unmutated: ({ ref, nth }) =>
+        ref.codeunitId === NEWT.codeunitId && nth >= 3
+          ? { ref, outcome: "fail", durationMs: 5, failureMessage: "flaked" }
+          : undefined,
+    });
+    const out = await fx.verify(["0/M0001"]);
+    const [m1] = out.results;
+    expect(m1?.verdict).toBe("error");
+    expect(m1?.failureNote).toContain("(R873)");
+    expect(m1?.killingTest).toBeUndefined();
+    expect(m1?.invalidBaseline).toEqual(["Sandbox Tests.RedAtBaseline"]);
   });
 
   test("a mutant whose new test is red at baseline is error, although its covering test is green", async () => {
@@ -22662,8 +23902,11 @@ describe("C02-06 Task 5.4: runVerify", () => {
     expect(out.newTests.map((t) => [t.test, t.state, t.failure])).toEqual([
       ["New Tests.OverBudgetDetected", "red", "new-red"],
     ]);
-    // Every new test joins every survivor's request, so a red one makes each of them `error`:
-    // nothing was measured, which decision 7 answers 4, ahead of 5.
+    // PR-650: the red new test is left out and M0001 runs on its old tests, where the fixture's old
+    // OverBudgetDetected kills it; an old-test kill with a test left out is not trusted, so `error`.
+    expect(m1?.failureNote).toContain("is not trusted");
+    expect(m1?.failureNote).toContain("New Tests.OverBudgetDetected");
+    // Every row is `error`, which decision 7 answers 4, ahead of 5.
     expect(out.exitCode).toBe(4);
   });
 
@@ -22821,8 +24064,48 @@ describe("C02-06 Task 5.4: runVerify", () => {
     expect(out.results[0]?.verdict).toBe("error");
     expect(out.results[0]?.invalidBaseline).toEqual(["New Tests.OverBudgetDetected"]);
     expect(out.results[0]?.failureNote).toContain("not fresh");
+    expect(out.results[0]?.failureNote).toContain("is not trusted"); // PR-650: the old-test kill rule's note
     expect(out.newTests.map((t) => t.state)).toEqual(["flaky-unknown"]);
     expect(out.exitCode).toBe(4);
+  });
+
+  test("PR-650 (j): with nothing left out, the calls and the output equal a run with the option off", async () => {
+    const run = async (leaveOut: boolean) => {
+      const fx = await verifyFixture({ withNewTest: true, killerRef: NEWT });
+      const out = await fx.verify(["0/M0001,0/M0002"], {
+        runNamed: async (cfg) => runNamedMutants({ ...cfg, leaveOutInvalidBaseline: leaveOut }),
+      });
+      // Each fixture mints its own random artifact id; nothing else may differ.
+      const callText = JSON.stringify(calls(fx.trace)).replace(/"artifactId":"[0-9a-f]{32}"/g, "");
+      return { callText, results: out.results, exitCode: out.exitCode };
+    };
+    const on = await run(true);
+    expect(on.results.every((r) => r.invalidBaseline === undefined)).toBe(true);
+    expect(on.callText.length).toBeGreaterThan(100);
+    expect(on).toEqual(await run(false));
+  });
+
+  test("PR-650 (f): a pass in a reused session is left out AND not run, so it cannot kill", async () => {
+    // Only the new test kills, and its baseline pass is not fresh. Non-strict's `green` set would keep and run it
+    // (and the row would read killed); the left-out filter does not, so M0001 survives its old tests: error.
+    let id = 0;
+    const fx = await verifyFixture({
+      withNewTest: true,
+      killerRef: NEWT,
+      session: ({ kind, ref }) => {
+        id += 1;
+        return kind === "unmutated" && ref.codeunitId === NEWT.codeunitId
+          ? { sessionId: 1000 + id, testRunsBefore: 2 }
+          : { sessionId: 1000 + id, testRunsBefore: 0 };
+      },
+    });
+    const out = await fx.verify(["0/M0001"]);
+    const [m1] = out.results;
+    expect(m1?.verdict).toBe("error");
+    expect(m1?.killingTest).toBeUndefined();
+    expect(m1?.invalidBaseline).toEqual(["New Tests.OverBudgetDetected"]);
+    expect(m1?.failureNote).toContain("valid green test(s) and survived");
+    expect(m1?.failureNote).toContain("not fresh");
   });
 
   test("a new test whose fresh baseline answers error is infra-error, not red, and its mutant is error (R262)", async () => {
@@ -22836,6 +24119,7 @@ describe("C02-06 Task 5.4: runVerify", () => {
     const out = await fx.verify(["0/M0001"]);
     expect(out.results[0]?.verdict).toBe("error");
     expect(out.results[0]?.invalidBaseline).toEqual(["New Tests.OverBudgetDetected"]);
+    expect(out.results[0]?.failureNote).toContain("is not trusted"); // PR-650: the old-test kill rule's note
     expect(out.newTests.map((t) => [t.state, t.runs[0]?.outcome, t.runs[0]?.fresh])).toEqual([
       ["infra-error", "error", true],
     ]);
@@ -22938,6 +24222,10 @@ describe("C02-06 Task 5.4: runVerify", () => {
     });
     const out = await fx.verify(["0/M0001"]);
     expect(out.newTests.map((t) => [t.state, t.runs[0]?.outcome])).toEqual([["red", "skip"]]);
+    // PR-650: the skipped new test is left out like any red one, and the old-test kill is not trusted.
+    expect(out.results[0]?.verdict).toBe("error");
+    expect(out.results[0]?.invalidBaseline).toEqual(["New Tests.OverBudgetDetected"]);
+    expect(out.results[0]?.failureNote).toContain("is not trusted");
   });
 
   test("verify passes every new test, and only new tests, as rerunOnUnmutated, and always requireEveryMethodGreen", async () => {
@@ -22952,6 +24240,8 @@ describe("C02-06 Task 5.4: runVerify", () => {
     expect(seen).toHaveLength(1);
     const [cfg] = seen;
     expect(cfg?.requireEveryMethodGreen).toBe(true);
+    // PR-650: and always leaves a method without a valid green baseline out, in place of a void.
+    expect(cfg?.leaveOutInvalidBaseline).toBe(true);
     expect(cfg?.rerunOnUnmutated?.map((m) => testKey(m))).toEqual(["79102::OverBudgetDetected"]);
     const all = [
       "79100::OverBudgetDetected",
@@ -23754,6 +25044,7 @@ describe("R577: a kill must reproduce under the mutant", () => {
     expect(await groupCalls(true, true)).toBe((await groupCalls(false, true)) + 1);
   });
 
+  // PR-671 §1 rests on this: a kill's re-run replays only its own call's prefix, never an earlier call.
   test("U7 (R582 F2): chunked at 2, a warm kill's re-run replays its CHUNK's prefix, read back through itest:chunked's own fold", async () => {
     // Cold ledger, so the order is by name: chunks [T1, T2], [T3, T4], [T5]. M0001 dies at T4,
     // chunk position 2: replay and re-run must both be [T3, T4], never `ordered`'s four.
@@ -24586,6 +25877,23 @@ describe("R653: the orchestrator asks for the kill pair only before a cold fail 
     store.close();
   });
 
+  // PR-599 (review 2): the pair request is the live call (the confirm and reproduction after it read its answers), so
+  // its wall is charged to the mutant, as confirm. Only the pair moves the seamed clock here.
+  test("PR-599: the kill pair request's wall is charged as confirm", async () => {
+    let t = 0;
+    const b = new PairStub(CAPS_NST, (m) => (m === null ? "pass" : "fail"), ["IsOverBudget"]);
+    const pair = b.sendKillPair.bind(b);
+    b.sendKillPair = async (id, ref) => {
+      t += 700;
+      await pair(id, ref);
+    };
+    const dirs = await makeProject();
+    const store = new ResultsStore(":memory:");
+    const report = await runSession({ backend: b, store, ...dirs, selectorIds, clockMs: () => t });
+    store.close();
+    expect(rowOf(report, "M0001")?.costMs?.confirm).toBe(700);
+  });
+
   test("O2: a timeout kill never pairs", async () => {
     const b = new PairStub(CAPS_NST, (m) => (m === null ? "pass" : "timeout"), ["IsOverBudget"]);
     const { report, store } = await session(b);
@@ -25379,8 +26687,7 @@ describe("PR-315: stop-hung-sessions-off warning", () => {
         : Object.assign(Object.create(base), { stopsHungSessions: () => stops })
     ) as ExecutionBackend;
     await runNamedMutants({ ...fx.cfg, backend, emit: [(e) => events.push(e)] });
-    return events.filter((e) => e.type === "warning" && e.code === "stop-hung-sessions-off")
-      .length;
+    return events.filter((e) => e.type === "warning" && e.code === "stop-hung-sessions-off").length;
   }
 
   test("runNamedMutants: emitted once on bcdev with the stop off", async () => {

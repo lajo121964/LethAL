@@ -61,6 +61,22 @@
  *      (Windows) keeps the default, except on the Windows CI job (R726), which gets 60000. Receipt line: `per-test timeout: ...`. See `testTimeout`.
  *   3. A whole-run wall limit of 900 s on every child that verify runs (typecheck, `bun test`; `RUN_LIMIT_S`),
  *      besides the per-file one.
+ *   4. (R1286) Pressure is read once, at the start, but load can rise mid-run. When EVERY failing test timed out (no
+ *      assertion failure, no crashed worker, a clean watchdog), the files of those tests are re-run once, alone, at a
+ *      per-test timeout of at least 15000 ms (`RERUN_TIMEOUT_FLOOR_MS`), each file in its own process. If they pass there,
+ *      the run passes and the receipt says so, naming each file with its rerun time ("N timed out under load, passed when
+ *      re-run alone: <file> 3.0 s, ..."), so a test that is really getting slower stays visible. A real hang times out
+ *      again and the run still fails. Lines: `timeout rerun: ...`, `  rerun: <file>: ...`. See `timeoutOnlyFiles`.
+ *      The first run's `test (all): FAIL` line stays in the output above a final PASS: the rerun lines below it decide.
+ *      No rerun after an unhandled error, or when more than 5 files (`RERUN_MAX_FILES`) timed out.
+ *      R1297: a file whose worker the 180 s watchdog killed (`<file> (worker crashed: SIGTERM)` with a per-worker
+ *      `watchdog: FAIL, <file> ran over 180 s in worker <pid>` line) counts like a timeout: when every failure is such a
+ *      kill or a timeout, those files are rerun the same way, under the same 180 s cap. Each rerun line and the receipt
+ *      name the file's first-run outcome ("timed out" or "killed by the watchdog") and its outcome alone; the watchdog's
+ *      FAIL lines stay printed. Any other watchdog line (the run-wide limit, a backstop, a serial kill) means no rerun,
+ *      and a file killed again alone still fails the run. Only Linux `--parallel` runs get it: a serial run's kill is the
+ *      serial form, and on Windows bun's crash name keeps `\` while the watchdog's path uses `/`, so the two never match
+ *      (the safe direction: no rerun).
  *
  * R616 (test DBs and stall figures). The preload puts each test process's scratch SQLite DBs on a
  * tmpfs when it can (see packages/runner/tests/helpers/test-db.ts), and each process reports where
@@ -83,6 +99,11 @@ import {
 } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
+import {
+  type SleepVerdict,
+  describeSleepVerdict,
+  readSleepVerdict,
+} from "../packages/runner/src/sleep-log.ts";
 
 const REPO_ROOT = join(import.meta.dir, "..");
 
@@ -765,15 +786,27 @@ export async function execWatched(
       `watchdog: backstop, ${why}; sent SIGKILL to this run's bun test process ${proc.pid} through its handle, which stopped the whole run. R622.`,
     );
   };
-  const signal = (pid: number, sig: "SIGTERM" | "SIGKILL"): void => {
+  // R1340: the serial child is verify's own `proc`, signalled and checked through its handle, which cannot reach a
+  // reused pid. Only a parallel worker (a pid read from a heartbeat) needs `isChild`: on Windows that is a blocking
+  // PowerShell call, and a stalled one held this timer past a 25 s file's own end.
+  const signal = (w: { pid: number; serial: boolean }, sig: "SIGTERM" | "SIGKILL"): void => {
     try {
-      process.kill(pid, sig);
+      if (w.serial) proc.kill(sig);
+      else process.kill(w.pid, sig);
     } catch {
       // it ended between the check and the signal; the next check sees that
     }
   };
-  const sent: Array<{ pid: number; ppid: number; who: string; step: "TERM" | "KILL"; at: number }> =
-    [];
+  const alive = (w: { pid: number; ppid: number; serial: boolean }): boolean =>
+    w.serial ? proc.exitCode === null && proc.signalCode === null : isChild(w.pid, w.ppid);
+  const sent: Array<{
+    pid: number;
+    ppid: number;
+    serial: boolean;
+    who: string;
+    step: "TERM" | "KILL";
+    at: number;
+  }> = [];
   const runLimitMs = (opts.runLimitS ?? RUN_LIMIT_S) * 1000;
   const startedAt = Date.now();
   const timer = setInterval(() => {
@@ -800,18 +833,26 @@ export async function execWatched(
       say(
         `watchdog: FAIL, ${file} ran over ${limitS} s in ${who}${serial ? " (a file stuck before its first test is named as the file before it)" : ""}. R622.`,
       );
-      if (!isChild(b.pid, b.ppid)) {
+      if (!serial && !isChild(b.pid, b.ppid)) {
         backstop(`${who} could not be confirmed as a child of this run, so it was not signalled`);
         continue;
       }
-      signal(b.pid, "SIGTERM");
+      const w: (typeof sent)[number] = {
+        pid: b.pid,
+        ppid: b.ppid,
+        serial,
+        who,
+        step: "TERM",
+        at: now,
+      };
+      signal(w, "SIGTERM");
       say(`watchdog: sent SIGTERM to ${who}`);
-      sent.push({ pid: b.pid, ppid: b.ppid, who, step: "TERM", at: now });
+      sent.push(w);
     }
     for (const w of sent) {
-      if (now - w.at < graceMs || !isChild(w.pid, w.ppid)) continue; // waiting, or it ended
+      if (now - w.at < graceMs || !alive(w)) continue; // waiting, or it ended
       if (w.step === "TERM") {
-        signal(w.pid, "SIGKILL");
+        signal(w, "SIGKILL");
         say(`watchdog: ${w.who} outlived SIGTERM by ${graceMs} ms; sent SIGKILL`);
         w.step = "KILL";
         w.at = now;
@@ -1249,11 +1290,152 @@ function scopeOf(plan: TestStepPlan): string {
   }
 }
 
+/**
+ * R1286: the floor of the per-test timeout for the one rerun of timed-out files (`testStep`). A file that timed out only
+ * because load rose during the run passes alone; a real hang times out again at this budget, so it still fails.
+ */
+export const RERUN_TIMEOUT_FLOOR_MS = 15_000;
+
+/** R1286: more timed-out files than this is not load noise worth a rerun: the run fails as before (the most seen was 5). */
+export const RERUN_MAX_FILES = 5;
+
+/** R1297: bun's failing name for a worker that was killed: `<file> (worker crashed: SIGTERM)`. */
+const WORKER_CRASH = /^(\S+\.test\.[cm]?[jt]sx?) \(worker crashed: SIG[A-Z]+\)$/;
+/** R1297: the watchdog's per-worker kill line (`execWatched`); the serial form and the run-wide limit do not match. */
+const WATCHDOG_FILE_KILL = /^watchdog: FAIL, (\S+) ran over \d+ s in worker \d+\. R622\.$/;
+/** R1297: the lines that only follow a per-worker kill. */
+const WATCHDOG_FOLLOW_UP =
+  /^watchdog: (sent SIGTERM to worker \d+|worker \d+ outlived SIGTERM by \d+ ms; sent SIGKILL)$/;
+
+/** R1286, R1297: one file to rerun alone, and how it failed in the first run. */
+export interface RerunFile {
+  readonly file: string;
+  readonly first: "timed out" | "killed by the watchdog";
+}
+
+/**
+ * R1286: the files to rerun when EVERY failing test timed out, or (R1297) its worker was killed by the 180 s file
+ * watchdog, and each one's file is known; otherwise undefined (no rerun). An assertion failure, a crash the watchdog did
+ * not cause, any other watchdog line, an unhandled error between tests that is not a timed-out test's own
+ * (R1302, `unhandledErrorsAreTimeouts`), a timeout with no file, or more than RERUN_MAX_FILES files keeps the run's
+ * failure as it is.
+ * Review BLOCK: bun's summary and the scan keep one entry per test NAME, so the same name failing in two files (one
+ * timeout, one assertion) would look like a lone timeout. So the closing `N fail` count must equal the number of timeout
+ * lines, and the failing names must be as many as that count.
+ */
+export function timeoutOnlyFiles(
+  summary: TestSummary,
+  scan: FailureScan,
+  output: string,
+  /** R1297: the first run's watchdog lines (`watchdog.fails`); empty when the watchdog was clean. */
+  watchdogFails: readonly string[] = [],
+): RerunFile[] | undefined {
+  if (summary.failing.length === 0) return undefined;
+  // R1297: a worker the watchdog killed is one `<file> (worker crashed: SIG...)` failing name, with a per-worker
+  // `watchdog: FAIL, <file> ran over N s in worker <pid>` line naming the same file. Every watchdog line must be one of
+  // those or its own SIGTERM/SIGKILL follow-up: the run-wide limit, a backstop, or a serial-process kill (which names the
+  // file BEFORE the stuck one) is not a file to rerun.
+  const killedByWatchdog = new Set<string>();
+  for (const line of watchdogFails) {
+    const file = WATCHDOG_FILE_KILL.exec(line)?.[1];
+    if (file !== undefined) killedByWatchdog.add(file);
+    else if (!WATCHDOG_FOLLOW_UP.test(line)) return undefined;
+  }
+  const crashed = summary.failing.flatMap((name) => {
+    const file = WORKER_CRASH.exec(name)?.[1];
+    return file === undefined ? [] : [file];
+  });
+  if (crashed.length !== killedByWatchdog.size || crashed.some((f) => !killedByWatchdog.has(f)))
+    return undefined;
+  if (
+    summary.fail !== scan.timedOut.length + crashed.length ||
+    summary.failing.length !== summary.fail
+  )
+    return undefined;
+  const timedOut = new Set(scan.timedOut);
+  const files = new Map<string, RerunFile["first"]>();
+  for (const f of crashed) files.set(f, "killed by the watchdog");
+  for (const name of summary.failing) {
+    if (WORKER_CRASH.test(name)) continue;
+    const file = scan.fileOf.get(name);
+    if (file === undefined || !timedOut.has(`${file} > ${name}`)) return undefined;
+    if (!files.has(file)) files.set(file, "timed out");
+  }
+  if (files.size > RERUN_MAX_FILES) return undefined;
+  // An unhandled error between tests is a failure that no `(fail)` line names. R1302: one is part of a timeout when
+  // its own stack starts in a file that timed out (bun killed that test's children at its timeout, and its body went on
+  // to fail an assertion). The rerun runs that file alone, so a real error there shows again. R1297 review: only a
+  // timed-out file excuses one; a killed worker's body did not go on, so an error from a killed file is a real failure.
+  const timedOutFiles = new Set(
+    [...files].flatMap(([f, first]) => (first === "timed out" ? [f] : [])),
+  );
+  if (!unhandledErrorsAreTimeouts(output, timedOutFiles)) return undefined;
+  return [...files]
+    .map(([file, first]) => ({ file, first }))
+    .sort((a, b) => (a.file < b.file ? -1 : 1));
+}
+
+/**
+ * R1302: true when the output has no unhandled error, or when every `# Unhandled error between tests` block's first
+ * test-file stack frame names one of `files` and bun's closing `N error(s)` count is exactly those blocks. Any other
+ * shape (an error from another file, a block with no test-file frame, an error count the blocks do not explain, or an
+ * `Unhandled error` line outside a block) is a real failure.
+ */
+export function unhandledErrorsAreTimeouts(output: string, files: ReadonlySet<string>): boolean {
+  const errors = Number(/^\s*(\d+) errors?$/m.exec(output)?.[1] ?? 0);
+  const blocks = output.split(/^# Unhandled error between tests$/m).slice(1);
+  if (blocks.length !== errors) return false;
+  if (blocks.length === 0) return !/Unhandled error/.test(output);
+  return blocks.every((b) => {
+    // only the block itself: bun opens and closes it with a dashed line, and what follows belongs to later tests
+    const body = b.split(/^-{5,}$/m)[1] ?? "";
+    const frame = /\(([^()\s]+\.test\.[cm]?[jt]sx?):\d+:\d+\)/
+      .exec(body)?.[1]
+      ?.replaceAll("\\", "/");
+    return frame !== undefined && [...files].some((f) => frame === f || frame.endsWith(`/${f}`));
+  });
+}
+
+/** R1286: what the timeout rerun did, per file, for the receipt (so a creeping slowdown stays visible). */
+export interface TimeoutRerun {
+  /** How many tests failed on time in the first run (timed out, or R1297 a worker the watchdog killed). */
+  readonly tests: number;
+  readonly passed: boolean;
+  /** One entry per re-run file, in run order. */
+  readonly files: readonly RerunOutcome[];
+}
+
+/** A re-run file: its first-run outcome, and `seconds` from bun's own `Ran ... [time]` (undefined when not printed). */
+export interface RerunOutcome extends RerunFile {
+  readonly passed: boolean;
+  readonly seconds?: number;
+}
+
+/** R1286: bun's run time from its closing `Ran N tests across M files. [1.23s]` (or `[456.00ms]`) line. */
+export function ranSeconds(output: string): number | undefined {
+  const m = /^Ran \d+ tests? across \d+ files?\. \[([\d.]+)(m?s)\]$/m.exec(output);
+  if (m?.[1] === undefined) return undefined;
+  const n = Number(m[1]);
+  return m[2] === "ms" ? n / 1000 : n;
+}
+
 /** The `bun test` step with both R393 guards. Returns the lines to print and the exit code. */
 export async function testStep(
   plan: TestStepPlan,
   io: TestStepIo,
-): Promise<{ code: number; lines: string[]; summary: TestSummary | null }> {
+): Promise<{
+  code: number;
+  lines: string[];
+  summary: TestSummary | null;
+  /** R1286: set when timed-out files were rerun once alone; the receipt says so. */
+  rerun?: TimeoutRerun;
+  /**
+   * PR-584: true when the run failed and EVERY failure was on time (tests that timed out, or the watchdog stopping a
+   * file or the run), and nothing else failed (no assertion, file-set gap or snapshot change). Only such a failure can
+   * be VOID when it overlapped a server1 suspend.
+   */
+  onTimeOnly: boolean;
+}> {
   const lines: string[] = [];
   const optOut = io.env[ALLOW_SNAPSHOT_CREATE] === "1";
   lines.push(
@@ -1267,10 +1449,14 @@ export async function testStep(
     testCommand(plan.mode, plan.p, plan.changedSha, junit, plan.timeoutMs),
     testChildEnv(io.env, plan.ownFloorMs),
   );
-  const after = io.snapState();
+  let after = io.snapState();
   const summary = parseTestSummary(t.output);
   const scope = scopeOf(plan);
   let code = 0;
+  let rerun: TimeoutRerun | undefined;
+  // PR-584: whether the failures seen so far are all on time; anything else sets it false for good.
+  let timeOnly = true;
+  let timeCause = false;
   if (summary === null) {
     lines.push(
       `test (${scope}): FAIL, no pass/fail summary in output (exit ${t.code}), log ${io.log(t.output)}`,
@@ -1299,15 +1485,99 @@ export async function testStep(
         `  ... error text shown for the first ${DETAIL_CAP} of ${summary.failing.length} failing tests; the log has the rest`,
       );
     if (!ok) code = 1;
+    if (scan.timedOut.length > 0) timeCause = true;
+    // A failing test that did not time out, failures the timeout lines do not account for, or an error between tests
+    // (which names no failing test) is not on time. Review M5a: checked whatever the failing list holds.
+    // R1302: unless each such error is a timed-out test's own (it went on after bun's timeout and then threw).
+    const timedOutFiles = new Set(scan.timedOut.map((e) => e.split(" > ")[0] ?? ""));
+    if (!unhandledErrorsAreTimeouts(t.output, timedOutFiles)) timeOnly = false;
+    // R1297: a worker the watchdog killed is on time too: its crash line is a failure the timeout lines do not count.
+    const watchdogKills = summary.failing.filter((n) => {
+      const f = WORKER_CRASH.exec(n)?.[1];
+      return (
+        f !== undefined &&
+        (t.watchdog?.fails ?? []).some((l) => WATCHDOG_FILE_KILL.exec(l)?.[1] === f)
+      );
+    }).length;
+    if (
+      (summary.fail > 0 || summary.failing.length > 0) &&
+      (summary.fail !== scan.timedOut.length + watchdogKills ||
+        summary.failing.length !== summary.fail)
+    )
+      timeOnly = false;
     // R726b: one line naming every timed-out test, so the CI console shows them without the log.
     if (scan.timedOut.length > 0)
       lines.push(`timed out (${scan.timedOut.length}): ${scan.timedOut.join("; ")}`);
+    // R1286: when the ONLY failures are timeouts (and the watchdog is clean), rerun each of those files once, alone (one
+    // process per file), at a per-test timeout of at least RERUN_TIMEOUT_FLOOR_MS. Load that rose during the run passes
+    // there; a real hang times out again and the run still fails. The first run's timeouts stay printed, and the receipt
+    // names each re-run file with its time, so a test that is really getting slower stays visible.
+    // R1297: the same for files whose worker the 180 s watchdog killed (each rerun keeps that cap: `execWatched`), when
+    // every failure is such a kill or a timeout. Any other watchdog line or failure means no rerun.
+    const files = ok
+      ? undefined
+      : timeoutOnlyFiles(summary, scan, t.output, t.watchdog?.fails ?? []);
+    if (files !== undefined) {
+      const ms = Math.max(plan.timeoutMs ?? DEFAULT_TIMEOUT_MS, RERUN_TIMEOUT_FLOOR_MS);
+      const timeouts = summary.failing.length - watchdogKills;
+      lines.push(
+        `timeout rerun: the only failures were ${timeouts} timeout(s)${watchdogKills > 0 ? ` and ${watchdogKills} watchdog kill(s)` : ""}; ${files.length} file(s) re-run once, each alone, at ${ms} ms:`,
+      );
+      const per: RerunOutcome[] = [];
+      for (const { file: f, first } of files) {
+        // `./` makes bun take the path as a file, not a name filter that could match other files.
+        const r = await io.exec(
+          [process.execPath, "test", `--timeout=${ms}`, `./${f}`],
+          testChildEnv(io.env, plan.ownFloorMs),
+        );
+        const rs = parseTestSummary(r.output);
+        const rWatchdogClean = r.watchdog === undefined || r.watchdog.fails.length === 0;
+        // Exactly that one file ran: piped bun prints no `(pass)` lines, so the file count is the proof (delta review).
+        const passed =
+          r.code === 0 &&
+          rs !== null &&
+          rs.fail === 0 &&
+          rs.failing.length === 0 &&
+          rs.pass > 0 &&
+          rs.files === 1 &&
+          rWatchdogClean;
+        const seconds = ranSeconds(r.output);
+        per.push({ file: f, first, passed, ...(seconds !== undefined ? { seconds } : {}) });
+        // PR-584: a rerun that failed on anything but time is a real failure. On time means: every failing test timed
+        // out (or the watchdog stopped it and it printed no summary), no error between tests, and the rerun ran its
+        // one file. Review M5b: a watchdog stop no longer excuses an assertion or a wrong file count beside it.
+        if (!passed) {
+          const rScan = scanFailures(r.output);
+          const rErrors = /^\s*\d+ errors?$/m.test(r.output) || /Unhandled error/.test(r.output);
+          const rTimeOnly =
+            !rErrors &&
+            (rs === null
+              ? !rWatchdogClean
+              : (rs.files === 1 || !rWatchdogClean) &&
+                rs.fail === rScan.timedOut.length &&
+                rs.failing.length === rs.fail &&
+                (rs.fail > 0 || !rWatchdogClean));
+          if (!rTimeOnly) timeOnly = false;
+        }
+        const rCounts = rs === null ? "no summary" : `${rs.pass} pass / ${rs.fail} fail`;
+        lines.push(
+          `  rerun: ${f}: ${passed ? "PASS" : "FAIL"} (${rCounts}) in ${seconds === undefined ? "?" : `${seconds.toFixed(2)} s`}${passed ? "" : `, log ${io.log(r.output)}`}; first run: ${first}`,
+        );
+        if (rs !== null) for (const name of rs.failing) lines.push(`  (fail on rerun) ${name}`);
+        if (!rWatchdogClean && r.watchdog !== undefined) lines.push(...r.watchdog.fails);
+      }
+      after = io.snapState();
+      const passed = per.every((p) => p.passed);
+      rerun = { tests: summary.failing.length, passed, files: per };
+      if (passed) code = 0;
+    }
     if (plan.mode.kind === "full") {
       const junitFiles = [...new Set(parseJunit(io.readJunit(junit)).map((c) => c.file))];
       const gap = completeness(io.expectedTestFiles(), summary.files, junitFiles);
       if (gap.length > 0) {
         lines.push(...gap);
         code = 1;
+        timeOnly = false;
       } else {
         lines.push(`file-set check: ok, bun ran all ${summary.files} discovered test files`);
       }
@@ -1323,7 +1593,14 @@ export async function testStep(
     // R622: fails on its own line, even when bun's own `worker crashed` line is missing.
     if (t.watchdog.fails.length > 0) {
       lines.push(...t.watchdog.fails);
-      code = 1;
+      // R1297: the lines stay printed; they fail the run unless every killed file passed when re-run alone (a rerun
+      // exists only when each of these lines is a per-worker kill of a file it re-ran, `timeoutOnlyFiles`)
+      if (rerun?.passed === true)
+        lines.push(
+          "watchdog: the killed file(s) passed when re-run alone (R1297); see the rerun lines",
+        );
+      else code = 1;
+      timeCause = true;
     } else {
       lines.push(`watchdog: ok, no test file ran over ${t.watchdog.limitS} s`);
     }
@@ -1337,8 +1614,17 @@ export async function testStep(
       "  or add a snapshot on purpose with `bun test --update-snapshots <file>`.",
     );
     code = 1;
+    timeOnly = false;
   }
-  return { code, lines, summary };
+  // A missing summary is on time only when the watchdog stopped the run (it then never printed one).
+  if (summary === null && !timeCause) timeOnly = false;
+  return {
+    code,
+    lines,
+    summary,
+    ...(rerun !== undefined ? { rerun } : {}),
+    onTimeOnly: code !== 0 && timeCause && timeOnly,
+  };
 }
 
 /** The first line: what this run is. Only mode `full` says FULL. */
@@ -1356,12 +1642,30 @@ export function receipt(
   summary: TestSummary | null,
   guardOff: boolean,
   seconds: number,
+  /** R1286: the timeout rerun, when one ran. A pass through it is never shown as a clean first run. */
+  rerun?: TimeoutRerun,
+  /** PR-584: set when a failure on time overlapped a logged server1 suspend, or a window the log cannot vouch for: VOID, not FAIL. */
+  voidBy?: string,
 ): string {
+  // R1297: each file with its first-run outcome and its alone outcome; a pass alone is not a pass of the first run
+  const perFile = (rerun?.files ?? [])
+    .map(
+      (f) =>
+        `${f.file} (${f.first}; alone ${f.passed ? "PASS" : "FAIL"} ${f.seconds === undefined ? "?" : `${f.seconds.toFixed(1)} s`})`,
+    )
+    .join(", ");
+  const rerunText =
+    rerun === undefined
+      ? ""
+      : `; ${rerun.tests} failed on time under load, ${rerun.passed ? "passed" : "FAILED"} when re-run alone (not a first-run pass): ${perFile}`;
   const counts =
     summary === null
       ? "no test summary"
-      : `${summary.pass} pass / ${summary.skip} skip / ${summary.fail} fail`;
+      : `${summary.pass} pass / ${summary.skip} skip / ${summary.fail} fail${rerunText}`;
   const tail = `${guardOff ? " (snapshot guard OFF)" : ""} [${seconds.toFixed(1)} s]`;
+  // PR-584 (owner rule 2026-12-01): a run that failed on time across a server1 suspend is VOID: re-run it, never score it.
+  if (voidBy !== undefined)
+    return `VERIFY ${mode.kind === "full" ? "FULL" : "PARTIAL"}: VOID, re-run it (${counts}; failed on time, and ${voidBy})${tail}`;
   if (mode.kind === "full") return `VERIFY FULL: ${ok ? "PASS" : "FAIL"} (${counts})${tail}`;
   return `VERIFY PARTIAL: ${ok ? `PASS, exit ${PARTIAL_PASS_EXIT}` : "FAIL"} (${counts})${tail} -- run \`bun scripts/verify.ts\` with no arguments before submit`;
 }
@@ -1377,6 +1681,9 @@ export function exitCode(mode: VerifyMode, code: number): number {
   return code === 0 && mode.kind !== "full" ? PARTIAL_PASS_EXIT : code;
 }
 
+/** PR-584: a VOID run exits 5: never 0 (nothing may push on it), and never 1 (it is not a failure to fix). */
+export const VOID_EXIT = 5;
+
 export interface VerifyIo extends TestStepIo {
   packages: readonly string[];
   cores: number;
@@ -1391,6 +1698,11 @@ export interface VerifyIo extends TestStepIo {
   readonly pressure?: () => string;
   /** R616b: the slot lock; none, no slot (the receipt says so). */
   readonly slot?: SlotIo;
+  /**
+   * PR-584: the server1 suspend log's verdict for a wall-clock window (`readSleepVerdict`); none, no suspend-log line
+   * and never VOID. `undefined` from it means there is no log on this host.
+   */
+  readonly sleepVerdict?: (startMs: number, endMs: number) => SleepVerdict | undefined;
 }
 
 /** The whole run. Prints each line as it goes and returns them all, plus the exit code. */
@@ -1459,9 +1771,13 @@ export async function runVerify(
         : `ledger: unavailable (${"error" in atEnd ? atEnd.error : ""}); overlap not recorded`,
     );
   };
-  const done = (code: number, summary: TestSummary | null): { code: number; lines: string[] } => {
+  const done = (
+    code: number,
+    summary: TestSummary | null,
+    rerun?: TimeoutRerun,
+  ): { code: number; lines: string[] } => {
     ledgerEnd(code === 0, summary);
-    say(receipt(mode, code === 0, summary, guardOff, (io.now() - t0) / 1000));
+    say(receipt(mode, code === 0, summary, guardOff, (io.now() - t0) / 1000, rerun));
     return { code: exitCode(mode, code), lines };
   };
 
@@ -1520,7 +1836,36 @@ export async function runVerify(
     slot?.release();
   }
   for (const l of step.lines) say(l);
-  return done(step.code, step.summary);
+  // PR-584: read the suspend log for this run's window; a failure on time across a logged suspend is VOID.
+  if (io.sleepVerdict !== undefined) {
+    let verdict: SleepVerdict | undefined;
+    try {
+      verdict = io.sleepVerdict(t0, io.now());
+      say(describeSleepVerdict(verdict));
+    } catch (e) {
+      // Review M7: a malformed log cannot vouch, as in the v3 update gate: it reads unknown. A pass stays a pass.
+      const msg = e instanceof Error ? e.message : String(e);
+      say(`suspend log: UNREADABLE (${msg})`);
+      verdict = { verdict: "unknown", why: `the log is unreadable: ${msg}` };
+    }
+    // "unknown" voids too (kraken, q-20261201T221333): a window the log cannot vouch for is never scored as clean.
+    if (
+      step.code !== 0 &&
+      step.onTimeOnly &&
+      verdict !== undefined &&
+      verdict.verdict !== "clean"
+    ) {
+      ledgerEnd(false, step.summary);
+      const by =
+        verdict.verdict === "suspended"
+          ? `server1 suspended during it: ${verdict.overlaps.map((o) => `${o.kind} ${o.suspended} to ${o.resumed}`).join("; ")}`
+          : // Review S2: an unknown that never clears means the writer is down: a person must hear of it.
+            `the suspend log cannot vouch for it: ${verdict.why}; if this repeats, the log writer may be down: ask kraken`;
+      say(receipt(mode, false, step.summary, guardOff, (io.now() - t0) / 1000, step.rerun, by));
+      return { code: VOID_EXIT, lines };
+    }
+  }
+  return done(step.code, step.summary, step.rerun);
 }
 
 function saveLog(step: string, output: string): string {
@@ -1576,6 +1921,8 @@ async function main(argv: readonly string[]): Promise<number> {
         alive: pidAlive,
       },
       pressure: () => pressureText((p) => readFileSync(p, "utf8")),
+      // PR-584: the server1 suspend log (LETHAL_SLEEP_LOG, default /coord/host/sleep.jsonl).
+      sleepVerdict: (startMs, endMs) => readSleepVerdict(startMs, endMs),
       slot: {
         path: slotPath(process.env[LEDGER_ENV] || LEDGER_PATH),
         pid: process.pid,

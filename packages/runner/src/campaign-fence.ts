@@ -61,9 +61,13 @@ const HAS_TESTS_ONLY_PATTERN = /--tests-only\b/i;
 
 // R48/R53: the two flags that opt out of `lethal`'s own pre-flight refusals. No innocent idiom
 // produces these by accident, so their mere presence anywhere is denied unconditionally.
+// PR-739: `--al-runner-measure` too: a measurement of a build is never a campaign run.
 const DANGEROUS_RUN_FLAGS: ReadonlyArray<{ readonly flag: string; readonly pattern: RegExp }> = [
   { flag: "--allow-large-run", pattern: /--allow-large-run\b/i },
   { flag: "--retry-stranded", pattern: /--retry-stranded\b/i },
+  { flag: "--al-runner-measure", pattern: /--al-runner-measure\b/i },
+  // R1298: accepting a mixed baseline is a person's decision about one run.
+  { flag: "--accept-baseline-drift", pattern: /--accept-baseline-drift\b/i },
 ];
 
 /**

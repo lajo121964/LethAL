@@ -40,7 +40,7 @@ Keep-a-Changelog style, dated, with the `[Unreleased]` heading left in place abo
 Base it on what closed since the last release rather than on memory:
 
 ```bash
-for f in docs/roadmap/R*.md; do
+for f in $(git diff --name-only --diff-filter=d <last release tag> -- 'docs/roadmap/R*.md'); do
   s=$(grep -m1 '^status:' "$f"); case "$s" in *done*|*closed*)
     echo "$(basename "$f" .md)|$(grep -m1 '^title:' "$f")";; esac
 done
@@ -75,9 +75,7 @@ a bump without an entry reddens before a tag exists.
 ### 4. Local gate
 
 ```bash
-bun run typecheck
-rm -rf packages/*/dist        # AFTER typecheck, BEFORE the tests
-bun test
+bun scripts/verify.ts         # typecheck, dist clean, then the suite (CI=true); never a bare `bun test`
 bun run compile:fixtures      # if any .al under fixtures/ or examples/ changed
 ```
 

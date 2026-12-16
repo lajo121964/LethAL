@@ -161,6 +161,7 @@ import {
 import type { SessionOutcome, SessionReport } from "../src/report";
 import { quarantineResourceKey } from "../src/resource-key";
 import { CARRYABLE_VERDICTS, STRANDED_SKIP_NOTE, isStrandedNote } from "../src/resume";
+import { ResumeNoGreenBaselineError } from "../src/resume-baseline-drift";
 import { RestartBatchGateError } from "../src/resume-restart";
 import { identityKeyOf, serializeKey } from "../src/selection";
 import { SessionSafety, SessionUnsafeError } from "../src/session-safety";
@@ -176,7 +177,7 @@ import {
   runMutantLineCountMessage,
   testAppRefusal,
 } from "../src/stale-test-app";
-import { ResultsStore } from "../src/store";
+import { ResultsStore, type ResumeInputs } from "../src/store";
 import {
   type CompiledTestApp,
   type PublishedTestApp,
@@ -2115,9 +2116,10 @@ ${TRIGGER_TABLE_AL}#endif
   });
 
   // R975. A table trigger the LINE rule finds unhit goes through the second coverageFilter call,
-  // against the non-green tests. It must reach that call's FALLBACK 1 (a failing test touched the
-  // table: `error`, R140's note) or nowhere (`no-coverage`), never its FALLBACK 2, which would hand
-  // it every failing test and print a false `coverage-triggers-unmatched`.
+  // against the non-green tests. It must end there as a failing test's (that test hit the mutant's own
+  // LINE: `error`, R140's note; R1428: touching the table elsewhere is not enough) or nowhere
+  // (`no-coverage`), never in that call's FALLBACK 2, which would hand it every failing test and print a
+  // false `coverage-triggers-unmatched`.
   describe("R975: a line-decided table trigger and the failing-test call", () => {
     const RED = "RedAtBaseline";
     const TWO_TEST_AL = `codeunit 79100 "Sandbox Tests"
@@ -2137,15 +2139,26 @@ ${TRIGGER_TABLE_AL}#endif
 `;
     // Line 1 of the table is hit by the green test, so the object is "touched" and the line rule
     // applies; no trigger mutant's statement is on line 1, so the line rule finds no hit.
-    async function runIt(redTouchesTable: boolean | "none") {
+    const EVERY_LINE = Array.from({ length: 40 }, (_, i) => i + 1);
+    async function runIt(
+      red: "hits-the-line" | "elsewhere" | "no-touch" | "none",
+      v3Refused = false,
+      greenTableLines: number[] = [1],
+    ) {
       const dirs = await makeProject(TWO_TEST_AL);
       await Bun.write(join(dirs.projectDir, "SandboxTable.Table.al"), TRIGGER_TABLE_AL);
       const backend = new StubBackend(CAPS_NST, (mutant, ref) =>
-        mutant === null && ref.method === RED && redTouchesTable !== "none" ? "fail" : "pass",
+        mutant === null && ref.method === RED && red !== "none"
+          ? v3Refused
+            ? "error"
+            : "fail"
+          : "pass",
       );
+      if (v3Refused)
+        backend.runnerRowFor = (ref) => (ref.method === RED ? "runner-refused" : undefined);
+      const redLines = { "hits-the-line": EVERY_LINE, elsewhere: [1], "no-touch": [], none: [] };
       backend.lineCoverageFor = () => [4];
-      backend.tableLinesFor = (ref) =>
-        ref.method === RED ? (redTouchesTable === true ? [1] : []) : [1];
+      backend.tableLinesFor = (ref) => (ref.method === RED ? redLines[red] : greenTableLines);
       const events: RunEvent[] = [];
       const store = new ResultsStore(":memory:");
       const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
@@ -2176,8 +2189,40 @@ ${TRIGGER_TABLE_AL}#endif
       }
     }
 
-    test("a failing test that touched the table: error with R140's note", async () => {
-      const { report, warned, lineDecided } = await runIt(true);
+    test("R1428: a failing test that touched the table only elsewhere is not named: no-coverage, no note", async () => {
+      const { report, warned, lineDecided } = await runIt("elsewhere");
+      expect(lineDecided.length).toBeGreaterThan(0);
+      for (const m of lineDecided) {
+        expect(m.verdict).toBe("no-coverage");
+        expect(m.failureNote ?? "").not.toContain(RED);
+      }
+      expect(warned).toBe(false);
+      expect(report.untargetedTriggerCount).toBe(0);
+    });
+
+    test("R1428: no green test touched the table and the red one never hit the mutant's line (it may have failed inside the trigger): error, never `survived`", async () => {
+      const { report } = await runIt("elsewhere", false, []);
+      const table = report.mutants.filter((m) => m.file.includes("SandboxTable"));
+      expect(table.length).toBeGreaterThan(0);
+      for (const m of table) {
+        expect(m.verdict).toBe("error");
+        expect(m.failureNote).toContain(`Sandbox Tests.${RED}`);
+      }
+      expect(report.untargetedTriggerCount).toBe(0);
+    });
+
+    test("R1428: a test v3 REFUSED that touched the table elsewhere keeps R609's note: it might have gone on", async () => {
+      const { lineDecided } = await runIt("elsewhere", true);
+      expect(lineDecided.length).toBeGreaterThan(0);
+      for (const m of lineDecided) {
+        expect(m.verdict).toBe("no-coverage");
+        expect(m.failureNote).toContain("al-runner v3 refused");
+        expect(m.failureNote).toContain(`Sandbox Tests.${RED}`);
+      }
+    });
+
+    test("a failing test that hit the mutant's line: error with R140's note", async () => {
+      const { report, warned, lineDecided } = await runIt("hits-the-line");
       expect(lineDecided.length).toBeGreaterThan(0);
       for (const m of lineDecided) {
         expect(m.verdict).toBe("error");
@@ -2189,7 +2234,7 @@ ${TRIGGER_TABLE_AL}#endif
     });
 
     test("a failing test that did not touch the table: no-coverage, no unmatched warning", async () => {
-      const { report, warned, lineDecided } = await runIt(false);
+      const { report, warned, lineDecided } = await runIt("no-touch");
       expect(lineDecided.length).toBeGreaterThan(0);
       for (const m of lineDecided) {
         expect(m.verdict).toBe("no-coverage");
@@ -6579,7 +6624,9 @@ describe("runSession — Layer 5A deployment identity", () => {
     expect(err).toBeInstanceOf(UpgradeNotRestoredError);
     const msg = err instanceof Error ? err.message : "";
     expect(msg).toContain("could not be restored"); // BC's own text, verbatim
-    expect(msg).toContain("bc-linux-setup.ts");
+    // the recovery steps, and where they are written down (R1442: no server or script of ours)
+    expect(msg).toContain("in dependency order, each at a version above its stranded row");
+    expect(msg).toContain("docs/using-lethal-from-an-agent.md");
     expect(msg).toContain("tests app");
   });
 
@@ -7536,9 +7583,9 @@ describe("runSession — Layer 5A deployment identity", () => {
     const dirs = await makeProject();
     await Bun.write(join(dirs.testDir, "app.json"), testAppJson());
     const SIDECAR = "a".repeat(64);
-    const backend = (inputs: { dotnetSidecar: string; downloadDemoData: boolean }) =>
+    const backend = (inputs: ResumeInputs) =>
       Object.assign(new PhaseBackend(), servesTestApp(), { resumeInputs: async () => inputs });
-    const was = { dotnetSidecar: SIDECAR, downloadDemoData: true };
+    const was = { dotnetSidecar: SIDECAR, downloadDemoData: true, testFiles: {}, ownFiles: [] };
     const store = new ResultsStore(":memory:");
     await runSession({ backend: backend(was), store, ...dirs, selectorIds });
     const run = store.db.query("SELECT id FROM runs LIMIT 1").get() as { id: number };
@@ -7558,6 +7605,89 @@ describe("runSession — Layer 5A deployment identity", () => {
     // A run that recorded nothing (before this change) cannot prove its settings: refused, by name.
     store.db.run("UPDATE runs SET resume_inputs = NULL WHERE id = ?", [run.id]);
     await expect(resume(was, run.id)).rejects.toThrow(/did not record its al-runner-v3 settings/);
+    store.close();
+  });
+
+  // Red: do not pass the session's list to the lookup.
+  test("R1435: a baseline is lent only by a run that recorded the same list of test project files", async () => {
+    const dirs = await makeProject();
+    await Bun.write(join(dirs.testDir, "app.json"), testAppJson());
+    const inputs = (testFiles: Record<string, string>, ownFiles: string[] = []): ResumeInputs => ({
+      dotnetSidecar: "none",
+      downloadDemoData: false,
+      testFiles,
+      ownFiles,
+    });
+    const backend = (now: ResumeInputs) =>
+      Object.assign(new PhaseBackend(), servesTestApp(), { resumeInputs: async () => now });
+    const store = new ResultsStore(":memory:");
+    const was = inputs({ "app.json": "a" });
+    await runSession({ backend: backend(was), store, ...dirs, selectorIds });
+    const asked: unknown[] = [];
+    const real = store.findBaselineSnapshot.bind(store);
+    store.findBaselineSnapshot = (...a) => {
+      asked.push(a[7]);
+      return real(...a);
+    };
+    store.db.run("DELETE FROM test_results WHERE mutant_row_id IS NOT NULL");
+    store.db.run("DELETE FROM mutants");
+    store.db.run("UPDATE runs SET finished_at = NULL");
+    // An own file of this run that the first one did not have: the resume goes on, under this run's own list.
+    const now = inputs({ "app.json": "a", "run2.ndjson": "x" }, ["run2.ndjson"]);
+    await runSession({ backend: backend(now), store, ...dirs, selectorIds, resume: 1 });
+    expect(asked).toEqual([now.testFiles]);
+    store.close();
+  });
+
+  // Red, in this order: compare nothing; name the first file only; leave out the second run's own files only; read a
+  // missing list as an empty one; refuse a backend that records no list.
+  test("R1435: a resume after a change of the test project's files is refused before it writes or deploys, and names each file", async () => {
+    const dirs = await makeProject();
+    await Bun.write(join(dirs.testDir, "app.json"), testAppJson());
+    let deploys = 0;
+    const backend = (inputs?: ResumeInputs) => {
+      const b = Object.assign(
+        new PhaseBackend(),
+        servesTestApp(),
+        inputs !== undefined ? { resumeInputs: async () => inputs } : {},
+      );
+      const deploy = b.deploy.bind(b);
+      b.deploy = (...a: Parameters<typeof deploy>) => {
+        deploys += 1;
+        return deploy(...a);
+      };
+      return b;
+    };
+    const inputs = (testFiles: Record<string, string>, ownFiles: string[] = []): ResumeInputs => ({
+      dotnetSidecar: "none",
+      downloadDemoData: false,
+      testFiles,
+      ownFiles,
+    });
+    const files = { "app.json": "a", "res.txt": "r", "run1.ndjson": "e" };
+    const was = inputs(files, ["run1.ndjson"]);
+    const store = new ResultsStore(":memory:");
+    await runSession({ backend: backend(was), store, ...dirs, selectorIds });
+    const { id } = store.db.query("SELECT id FROM runs LIMIT 1").get() as { id: number };
+    const runs = () => (store.db.query("SELECT count(*) AS n FROM runs").get() as { n: number }).n;
+    store.db.run("UPDATE runs SET finished_at = NULL");
+    const resume = (now: ResumeInputs | undefined, how: "last" | number) =>
+      runSession({ backend: backend(now), store, ...dirs, selectorIds, resume: how });
+    const changed = inputs({ "app.json": "b", "new.txt": "n", "run1.ndjson": "e2" });
+    deploys = 0;
+    for (const how of [id, "last"] as const) {
+      await expect(resume(changed, how)).rejects.toThrow(
+        /app\.json \(changed\), new\.txt \(added\), res\.txt \(removed\)\. Put the old files back \(R1435\), or drop/,
+      );
+    }
+    expect([deploys, runs()]).toEqual([0, 1]);
+    // The old files are back; each run's own file differs, or is new, and neither counts.
+    const back = inputs({ ...files, "run1.ndjson": "grown", "run2.ndjson": "x" }, ["run2.ndjson"]);
+    expect((await resume(back, id)).validity.caveats).toContain("resumed");
+    store.db.run("UPDATE runs SET finished_at = NULL WHERE id = ?", [id]);
+    store.db.run("UPDATE runs SET resume_inputs = json_remove(resume_inputs, '$.testFiles')");
+    await expect(resume(was, id)).rejects.toThrow(/did not record the files of the test project/);
+    expect((await resume(undefined, id)).validity.caveats).toContain("resumed"); // bcdev has no list
     store.close();
   });
 });
@@ -10165,6 +10295,57 @@ describe("runSession — Task 10 workers=1 assertion + per-artifact clean-attest
     expect(m1?.verdict).toBe("error");
     expect(report.quarantined).toBeDefined();
   });
+
+  // R1423 (PR-877). Red: leave `quarantined` and the missing rows out of `narrowed`, or drop the `!safety.isUnsafe` on
+  // the late stop event (a signal beside the quarantine then says "every mutant was scored").
+  for (const signalled of [false, true]) {
+    test(`a quarantine that leaves mutants unmeasured reads narrowed and never 'after the main pass'${signalled ? ", with a stop signal beside it" : ""}`, async () => {
+      let activeMutant: string | null = null;
+      let stop: (() => void) | undefined;
+      const attested = attestingBackend({ observedAny: true, identityMismatch: false });
+      const backend = fakeBackend({
+        activate: async (id) => {
+          activeMutant = id;
+        },
+        run: async (ref, opts) => {
+          if (activeMutant !== "M0002" || opts.coverage === "procedure")
+            return attested.run(ref, opts);
+          return {
+            ref,
+            outcome: "deadline-exceeded",
+            durationMs: 1,
+            operation: "in-flight-unknown",
+          };
+        },
+      });
+      const report = await runSessionForTest(backend, {
+        quarantineDir: freshTmpDir(),
+        registerStopSignal: (s) => {
+          stop = s;
+          return () => {};
+        },
+        // After the stranded row: the loop ends on the quarantine, not on the stop.
+        emit: [
+          (e) => {
+            if (signalled && e.type === "mutant-scored" && e.mutant.mutantId === "M0002") stop?.();
+          },
+        ],
+      });
+      expect(stop).toBeDefined();
+      expect(report.quarantined).toBeDefined();
+      expect(report.mutants.map((m) => [m.mutantCode, m.verdict])).toEqual([
+        ["M0001", "survived"],
+        ["M0002", "error"],
+      ]);
+      expect(report.baselineGreen).toBe(true);
+      expect(report.validity.reliability).toBe("narrowed");
+      expect(report.validity.scoreDescribes).toContain(
+        "; quarantined before it finished; 7 of 9 planned mutant(s) are not in this report",
+      );
+      expect(report.timeBudget?.afterMainPass).toBeUndefined();
+      expect(renderConsole(report)).not.toContain("every mutant was scored");
+    });
+  }
 });
 
 // Coordinator review, Fix 2 (Important): the design §G attestation gate's in-memory correction
@@ -11883,6 +12064,28 @@ describe("runSession — Layer 5C-B1 Task 8: publish fence + op-gated release (d
               ...o.backend,
             },
           });
+
+        test("R1298: no test passes after the restart: refused, no row written, and the next resume carries the survivors", async () => {
+          const p = await priorRestart();
+          const broken = await restart(p, {
+            backend: {
+              run: async (ref) => ({
+                ref,
+                outcome: "fail",
+                durationMs: 1,
+                failureMessage: "no demo data (invented)",
+                workDate: DATE,
+              }),
+            },
+          });
+          expect(broken.outcome).toBeInstanceOf(ResumeNoGreenBaselineError);
+          expect((broken.outcome as Error).message).toContain("no demo data (invented)");
+          expect(rowsOf(broken.store, broken.runId)).toEqual([]);
+          const r = await restart(p);
+          expect(r.outcome).not.toBeInstanceOf(Error);
+          const survivors = p.rows.filter((x) => x.verdict === "survived").length;
+          expect(rowsOf(r.store, r.runId).filter((x) => x.carried === 1)).toHaveLength(survivors);
+        });
 
         test("survivors carry, the kill is re-run with its killer tried first, the caveat and the run flag are set", async () => {
           const p = await priorRestart();
@@ -15744,6 +15947,137 @@ describe("R507: a refused unfiltered extensions query on the lease path ends the
     // Non-vacuous: M0001 was scored before the loss.
     expect(rows.map((r) => r.code)).toContain("M0001");
     expect(rows.filter((r) => r.verdict !== "error")).toEqual([]);
+  });
+});
+
+// R1374 (PR-728): a lost lease and an unattested gate over the same batch. In every order the store and the report
+// give each row the same note, the one that came first in time; the lost batch's event is sent once.
+describe("runSession — R1374: one note per row in the store and the report, lost lease and unattested gate", () => {
+  const LOST = "lease-lost: this batch's artifact";
+  const UNATTESTED = "unattested artifact:";
+  const COVERAGE = {
+    granularity: "procedure" as const,
+    entries: [
+      { objectType: "Codeunit", objectId: 79000, procedure: "IsOverBudget" },
+      { objectType: "Codeunit", objectId: 79000, procedure: "IsUnderBudget" },
+      { objectType: "Codeunit", objectId: 79000, procedure: "IsEqualBudget" },
+    ],
+  };
+
+  /** Every row's stored note against the report's, by mutant code. */
+  function notes(store: ResultsStore, report: SessionReport) {
+    const stored = store.db
+      .query(
+        "SELECT mutant_code AS code, verdict, failure_note AS note FROM mutants ORDER BY mutant_code",
+      )
+      .all() as Array<{ code: string; verdict: string; note: string | null }>;
+    const reported = report.mutants
+      .map((m) => ({ code: m.mutantCode, verdict: String(m.verdict), note: m.failureNote ?? null }))
+      .sort((a, b) => a.code.localeCompare(b.code));
+    return { stored, reported };
+  }
+  const invalidations = (events: readonly RunEvent[]) =>
+    events.flatMap((e) => (e.type === "batch-invalidated" ? [e.reason] : []));
+
+  /**
+   * One batch on a lease; the baseline covers every mutant; every mutant's run passes. `attests` sets the per-mutant
+   * attestation (false: the gate fires at the batch's end). `loseAt` decides when the lease is lost: at M0002's run
+   * (before the gate), when the gate's event is seen (after it), or never.
+   */
+  async function session(attests: boolean, loseAt: "M0002" | "after-gate" | "never") {
+    const client = new FakeLeaseClient();
+    client.renewQueue = [{ renewed: false }];
+    const timers = new FakeTimers();
+    const { lease } = leaseCfg(client, { timers });
+    let active: string | null = null;
+    let fired = false;
+    const backend = leaseBackend({
+      activate: async (id) => {
+        active = id;
+      },
+      run: async (ref, opts) => {
+        if (opts.coverage === "procedure")
+          return { ref, outcome: "pass", durationMs: 1, coverage: COVERAGE };
+        if (loseAt === "M0002" && active === "M0002" && !fired) {
+          fired = true;
+          await timers.fire();
+        }
+        return {
+          ref,
+          outcome: "pass",
+          durationMs: 1,
+          attestation: { observedAny: attests, identityMismatch: false },
+        };
+      },
+    });
+    const store = new ResultsStore(":memory:");
+    const events: RunEvent[] = [];
+    let lossDone: Promise<void> | undefined;
+    const report = await runSessionForTest(backend, {
+      quarantineDir: freshTmpDir(),
+      lease,
+      store,
+      emit: [
+        (e) => {
+          events.push(e);
+          if (loseAt === "after-gate" && !fired && e.type === "batch-invalidated") {
+            fired = true;
+            lossDone = timers.fire();
+          }
+        },
+      ],
+    });
+    await lossDone;
+    const out = { ...notes(store, report), events: invalidations(events), fired };
+    store.close();
+    return out;
+  }
+
+  const every = (rows: ReadonlyArray<{ note: string | null }>, prefix: string) =>
+    rows.length > 0 && rows.every((r) => r.note?.startsWith(prefix) === true);
+
+  test("lost, then the gate: every row has the lost note in the store and the report; one lost event, first", async () => {
+    const r = await session(false, "M0002");
+    expect(r.fired).toBe(true);
+    expect(
+      r.events.map((x) =>
+        x.startsWith(LOST) ? "LOST" : x.startsWith(UNATTESTED) ? "UNATTESTED" : x,
+      ),
+    ).toEqual(["LOST", "UNATTESTED"]);
+    expect(r.stored.map((x) => x.code)).toContain("M0001"); // non-vacuous: scored before the loss
+    expect(r.stored.map((x) => x.code)).toContain("M0002"); // and one recorded after it (the gate's lost note)
+    expect(every(r.stored, LOST)).toBe(true);
+    expect(r.reported).toEqual(r.stored);
+  });
+
+  test("the gate, then lost: every row keeps the gate's note in the store and the report", async () => {
+    const r = await session(false, "after-gate");
+    expect(r.fired).toBe(true);
+    expect(
+      r.events.map((x) =>
+        x.startsWith(LOST) ? "LOST" : x.startsWith(UNATTESTED) ? "UNATTESTED" : x,
+      ),
+    ).toEqual(["UNATTESTED", "LOST"]);
+    expect(every(r.stored, UNATTESTED)).toBe(true);
+    expect(r.reported).toEqual(r.stored);
+  });
+
+  test("lost only: the lost note in both, and the lost event is sent once (not again at teardown)", async () => {
+    const r = await session(true, "M0002");
+    expect(r.fired).toBe(true);
+    expect(r.events.filter((x) => x.startsWith(LOST))).toHaveLength(1);
+    expect(r.events.filter((x) => x.startsWith(UNATTESTED))).toHaveLength(0);
+    expect(every(r.stored, LOST)).toBe(true);
+    expect(r.reported).toEqual(r.stored);
+  });
+
+  test("unattested only: the gate's note in both, no lost event", async () => {
+    const r = await session(false, "never");
+    expect(r.events.map((x) => (x.startsWith(UNATTESTED) ? "UNATTESTED" : x))).toEqual([
+      "UNATTESTED",
+    ]);
+    expect(every(r.stored, UNATTESTED)).toBe(true);
+    expect(r.reported).toEqual(r.stored);
   });
 });
 
@@ -21414,9 +21748,19 @@ describe("GH-24: per-mutant reach", () => {
   // codeunit; the table's trigger mutants take the fallback and survive.
   // R975: the line rule leaves a table whose object NO green test touched on FALLBACK 2, so this
   // stays reachable with complete line coverage; only the guard decides here.
+  // R1427: with an answer from EVERY baseline test such a table reads `no-coverage`, so BTest times out at baseline.
   test("R926: an all-green-attributed survivor is never called unreached", async () => {
-    const dirs = await makeProjectWithTriggerTable();
-    const backend = v3Backend(() => [4]);
+    const dirs = await makeProject(REACH_TESTS_AL);
+    await Bun.write(join(dirs.projectDir, "SandboxTable.Table.al"), TRIGGER_TABLE_AL);
+    const backend = v3Backend(
+      () => [4],
+      (mutant, ref) => (mutant === null && ref.method === "BTest" ? "timeout" : "pass"),
+    );
+    const run = backend.run.bind(backend);
+    backend.run = async (ref, opts) => {
+      const { coverage, ...v } = await run(ref, opts);
+      return v.outcome === "timeout" || coverage === undefined ? v : { ...v, coverage };
+    };
     const events: RunEvent[] = [];
     const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     try {

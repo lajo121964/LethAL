@@ -162,6 +162,8 @@ export interface FoldedReport {
   readonly baselineGreen: boolean;
   readonly batches: number;
   readonly outcomes: readonly SessionOutcome[];
+  /** R1423: `mutation-set-generated.deployedCount`: the mutants this session set out to give a row. */
+  readonly plannedMutants: number;
   readonly unsupportedTests: readonly string[];
   /**
    * The merged record of every site or file this run deliberately did not mutate — see
@@ -339,6 +341,8 @@ export interface FoldedReport {
       readonly afterSeq: number;
       readonly droppedSuspended?: number;
       readonly droppedSleepUnknown?: number;
+      /** R1365: `rowsInTierWindow`, set by the fold after its passes. */
+      readonly rowsInWindow: number;
     };
     readonly afterMainPass?: true;
   };
@@ -366,9 +370,23 @@ interface BatchInvalidation {
 // in emission order after full accumulation (rather than inline, mid-loop) is what makes this
 // correct regardless of whether a `batch-invalidated` event happens to arrive before or after the
 // mutant events it invalidates: see `foldEvents`'s doc comment for the order-independence note.
-/** What an invalidation or a degraded window leaves: a caused error (but `prune-unchecked`, spec r8), a known survivor. */
+/** What an invalidation or a degraded window leaves whole: a caused error (but `prune-unchecked`, spec r8), a known survivor. */
 const keepsOver = (o: SessionOutcome): boolean =>
   (o.cause !== undefined && o.cause !== "prune-unchecked") || o.verdict === "known-survivor";
+
+/**
+ * R1374/R1376 (PR-728): the note an invalidation or a degraded window gives an outcome it rewrites. The store leaves
+ * every `error` but a `prune-unchecked` one on its own note (`INVALIDATION_SKIPS_SQL`, used by `invalidateBatch` and
+ * `markDegradedWindow`), so a CAUSE-LESS error keeps its own note here too: a stranded skip (whose note `wasStranded`
+ * reads), a backend's own error text, and an earlier invalidation's rewrite (so the first invalidation's note wins).
+ * Only the note is kept: the outcome is still rebuilt as before, so no other field (time, runner, tests) moves.
+ */
+const noteAfter = (o: SessionOutcome, reason: string): { failureNote?: string } =>
+  o.verdict === "error" && o.cause === undefined
+    ? o.failureNote !== undefined
+      ? { failureNote: o.failureNote }
+      : {}
+    : { failureNote: reason };
 
 /**
  * PR-671 §9: a batch-end audit (a `prune-audit` after its mutant's `mutant-scored`) joins its outcome's `prune`, keyed
@@ -449,7 +467,7 @@ export function applyBatchInvalidations(
         mutant: o.mutant,
         verdict: "error",
         batchIndex: o.batchIndex,
-        failureNote: inv.reason,
+        ...noteAfter(o, inv.reason), // R1374/R1376: a cause-less error keeps its own note, as in the store
         // PR-671 §9: how the walk ran is a fact of the walk (R1289 item 6 counts an all-unattested batch's E0 walks).
         ...(o.prune !== undefined ? { prune: o.prune } : {}),
       };
@@ -463,6 +481,28 @@ export function applyBatchInvalidations(
 interface DegradedWindow {
   readonly afterSeq: number;
   readonly reason: string;
+}
+
+/**
+ * R1365: whether an outcome scored at `seq` (its `mutant-scored` event's) is inside a degraded window starting after
+ * `afterSeq`. The ONE membership rule: `applyDegradedWindows` rewrites by it, and `rowsInTierWindow` counts by it.
+ */
+export const inDegradedWindow = (seq: number | undefined, afterSeq: number): boolean =>
+  seq !== undefined && seq > afterSeq;
+
+/**
+ * R1365: the tier-slowdown banner's "N row(s) in the window": the outcomes inside the window that read `error`, by
+ * `inDegradedWindow`, whatever their note (a lost batch's, a cause-less error's own, or the window's). Counting by the
+ * note undercounted both. A known survivor in the window is not error and is not counted.
+ */
+export function rowsInTierWindow(
+  outcomes: readonly SessionOutcome[],
+  scoredSeq: WeakMap<SessionOutcome, number>,
+  afterSeq: number,
+): number {
+  return outcomes.filter(
+    (o) => o.verdict === "error" && inDegradedWindow(scoredSeq.get(o), afterSeq),
+  ).length;
 }
 
 /**
@@ -501,15 +541,18 @@ export function applyDegradedWindows(
     const o = outcomes[i];
     if (o === undefined) continue;
     const seq = scoredSeq.get(o);
-    if (seq === undefined || seq <= w.afterSeq) continue;
+    if (!inDegradedWindow(seq, w.afterSeq)) continue;
     if (keepsOver(o) || invalidated.has(o.batchIndex)) continue;
-    outcomes[i] = {
+    const next: SessionOutcome = {
       mutant: o.mutant,
       verdict: "error",
       batchIndex: o.batchIndex,
-      failureNote: w.reason,
+      ...noteAfter(o, w.reason), // R1376: a cause-less error keeps its own note, as in the store
       ...(o.prune !== undefined ? { prune: o.prune } : {}), // PR-671 §9: a fact of the walk
     };
+    // R1365: the replaced outcome keeps its seq, as `applyBatchInvalidations`' does, so `rowsInTierWindow` finds it.
+    if (seq !== undefined) scoredSeq.set(next, seq);
+    outcomes[i] = next;
   }
 }
 
@@ -572,6 +615,22 @@ function requireStoppedBudget(ms: number | undefined): number {
   return ms;
 }
 
+/**
+ * R1431: a rechecked row's `coveredByStart`, always a subset of its final `coveringTests`: the main pass decides for
+ * the tests it had, the nested row for the tests the recheck added. Empty: no field.
+ */
+function recheckedByStart(
+  prior: Pick<SessionOutcome, "coveringTests" | "coveredByStart">,
+  coveringTests: readonly string[],
+  nested: readonly string[] | undefined,
+): { coveredByStart?: readonly string[] } {
+  const byStart = coveringTests.filter((t) => {
+    const from = prior.coveringTests?.includes(t) === true ? prior.coveredByStart : nested;
+    return from?.includes(t) === true;
+  });
+  return byStart.length > 0 ? { coveredByStart: byStart } : {};
+}
+
 export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): FoldedReport {
   let sawMutationSetGenerated = false;
   let sawBaselineBatchFinished = false;
@@ -579,6 +638,7 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
   let sawSessionFinished = false;
 
   let totalFiles = 0;
+  let plannedMutants = 0;
   let notInstrumentedFiles: readonly NotInstrumentedFile[] = [];
   let refusedFiles: readonly RefusedExcludedFile[] = [];
   let hangRefusedFiles: readonly HangRefusedFile[] = [];
@@ -764,6 +824,7 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
     switch (e.type) {
       case "mutation-set-generated":
         sawMutationSetGenerated = true;
+        plannedMutants = e.deployedCount;
         totalFiles = e.totalFiles;
         notInstrumentedFiles = e.notInstrumentedFiles;
         refusedFiles = e.refusedFiles ?? [];
@@ -1043,6 +1104,7 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
           ...(e.coverageAttribution !== undefined
             ? { coverageAttribution: e.coverageAttribution }
             : {}),
+          ...(e.coveredByStart !== undefined ? { coveredByStart: e.coveredByStart } : {}),
           ...(e.guardObserved !== undefined ? { guardObserved: e.guardObserved } : {}),
           ...(e.guardReached !== undefined ? { guardReached: e.guardReached } : {}),
           ...(e.reachedBy !== undefined ? { reachedBy: e.reachedBy } : {}),
@@ -1093,6 +1155,7 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
           ...(e.coverageAttribution !== undefined
             ? { coverageAttribution: e.coverageAttribution }
             : {}),
+          ...(e.coveredByStart !== undefined ? { coveredByStart: e.coveredByStart } : {}),
           ...(e.killingTest !== undefined ? { killingTest: e.killingTest } : {}),
           ...(e.failureNote !== undefined ? { failureNote: e.failureNote } : {}),
           ...(e.killingTestFailure !== undefined
@@ -1201,6 +1264,7 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
           reproducedFailure: _reproducedFailure,
           stopEvidence: _stopEvidence,
           killingTestRef: _killingTestRef,
+          coveredByStart: _coveredByStart,
           ...rest
         } = prior;
         outcomes[at] = {
@@ -1208,6 +1272,7 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
           verdict: "killed",
           durationMs: (prior.durationMs ?? 0) + e.durationMs,
           coveringTests: r.coveringTests,
+          ...recheckedByStart(prior, r.coveringTests, r.coveredByStart),
           killingTest: r.killingTest,
           killReproduced: true as const,
           ...(r.killingTestFailure !== undefined
@@ -1246,13 +1311,18 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
           reproducedFailure: _reproducedFailure,
           stopEvidence: _stopEvidence,
           killingTestRef: _killingTestRef,
+          coveredByStart: _coveredByStart,
           ...rest
         } = prior;
+        const coveringTests = [
+          ...new Set([...(prior.coveringTests ?? []), ...e.coveringTests]),
+        ].sort();
         outcomes[at] = {
           ...rest,
           verdict: "killed",
           durationMs: (prior.durationMs ?? 0) + e.durationMs,
-          coveringTests: [...new Set([...(prior.coveringTests ?? []), ...e.coveringTests])].sort(),
+          coveringTests,
+          ...recheckedByStart(prior, coveringTests, e.coveredByStart),
           killingTest: e.killingTest,
           killReproduced: true as const,
           ...(e.killingTestFailure !== undefined
@@ -1382,6 +1452,23 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
   applyPruneUnchecked(outcomes, prunedSurvivors, pruneUnchecked, scoredSeq); // first: the two below override it (spec r8)
   applyBatchInvalidations(outcomes, invalidations, scoredSeq);
   applyDegradedWindows(outcomes, scoredSeq, degradedWindows, invalidations); // R1358: the lost batch wins
+  // R1365: counted here, by the window's own rule, while every outcome still maps to its seq.
+  const tierSlow = timeBudget?.stoppedByTierSlowdown;
+  const timeBudgetOut = (() => {
+    if (timeBudget === undefined) return undefined;
+    const { stoppedByTierSlowdown: _event, ...rest } = timeBudget;
+    return {
+      ...rest,
+      ...(tierSlow !== undefined
+        ? {
+            stoppedByTierSlowdown: {
+              ...tierSlow,
+              rowsInWindow: rowsInTierWindow(outcomes, scoredSeq, tierSlow.afterSeq),
+            },
+          }
+        : {}),
+    };
+  })();
 
   // The final sort — `orchestrator.ts` used to sort its in-memory `outcomes[]` before handing it to
   // `buildReport`; that array is gone, so this is where determinism now lives. Events arrive in
@@ -1415,6 +1502,7 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
     baselineGreen,
     batches: deployPhaseEntries,
     outcomes,
+    plannedMutants,
     unsupportedTests: [...unsupportedTests].sort(),
     excludedSites: buildExcludedSites({
       skipped: notInstrumentedFiles,
@@ -1561,7 +1649,7 @@ export function foldEvents(statics: FoldStatics, events: readonly RunEvent[]): F
       .map((m) => mutantRef(m.batchIndex, m.mutantCode)),
     artifacts: [...artifactsByBatch.values()].sort((a, b) => a.batchIndex - b.batchIndex),
     ...(quarantinedReason !== undefined ? { quarantined: { reason: quarantinedReason } } : {}),
-    ...(timeBudget !== undefined ? { timeBudget } : {}),
+    ...(timeBudgetOut !== undefined ? { timeBudget: timeBudgetOut } : {}),
     ...(tierSlowdownWouldStop !== undefined ? { tierSlowdownWouldStop } : {}),
     ...(permissionCanary !== undefined ? { permissionCanary } : {}),
     ...(isolationRows !== undefined

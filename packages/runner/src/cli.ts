@@ -1,5 +1,15 @@
 #!/usr/bin/env bun
-import { closeSync, existsSync, openSync, readFileSync, statSync, writeSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  truncateSync,
+  writeSync,
+} from "node:fs";
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -33,6 +43,7 @@ import type { ServerSpawnFn } from "./al-runner-server";
 import {
   AlRunnerV3Backend,
   AlRunnerV3ServeFallbackWarmupError,
+  EMBEDDED_SIDECAR_RUNS,
   firstLine,
   resolveDotnetSidecar,
 } from "./al-runner-v3-backend";
@@ -51,7 +62,8 @@ import {
   describeV3Environment,
   readLaunchEnvironment,
 } from "./al-runner-v3-environment";
-import { checkGated, resolveV3Binary, v3InstallHint } from "./al-runner-v3-pin";
+import { V3_PIN_FROM_ENV, checkGated, resolveV3Binary, v3InstallHint } from "./al-runner-v3-pin";
+import { type V3MeasureFacts, v3MeasurePinProblem } from "./al-runner-v3-pins";
 import { v3ChildEnv } from "./al-runner-v3-seed";
 import { readSystemRuntime } from "./app-package";
 import { compareAppVersions, nextAbove } from "./app-version";
@@ -209,7 +221,12 @@ import {
   testProjectNestedProblem,
 } from "./verify";
 import { setPackageCacheDirs, walkFiles, walkFilesSync } from "./walk";
-import { type RecheckRunner, recheckSiteKey, scaledRecheckBudget } from "./withheld-recheck";
+import {
+  type RecheckRunner,
+  inputsIdentityOf,
+  recheckSiteKey,
+  scaledRecheckBudget,
+} from "./withheld-recheck";
 
 /**
  * `cli.ts` is argument marshaling only — everything that decides pass/fail
@@ -477,17 +494,21 @@ export const DRY_RUN_REFUSED = [
   "request-ceiling-ms",
   "no-group-runs",
   "retry-stranded",
+  "accept-baseline-drift",
   "stop-hung-sessions",
   "no-kill-ledger",
   // PR-479: a dry run builds no backend, so the experimental gate has nothing to open.
   "experimental-client-mode",
   "tier-slowdown-stop",
   "fresh-probe",
+  // PR-739: a dry run runs no al-runner build, so there is nothing to measure.
+  "al-runner-measure",
   "isolate-tests",
   "fail-on-survivors",
   "confirm-from",
   "confirm-sample",
   "confirm-seed",
+  "confirm-noted",
   "hybrid-from",
   "hybrid-audit",
   "hybrid-seed",
@@ -701,6 +722,8 @@ export interface RunCliConfig {
   readonly tierSlowdownStop?: true;
   /** R762: `--fresh-probe`, al-runner-v3 only: run the contract probe instead of replaying a cached pass. */
   readonly freshProbe?: boolean;
+  /** PR-739 (R1354): `--al-runner-measure <facts>`, al-runner-v3 only: measure any build; see `parseAlRunnerMeasure`. */
+  readonly alRunnerMeasure?: V3MeasureFacts;
   /**
    * R866: `--workers <n>` given with `--isolate-tests`: how many baseline processes run at a time.
    * Kept apart from `workers`, whose default of 1 cannot tell "not given" from `--workers 1`.
@@ -711,7 +734,8 @@ export interface RunCliConfig {
   /** PR-77: `--fail-on-survivors`: exit `SURVIVORS_ON_CHANGED_LINES_EXIT_CODE` when a counted survivor sits on the changed lines. Needs a line filter. */
   readonly failOnSurvivors?: true;
   /**
-   * PR-171 (R1122): `--confirm-from <v3 report.json> [--confirm-sample <n>] [--confirm-seed <s>]`.
+   * PR-171 (R1122): `--confirm-from <v3 report.json> [--confirm-sample <n>] [--confirm-seed <s>]
+   * [--confirm-noted <all|only-alone>]` (PR-858; `all` leaves no key).
    * Deploy only the mutants that report selects. Absent means an ordinary run. See `SessionConfig.confirm`.
    */
   readonly hybrid?: {
@@ -724,6 +748,7 @@ export interface RunCliConfig {
     readonly path: string;
     readonly sample?: number;
     readonly seed?: string;
+    readonly noted?: "only-alone";
   };
   /**
    * R47: `--resume` (most recent unfinished run) or `--resume-run <id>` (a named one). Absent means
@@ -736,6 +761,8 @@ export interface RunCliConfig {
    * time and blocks every mutant behind it.
    */
   readonly retryStranded?: boolean;
+  /** R1298: `--accept-baseline-drift`, only with a resume flag. See `SessionConfig.acceptBaselineDrift`. */
+  readonly acceptBaselineDrift?: boolean;
   /**
    * R48: `--allow-large-run` opts out of the pre-flight size refusal — see
    * `LARGE_RUN_MUTANT_THRESHOLD`.
@@ -1191,7 +1218,8 @@ EXPORT — R178. Projects a finished report into a format a CI system can DISPLA
                              interchange JSON (the Stryker dashboard and other renderers read it).
                              'mutation-elements-html' writes one HTML page holding that JSON; the
                              page loads the Stryker elements bundle from jsDelivr (pinned,
-                             integrity-checked), so it needs network access when opened. Azure
+                             integrity-checked), so it needs network access when opened. A run that
+                             did not measure the whole project says so in a box at the top. Azure
                              DevOps' PublishMutationReport reads an HTML report; whether its tab
                              renders this page is not measured. No default on purpose — one would
                              make the next format a silent behaviour change
@@ -1272,9 +1300,11 @@ RUN — scope. These bound cost. --tests-only can change a verdict; the others c
   --ci-session-kind <kind>   client | headless: the session kind your CI runs tests in. OVERRIDES the
                              config's "ciSessionKind" (flag, then config, then unset); needed when a
                              test can change with the session kind (PR-307)
-  --skip-known-survivors    skip mutants a prior finished run recorded as survivors
+  --skip-known-survivors    skip mutants the latest finished run recorded as survivors
   --confirm-from <v3.json>   deploy only the mutants an al-runner-v3 report selects: its survivors
-                             noted '[v3-refused-test-nearby]', its no-coverage rows noted by R609,
+                             noted '[v3-refused-test-nearby]', '[v3-only-alone-tests]' or
+                             '[v3-refused-reader-before-covering]', its no-coverage rows noted by R609,
+                             one mutant per table noted '[v3-no-test-in-table]' (at most 12, R1427),
                              and a seeded sample of its unnoted survivors (R1122). Join the result
                              with 'lethal confirm-merge'. Refused by name beside --resume,
                              --skip-known-survivors, --exclude-test, a different scope or source,
@@ -1282,6 +1312,9 @@ RUN — scope. These bound cost. --tests-only can change a verdict; the others c
   --confirm-sample <n>       how many unnoted survivors to add (default 30; 0 turns it off). Needs
                              --confirm-from
   --confirm-seed <text>      the sample's seed (default: the sha256 of the report). Needs --confirm-from
+  --confirm-noted <which>    which noted mutants to send: 'all' (default), or 'only-alone': only the
+                             survivors noted '[v3-only-alone-tests]', and no no-coverage row. The sample
+                             does not change. Needs --confirm-from
   --hybrid-from <v3.json>    EXPERIMENTAL, non-authoritative (R1279): keep an al-runner-v3 report's verdict
                              where the hybrid gate trusts it and run only the rest on BC. Needs
                              --hybrid-audit. Refuses any al-runner configuration not on the proven list
@@ -1338,6 +1371,13 @@ RUN — cost and recovery
                              cached pass for the same build, packages and alc (R762). Same as
                              LETHAL_V3_FRESH_PROBE=1. A failed or forced probe is never cached
                              (env LETHAL_V3_SPECULATE_BASELINE=1: run the baseline while alc proves the batch, R790; off by default)
+  --al-runner-measure <facts>
+                             al-runner-v3 only: MEASURE the build alRunnerV3.path names, gated or
+                             not (R1354, PR-739). <facts> is required: none (no pin) or pin:<id> (a
+                             live hand pin's readings). Never authoritative: the report carries
+                             the al-runner-v3-measure-mode caveat, and no gate, baseline, freeze,
+                             hybrid or resume of a normal run accepts it. Compare two builds only
+                             under the same <facts>. Refused with LETHAL_V3_PIN_FROM set
   --isolate-tests            al-runner-v3 only, off by default: run every test alone, so nothing
                              an earlier test of its codeunit left reaches it. Slower: one process
                              per test at the baseline, four at a time, or --workers <n> at a time,
@@ -1350,6 +1390,10 @@ RUN — cost and recovery
   --resume-run <id>          resume a specific run id
   --retry-stranded           on resume, retry mutants that left the server stuck (skipped by default:
                              a mutant that never terminates blocks every mutant behind it)
+  --accept-baseline-drift    on resume, go on when a baseline test that was green in an earlier run
+                             is red now and verdicts depend on it. Refused by default: the report
+                             would mix two baselines. With it, the report lists the mutants it can
+                             name. It does not cover a batch with no green test (R1298)
   --stop-hung-sessions       let LethAL END THE BC SESSION running a mutant that exceeds its
                              budget, so a never-terminating mutant scores timeout-killed instead
                              of quarantining the run. OFF by default: it stops a session on your
@@ -1510,7 +1554,9 @@ CONFIRM-MERGE — join an al-runner-v3 report to the BC run made from it (R1122)
   Writes a 'lethal-confirmation' JSON (not a report): every v3 mutant with its v3 verdict, its
   BC verdict when BC measured it, a final verdict and who measured it. A BC error is not a
   measurement and keeps v3's verdict. BC kills on the Linux RDLC stub (R1121) stay kills and are
-  counted apart. It refuses by name when the two reports do not belong together. A kill by an
+  counted apart. A noted mutant BC did not settle carries the reason in 'notSettled', and one the
+  run was told to leave out has the group 'noted-left-out'; the console counts both.
+  It refuses by name when the two reports do not belong together. A kill by an
   unnoted survivor in the sample prints 'unnoted-disagreement': run the whole scope on BC then.
 
 CAMPAIGN — the measurement gates, with 'committed before the run' machine-checked
@@ -1683,6 +1729,8 @@ export const RUN_FLAGS = {
   "resume-run": { type: "string" },
   // R53: see `RunCliConfig.retryStranded`.
   "retry-stranded": { type: "boolean", default: false },
+  // R1298: see `RunCliConfig.acceptBaselineDrift`.
+  "accept-baseline-drift": { type: "boolean", default: false },
   // R53: see `RunCliConfig.stopHungSessions`.
   "stop-hung-sessions": { type: "boolean", default: false },
   // PR-472: see `RunCliConfig.killLedger`.
@@ -1695,6 +1743,8 @@ export const RUN_FLAGS = {
   "allow-large-run": { type: "boolean", default: false },
   // R762: see `RunCliConfig.freshProbe`.
   "fresh-probe": { type: "boolean", default: false },
+  // PR-739: see `RunCliConfig.alRunnerMeasure`.
+  "al-runner-measure": { type: "string" },
   // R857: see `RunCliConfig.isolateTests`.
   "isolate-tests": { type: "boolean", default: false },
   // Task 6 (event-stream refactor): see `RunCliConfig.progressOutPath`.
@@ -1738,6 +1788,7 @@ export const RUN_FLAGS = {
   "confirm-from": { type: "string" },
   "confirm-sample": { type: "string" },
   "confirm-seed": { type: "string" },
+  "confirm-noted": { type: "string" },
   // PR-556 (R1279): see `RunCliConfig.hybrid`. Owned by `run` alone in FLAG_OWNERS.
   "hybrid-from": { type: "string" },
   "hybrid-audit": { type: "string" },
@@ -1772,6 +1823,7 @@ const RUN_ONLY_FLAGS = [
   "resume",
   "resume-run",
   "retry-stranded",
+  "accept-baseline-drift",
   "stop-hung-sessions",
   "no-kill-ledger",
   "experimental-client-mode",
@@ -1780,12 +1832,14 @@ const RUN_ONLY_FLAGS = [
   "ci-session-kind",
   "allow-large-run",
   "fresh-probe",
+  "al-runner-measure",
   "isolate-tests",
   "progress-out",
   "fail-on-survivors",
   "confirm-from",
   "confirm-sample",
   "confirm-seed",
+  "confirm-noted",
   "hybrid-from",
   "hybrid-audit",
   "hybrid-seed",
@@ -2609,6 +2663,16 @@ export function parseCliConfig(argv: readonly string[]): CliConfig {
     : resumeRunId !== undefined
       ? { resume: resumeRunId }
       : {};
+  // (A dry run refuses the flag by its own name, below.)
+  if (
+    values["accept-baseline-drift"] === true &&
+    resume.resume === undefined &&
+    values["dry-run"] !== true
+  ) {
+    throw new Error(
+      "--accept-baseline-drift needs --resume or --resume-run <id>: only a resumed run carries verdicts that can rest on an earlier baseline (R1298)",
+    );
+  }
 
   // R3: `--selector-id`/`--control-id`/`--table-id` override the three injected object ids
   // (DEFAULT_SELECTOR_IDS) independently — see `resolveSelectorIds`'s doc comment for why three
@@ -2747,6 +2811,10 @@ export function parseCliConfig(argv: readonly string[]): CliConfig {
       `--allow-expiring-env applies to the bcdev backend's environment tool; ${backendArg} has no environment`,
     );
   }
+  const alRunnerMeasure =
+    values["al-runner-measure"] === undefined
+      ? undefined
+      : parseAlRunnerMeasure(values["al-runner-measure"], backendArg, process.env);
   // R857: BC's own paths differ from a lone test too, so the flag would promise what it cannot do.
   if (values["isolate-tests"] === true && backendArg !== "al-runner-v3") {
     throw new Error(
@@ -2769,7 +2837,7 @@ export function parseCliConfig(argv: readonly string[]): CliConfig {
     throw new Error("--confirm-from needs the path of an al-runner-v3 report (a run's --out file)");
   }
   if (confirmFrom === undefined) {
-    for (const f of ["confirm-sample", "confirm-seed"] as const) {
+    for (const f of ["confirm-sample", "confirm-seed", "confirm-noted"] as const) {
       if (values[f] !== undefined) throw new Error(`--${f} needs --confirm-from`);
     }
   }
@@ -2783,6 +2851,12 @@ export function parseCliConfig(argv: readonly string[]): CliConfig {
   const confirmSample = confirmSampleRaw === undefined ? undefined : Number(confirmSampleRaw);
   if (values["confirm-seed"] === "") throw new Error("--confirm-seed must not be empty");
   const confirmSeed = values["confirm-seed"];
+  const confirmNoted = values["confirm-noted"];
+  if (confirmNoted !== undefined && confirmNoted !== "all" && confirmNoted !== "only-alone") {
+    throw new Error(
+      `--confirm-noted must be 'all' or 'only-alone'; got ${JSON.stringify(confirmNoted)}`,
+    );
+  }
   // The confirm run is the BC run: v3 is what its report came from, never what confirms it.
   if (confirmFrom !== undefined && !isBcdev(backendArg))
     throw new ConfirmBackendNotBcdevError(backendArg);
@@ -2858,6 +2932,7 @@ export function parseCliConfig(argv: readonly string[]): CliConfig {
     ...resume,
     ...(values["allow-large-run"] === true ? { allowLargeRun: true } : {}),
     ...(values["retry-stranded"] === true ? { retryStranded: true } : {}),
+    ...(values["accept-baseline-drift"] === true ? { acceptBaselineDrift: true } : {}),
     ...(values["stop-hung-sessions"] === true ? { stopHungSessions: true } : {}),
     ...(values["no-kill-ledger"] === true ? { killLedger: false as const } : {}),
     ...(values["experimental-client-mode"] === true
@@ -2867,6 +2942,7 @@ export function parseCliConfig(argv: readonly string[]): CliConfig {
     ...(values["keep-company-tests"] === true ? { keepCompanyTests: true } : {}),
     ...(ciSessionKindFlag !== undefined ? { ciSessionKind: ciSessionKindFlag } : {}),
     ...(values["fresh-probe"] === true ? { freshProbe: true } : {}),
+    ...(alRunnerMeasure !== undefined ? { alRunnerMeasure } : {}),
     ...(values["isolate-tests"] === true ? { isolateTests: true } : {}),
     ...(values["fail-on-survivors"] === true ? { failOnSurvivors: true as const } : {}),
     ...(hybridFrom !== undefined && hybridAuditRaw !== undefined
@@ -2884,6 +2960,7 @@ export function parseCliConfig(argv: readonly string[]): CliConfig {
             path: confirmFrom,
             ...(confirmSample !== undefined ? { sample: confirmSample } : {}),
             ...(confirmSeed !== undefined ? { seed: confirmSeed } : {}),
+            ...(confirmNoted === "only-alone" ? { noted: confirmNoted } : {}),
           },
         }
       : {}),
@@ -3822,6 +3899,10 @@ export function v3NestedMethodRunner(
           return scale.seconds;
         },
       });
+      // PR-887 (R1432): a late error ends the nested session as a quarantined REPORT. Its kills would go into the main
+      // report, which is not quarantined, so here it is the failed recheck it was before.
+      if (report.quarantined !== undefined)
+        throw new Error(`the nested session ended quarantined: ${report.quarantined.reason}`);
       const ctx = report.validity.executionContexts.find((c) => c.binarySha256 !== undefined);
       // PR-596 (R1299): the nested session stopped because its BUDGET ran out. The same `timeBudget` block also carries
       // a signal's, the memory guard's, the daemon-churn guard's and the tier-slowdown monitor's stops (review M1):
@@ -3863,6 +3944,7 @@ export function v3NestedMethodRunner(
           ...(report.dependencySourceSha256 !== undefined
             ? { dependencySourceSha256: report.dependencySourceSha256 }
             : {}),
+          ...inputsIdentityOf(backend), // R1435
         },
       };
     } finally {
@@ -4035,6 +4117,37 @@ export async function resolveEnvToolSession(
 }
 
 /**
+ * PR-739 (R1354, spec §3.1): `--al-runner-measure <facts>`. `<facts>` is `none` or `pin:<id>` (a live
+ * hand pin), with no default. `gate` is the update gate's own leg K mode and is never accepted here.
+ * Refused off al-runner-v3, and with `LETHAL_V3_PIN_FROM` set (review M5: it would pick a pin the
+ * report does not name).
+ */
+export function parseAlRunnerMeasure(
+  raw: string,
+  backendArg: string,
+  env: Readonly<Record<string, string | undefined>>,
+): V3MeasureFacts {
+  if (backendArg !== "al-runner-v3")
+    throw new Error(
+      `--al-runner-measure applies to al-runner-v3 only; ${backendArg} runs no al-runner build (PR-739)`,
+    );
+  const from = env[V3_PIN_FROM_ENV];
+  if (from !== undefined && from !== "")
+    throw new Error(
+      `--al-runner-measure refuses ${V3_PIN_FROM_ENV} (set to "${from}"): measure mode reads only the pin its facts value names. Unset it, or pass --al-runner-measure pin:${from} (PR-739)`,
+    );
+  if (raw === "none") return "none";
+  if (raw.startsWith("pin:") && raw.length > "pin:".length) {
+    const problem = v3MeasurePinProblem(raw.slice("pin:".length));
+    if (problem !== undefined) throw new Error(problem);
+    return raw as `pin:${string}`;
+  }
+  throw new Error(
+    `--al-runner-measure takes none or pin:<hand pin id>; got "${raw}"${raw === "gate" ? " (gate is the update gate's own mode, never a user's)" : ""} (PR-739)`,
+  );
+}
+
+/**
  * C02-06: what `buildBackend`, `leaseSessionFor` and `resourceIdentityFor` read of the parsed
  * command. `lethal verify` has no `RunCliConfig`; it passes these four instead of faking one.
  */
@@ -4045,7 +4158,12 @@ export type BackendInputs = Pick<
   Partial<
     Pick<
       RunCliConfig,
-      "freshProbe" | "isolateTests" | "baselineProcesses" | "experimentalClientMode"
+      | "freshProbe"
+      | "isolateTests"
+      | "baselineProcesses"
+      | "experimentalClientMode"
+      // PR-739 (review m2): in `parsed`, so the R786 fallback rebuild keeps the mode.
+      | "alRunnerMeasure"
     >
   > &
   // R505: the run's own output files, which the source-drift watch must not count.
@@ -4293,6 +4411,7 @@ async function buildAlRunnerV3Backend(
       sourceProjectDir: parsed.projectDir,
       ...(deps.candidate === true || c.allowUngated ? { candidate: true } : {}),
       ...(c.extraArgs.length > 0 ? { extraArgs: c.extraArgs } : {}),
+      ...(parsed.alRunnerMeasure !== undefined ? { measure: parsed.alRunnerMeasure } : {}),
       ...(deps.serveFallbackWarmup !== undefined
         ? { serveFallbackWarmup: deps.serveFallbackWarmup }
         : {}),
@@ -4305,6 +4424,7 @@ async function buildAlRunnerV3Backend(
       daemonBaseline: c.transport === "serve-entries", // R948: the baseline through one daemon
       environmentChoice, // R938
       ...(license !== undefined ? { license } : {}), // R956
+      ownFiles: runOutputPaths(parsed), // R1435
       isolation: c.isolation, // R890, R896
       ...(c.dotnetSidecar !== undefined ? { dotnetSidecar: c.dotnetSidecar } : {}), // R886
       ...(deps.preprocessorSymbols.length > 0
@@ -5088,6 +5208,13 @@ async function tierHasQuarantineRecord(
   }
 }
 
+/** R1425: "kept" is said only of a folder that is there. This run never deletes one it keeps, so a missing one names the cause. */
+function keptScratchLine(dir: string, why: string): string {
+  return existsSync(dir)
+    ? `[lethal] kept scratch folder ${dir} (${why})`
+    : `[lethal] the scratch folder ${dir} is GONE: something outside this run deleted it`;
+}
+
 /**
  * R358: removes a session's temp scratch directory. Best-effort, like the other cleanups at the
  * end of a session: a failure (on Windows, usually a file a child process still holds open) is
@@ -5296,9 +5423,7 @@ export async function runFromCliWithAccept(
   try {
     report = await runInScratch();
   } catch (err) {
-    console.warn(
-      `[lethal] kept scratch folder ${scratchRoot} (the run failed; its files name the cause)`,
-    );
+    console.warn(keptScratchLine(scratchRoot, "the run failed; its files name the cause"));
     throw err;
   }
   const quarantined =
@@ -5311,7 +5436,7 @@ export async function runFromCliWithAccept(
         "the scratch folder is kept",
       )));
   if (quarantined) {
-    console.warn(`[lethal] kept scratch folder ${scratchRoot} (the run is quarantined)`);
+    console.warn(keptScratchLine(scratchRoot, "the run is quarantined"));
   } else {
     await removeScratchQuietly(scratchRoot);
   }
@@ -5393,6 +5518,9 @@ export async function runFromCliWithAccept(
         // PR-100: the latest attempt's TIMING fold (a dropped attempt's is replaced), and the first throw from it.
         let runTimingFold: ReturnType<typeof createTimingFold> | undefined;
         let timingFoldError: unknown;
+        // R1435: read before the first attempt, whose file a second attempt would take for the user's.
+        const hadProgressFile =
+          parsed.progressOutPath !== undefined && existsSync(parsed.progressOutPath);
         const attempt = async (serveFallbackWarmup: string | undefined): Promise<SessionReport> => {
           let backend: ExecutionBackend | undefined;
           let store: ResultsStore | undefined;
@@ -5400,6 +5528,7 @@ export async function runFromCliWithAccept(
           // written to the OS. Closed in the `finally` below, best-effort, same posture as `store`/
           // `backend`.
           let progressOutFd: number | undefined;
+          let hasRunRow = false; // R1435: set by `stream-started`, the first event after the run row
           // Issue #22: the highest version an instrumented build was published under this run.
           let highestPublished: string | undefined;
           // Task 7 review, wave 2 (Important — the restructure itself introduced this): `report` MUST be
@@ -5475,6 +5604,9 @@ export async function runFromCliWithAccept(
               progressOutFd = openSync(parsed.progressOutPath, "w");
               const fd = progressOutFd;
               const opened = performance.now(); // PR-121: each line's `atMs`
+              emitSubscribers.push((e) => {
+                if (e.type === "stream-started") hasRunRow = true;
+              });
               emitSubscribers.push(
                 createNdjsonSink(
                   (chunk) => writeSync(fd, chunk),
@@ -5556,21 +5688,12 @@ export async function runFromCliWithAccept(
                   }
                 : {}),
               ...(parsed.confirm !== undefined && confirmInput !== undefined
-                ? {
-                    confirm: {
-                      inputPath: parsed.confirm.path,
-                      input: confirmInput.value,
-                      inputSha256: confirmInput.sha256,
-                      ...(parsed.confirm.sample !== undefined
-                        ? { sample: parsed.confirm.sample }
-                        : {}),
-                      ...(parsed.confirm.seed !== undefined ? { seed: parsed.confirm.seed } : {}),
-                    },
-                  }
+                ? { confirm: confirmSessionOf(parsed.confirm, confirmInput) }
                 : {}),
               ...(parsed.killLedger === false ? { killLedger: false as const } : {}),
               ...(parsed.tierSlowdownStop === true ? { tierSlowdownStop: true as const } : {}),
               ...(parsed.retryStranded === true ? { retryStranded: true } : {}),
+              ...(parsed.acceptBaselineDrift === true ? { acceptBaselineDrift: true } : {}),
               ...(parsed.stopHungSessions === true ? { stopHungSessions: true } : {}),
               ...(equivalenceMarks !== undefined ? { equivalenceMarks } : {}),
               // R565: bcdev and envtool read dependency reports from the package cache alc compiles
@@ -5660,9 +5783,26 @@ export async function runFromCliWithAccept(
             if (progressOutFd !== undefined) {
               try {
                 closeSync(progressOutFd);
+                // R1435: an al-runner v3 resume that ended before its run row. No run knows the file as its own, so inside
+                // the test project it would make the next resume refuse. It was absent or empty before (R1253): put that
+                // back. The other backends compare no such files, so there the early events stay.
+                const path = parsed.progressOutPath;
+                if (
+                  parsed.resume !== undefined &&
+                  parsed.backendKind === "al-runner-v3" &&
+                  !hasRunRow &&
+                  path !== undefined &&
+                  lstatSync(path).isFile() // never a device, a pipe or a link (`/dev/stderr` can be one to a log)
+                ) {
+                  if (hadProgressFile) truncateSync(path);
+                  else rmSync(path);
+                  process.stderr.write(
+                    `[lethal] the resume ended before its run was recorded, so its --progress-out file was ${hadProgressFile ? "emptied" : "removed"}: ${path}\n`,
+                  );
+                }
               } catch (err) {
                 console.warn(
-                  `[lethal] closing --progress-out file failed during cleanup (best-effort; the session's report/exit code is unaffected): ${err instanceof Error ? err.message : String(err)}`,
+                  `[lethal] closing the --progress-out file, or putting it back after a refused resume, failed during cleanup (best-effort; the session's report/exit code is unaffected): ${err instanceof Error ? err.message : String(err)}`,
                 );
               }
             }
@@ -6317,8 +6457,8 @@ export async function buildDoctorDeps(
               const gated = await checkGated(c.path, version);
               await assertBcVersionMatchesPackages(c.packagesDir, c.bcVersion);
               if (c.alcPath !== undefined) assertAlcRunnable(c.alcPath, opts.alcRunnable);
-              // R886: a named sidecar that is missing is a fault (resolve throws); a pinned one
-              // that is missing or changed, or none at all, is a warning in the details.
+              // R886, R1351: a named sidecar that is missing, or a pinned one that changed, is a fault
+              // (resolve throws); a pinned one that is missing, or none at all, is a warning in the details.
               const sc = await resolveDotnetSidecar(c.dotnetSidecar, c.path, gated);
               // R998: a named sidecar that is not the build's own comes back with both a path and a warning; show both.
               const scText =
@@ -6327,8 +6467,8 @@ export async function buildDoctorDeps(
                   : sc.warning !== undefined
                     ? `; WARNING: ${sc.warning}`
                     : c.dotnetSidecar === false
-                      ? "; .NET sidecar off"
-                      : "; WARNING: no .NET sidecar (tests that reach a .NET type are refused)";
+                      ? "; no .NET sidecar passed (al-runner picks its own for a .NET call, R1351)"
+                      : `; WARNING: no .NET sidecar; ${EMBEDDED_SIDECAR_RUNS}`;
               return {
                 ok: true,
                 details: `${version}; ${gated.source === "manifest" ? "listed in the gate manifest, gated" : "gated"} at LethAL ${gated.lethalCommit}; bcVersion ${c.bcVersion}; transport ${c.transportSource === "explicit" ? c.transport : "default (serve-entries where proven, else one-shot; R761)"}${scText}`,
@@ -7134,6 +7274,16 @@ export async function doctorFromCli(
  * `MalformedReportError`'s own message. There is no "explained what it could" path, deliberately —
  * see `assertExplainableReport`.
  */
+/** PR-858: the parsed `--confirm-*` options and the file they name, as the session takes them. A spread, so a new option
+ *  cannot be parsed and then forgotten. */
+export function confirmSessionOf(
+  parsed: NonNullable<RunCliConfig["confirm"]>,
+  file: { readonly value: unknown; readonly sha256: string },
+): NonNullable<SessionConfig["confirm"]> {
+  const { path, ...options } = parsed;
+  return { ...options, inputPath: path, input: file.value, inputSha256: file.sha256 };
+}
+
 /** PR-171: read one report file for `confirm-merge`; its bytes' sha256 is the join the merge checks. */
 async function readConfirmFile(path: string): Promise<{ value: unknown; sha256: string }> {
   const bytes = await readFile(path);

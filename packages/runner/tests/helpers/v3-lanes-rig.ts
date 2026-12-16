@@ -68,6 +68,8 @@ export interface FakeRow {
   status: "pass" | "fail" | "error";
   message?: string;
   notRun?: boolean;
+  /** PR-739: the row's `clock` (PR-43: `cpu` with a stop makes a `cpuStop`). Absent: none sent. */
+  clock?: string;
 }
 const stopMsOf = (message: string | undefined): number => {
   const m = /^Test exceeded (\d+)s timeout\./.exec(message ?? "");
@@ -134,6 +136,8 @@ export interface ServeCtl {
   rows: RowsFn;
   /** The request (by index over every daemon) whose answer is an end of stream: a server error. */
   eofAt?: (n: number, req: Req) => boolean;
+  /** PR-885: such an answer sends every line but the last (the summary) before its stream ends. Absent: no line. */
+  eofBeforeSummary?: boolean;
   /** The echo answer for a mutant; default vouches for it. */
   echo?: (m: string, daemon: number, n: number) => FakeRow;
   /** PR-98: the fake child's pid for daemon `d`; absent (as in a real fake) unless a test asks. */
@@ -145,9 +149,15 @@ export interface ServeCtl {
   honorExcludes?: boolean;
   /**
    * PR-679: put `resourcesHash` on each entry summary. `correct` is the digest of the entry's own resources
-   * (al-runner's recipe); return it, a wrong text, or `undefined` to leave the field out. Absent: no field.
+   * (al-runner's recipe); return it, a wrong text, or `undefined` to leave the field out. Absent: `correct`,
+   * as every build from 2dc353892 on answers (PR-885).
    */
   hash?: (entry: string, correct: string, request: number) => string | undefined;
+  /** PR-865: rewrites a request's whole answer (its lines, in order) before it is sent. */
+  answer?: (
+    lines: readonly Record<string, unknown>[],
+    body: Readonly<Record<string, unknown>>,
+  ) => readonly Record<string, unknown>[];
 }
 
 function fakeServe(ctl: ServeCtl) {
@@ -242,8 +252,24 @@ function fakeServe(ctl: ServeCtl) {
             durationMs: stopMsOf(r.message),
             ...(r.message !== undefined ? { message: r.message } : {}),
             ...(r.notRun === true ? { notRun: true } : {}),
+            ...(r.clock !== undefined ? { clock: r.clock } : {}),
             entry,
           });
+          // PR-865: upstream's `stopAfterTimeout`: after the first timeout row nothing runs, in this entry or a later one.
+          let timedOut: string | undefined;
+          const timeoutStopped = (cu: number, r: FakeRow): FakeRow => {
+            if (body.stopAfterTimeout !== true) return r;
+            if (timedOut !== undefined)
+              return {
+                method: r.method,
+                status: "error",
+                notRun: true,
+                message: timeoutSkipText(timedOut),
+              };
+            if (/^Test exceeded \d+s timeout\.$/.test(r.message ?? ""))
+              timedOut = `Codeunit${cu}.${r.method}`;
+            return r;
+          };
           const selected = new Set(entries.map((e) => cuOf(e.test)));
           const per: Record<string, unknown>[] = [];
           for (const e of entries) {
@@ -272,13 +298,16 @@ function fakeServe(ctl: ServeCtl) {
                     if (out && !req.selectedOnly) req.hiddenRan.push(name);
                     return !out;
                   });
-            const shown = rs.map((r) => stopped(e.stopGroup, cu, r)); // PR-256
+            const neverRan = timedOut !== undefined; // PR-865: al-runner gives a skipped entry no hash
+            const shown = rs.map((r) => timeoutStopped(cu, stopped(e.stopGroup, cu, r))); // PR-256, PR-865
             for (const r of shown) lines.push(testLine(cu, r, String(e.id)));
-            const hash = ctl.hash?.(
-              String(e.id),
-              resourcesDigest(e.resources as Record<string, string>),
-              n,
-            );
+            const hash = neverRan
+              ? undefined
+              : (ctl.hash ?? ((_entry: string, correct: string) => correct))(
+                  String(e.id),
+                  resourcesDigest(e.resources as Record<string, string>),
+                  n,
+                );
             per.push({
               type: "entrySummary",
               entry: e.id,
@@ -291,10 +320,12 @@ function fakeServe(ctl: ServeCtl) {
           if (!cached) compiled = selected;
           lines.push({ type: "summary", cached, exitCode: 0, ...sums });
           if (ctl.eofAt?.(n, req) === true) {
+            if (ctl.eofBeforeSummary === true)
+              for (const l of lines.slice(0, -1)) out.push(JSON.stringify(l));
             out.end();
             return;
           }
-          for (const l of lines) out.push(JSON.stringify(l));
+          for (const l of ctl.answer?.(lines, body) ?? lines) out.push(JSON.stringify(l));
         })();
       },
     };
@@ -302,6 +333,10 @@ function fakeServe(ctl: ServeCtl) {
   };
   return { spawn, daemons, requests, bodies, closes, cwds, envs };
 }
+
+/** PR-865: upstream's skip row text for `stopAfterTimeout` (measured on c45721d7d), naming the test that timed out. */
+export const timeoutSkipText = (test: string): string =>
+  `NotRun: out-of-scope: the test ${test} was stopped at the time limit before it, and stopAfterTimeout (--stop-after-timeout) runs no test of its codeunit or of a later entry after a timeout`;
 
 /** PR-256: upstream's skip row text (PR-257, measured), naming the test `failed` (`Codeunit<n>.<Method>`). */
 export const stopSkipText = (failed: string): string =>
@@ -323,6 +358,8 @@ function fakeOneShot(rows: RowsFn) {
       // PR-250: a refusal's text and notRun, as v3 writes them
       ...(r.message !== undefined ? { message: r.message } : {}),
       ...(r.notRun === true ? { notRun: true } : {}),
+      // PR-739: the clock and the stop's duration, as v3 writes a CPU stop
+      ...(r.clock !== undefined ? { clock: r.clock, durationMs: stopMsOf(r.message) } : {}),
     }));
     return { exitCode: 0, stdout: JSON.stringify({ tests }), stderr: "" };
   };
@@ -388,6 +425,8 @@ export async function lanesRig(
     methods?: readonly string[];
     /** PR-297: `alRunnerV3.refusedCutTail`. */
     refusedCutTail?: boolean;
+    /** PR-715: `--isolate-tests` (each test its own call id). */
+    isolateTests?: boolean;
     /** PR-256: `alRunnerV3.stopGroups` (true, false or absent). */
     stopGroups?: boolean;
     /** PR-256: the `stop-groups` build fact (the seam; default: present when `stopGroups` is true). */
@@ -417,6 +456,8 @@ export async function lanesRig(
     embeddedHelper?: boolean;
     /** PR-680 (r5b): `alRunnerV3.assemblyProbingPaths`, the folders passed as `--dotnet-assembly-dir` with a passed sidecar. */
     assemblyDirs?: readonly string[];
+    /** PR-739: `--al-runner-measure`'s facts value (the backend's `measure`). */
+    measure?: "none" | `pin:${string}`;
   } = {},
 ): Promise<LanesRig> {
   const first = o.methods === undefined ? SUITE : o.methods.map(ref);
@@ -506,11 +547,13 @@ export async function lanesRig(
       ...(o.packEntries !== undefined ? { packEntries: o.packEntries } : {}),
       ...(o.testWindowMethods !== undefined ? { testWindowMethods: o.testWindowMethods } : {}),
       ...(o.refusedCutTail !== undefined ? { refusedCutTail: o.refusedCutTail } : {}), // PR-347: `false` is passed too
+      ...(o.isolateTests !== undefined ? { isolateTests: o.isolateTests } : {}),
       ...(o.stopGroups !== undefined ? { stopGroups: o.stopGroups } : {}),
       ...(o.loginReplay !== undefined ? { loginReplay: o.loginReplay } : {}),
       ...(o.echoDrop !== undefined ? { echoDrop: o.echoDrop } : {}),
       ...(o.dotnetSidecar === true ? { dotnetSidecar: sidecarDll } : {}),
       ...(o.assemblyDirs !== undefined ? { assemblyProbingPaths: [...o.assemblyDirs] } : {}),
+      ...(o.measure !== undefined ? { measure: o.measure } : {}),
     },
     one.spawn,
     fakeAlc(),

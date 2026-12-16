@@ -15,7 +15,7 @@ import type { MutantManifestEntry } from "@lethal/schemata";
 import type { TestOutcome } from "./backend";
 import { monoNow } from "./clock";
 import type { RunEvent, RunEventInput } from "./events";
-import { type IsolatedRecheck, withheldKillOf } from "./report";
+import { type IsolatedRecheck, RECHECK_NOT_RUN_NOTE, withheldKillOf } from "./report";
 
 /** One main-pass withheld-kill row the recheck may re-run. */
 export interface RecheckTarget {
@@ -34,6 +34,14 @@ export interface RecheckIdentity {
   readonly binarySha256?: string;
   readonly sourceSha256?: string;
   readonly dependencySourceSha256?: string;
+  /** R1435: the session's inputs digest (`inputsDigest`), from the backend and never from a report. */
+  readonly inputsSha256?: string;
+}
+
+/** R1435: `RecheckIdentity.inputsSha256` of a session's backend; absent when it has none, which rule (d) refuses. */
+export function inputsIdentityOf(backend: unknown): Pick<RecheckIdentity, "inputsSha256"> {
+  const sha = (backend as { inputsSha256?: () => string | undefined }).inputsSha256?.();
+  return sha !== undefined ? { inputsSha256: sha } : {};
 }
 
 /** A nested-session row, as `SessionReport.mutants` gives it. */
@@ -50,6 +58,7 @@ export interface NestedRow {
   readonly reproducedFailure?: string;
   readonly killReproduced?: boolean;
   readonly coveringTests: readonly string[];
+  readonly coveredByStart?: readonly string[];
   readonly durationMs: number;
 }
 
@@ -219,12 +228,18 @@ export function ruleCKillerPassedAlone(
   return undefined;
 }
 
-/** (d): the recheck ran the same al-runner binary and the same source as the main pass. */
+/** (d): the recheck ran the same al-runner binary, the same source and the same inputs (R1435) as the main pass. */
 export function ruleDSameBuild(
   main: RecheckIdentity,
   recheck: RecheckIdentity,
 ): string | undefined {
-  for (const k of ["version", "binarySha256", "sourceSha256", "dependencySourceSha256"] as const) {
+  for (const k of [
+    "version",
+    "binarySha256",
+    "sourceSha256",
+    "dependencySourceSha256",
+    "inputsSha256",
+  ] as const) {
     const a = main[k];
     const b = recheck[k];
     // Empty-vs-empty must never match: a missing hash on either side is a mismatch.
@@ -453,7 +468,8 @@ export function stopNameOf(b: {
 /**
  * Runs the recheck once, as its own step. Emits `recheck-baseline-finished` and one `mutant-rechecked` per
  * target. A skip (isolation is already `"method"`, or the transport is not serve) and a nested run that
- * throws each emit one warning and leave every row `error`: the main pass's results are never lost to the recheck.
+ * throws each emit one warning and leave every row `error`, with a note that says why (PR-867): the main pass's results
+ * are never lost to the recheck. A session that was stopped gets the warning only.
  */
 export async function runWithheldRecheck(d: RecheckDeps): Promise<RecheckSummary> {
   const targets = recheckTargetsOf(d.events);
@@ -469,12 +485,26 @@ export async function runWithheldRecheck(d: RecheckDeps): Promise<RecheckSummary
     return { targets: targets.length, recovered: 0, skipped: `stopped by ${by}` };
   };
   if (d.stopped !== undefined) return skipStopped(d.stopped);
+  // PR-867 (R1419): a warning is not in the report, so each row says why it was not rechecked. The length is bounded
+  // because it is written once per row; the warning has the whole reason.
+  const noteNotRun = (why: string): void => {
+    const text = why.length > 1000 ? `${why.slice(0, 1000)}...` : why;
+    for (const t of targets)
+      d.emit({
+        type: "mutant-rechecked",
+        mutant: t.mutant,
+        batchIndex: t.batchIndex,
+        durationMs: 0,
+        keptNote: `${RECHECK_NOT_RUN_NOTE}${text})]`,
+      });
+  };
   const skip = (why: string): RecheckSummary => {
     d.emit({
       type: "warning",
       code: RECHECK_SKIPPED_CODE,
       message: `[lethal] the withheld-kill recheck was skipped (${why}); ${targets.length} withheld kill(s) stay error (PR-144).`,
     });
+    noteNotRun(why);
     return { targets: targets.length, recovered: 0, skipped: why };
   };
   if (d.backend.methodIsolation === true) return skip('isolation is already "method"');
@@ -555,6 +585,8 @@ export async function runWithheldRecheck(d: RecheckDeps): Promise<RecheckSummary
       code: RECHECK_FAILED_CODE,
       message: `[lethal] the withheld-kill recheck failed (${why}); ${targets.length} withheld kill(s) stay error (PR-144).`,
     });
+    // Not after a signal: the report already says the session was stopped.
+    if (!fired(d.abort) && !fired(d.stopSignal)) noteNotRun(why);
     return { targets: targets.length, recovered: 0, skipped: `failed: ${why}` };
   }
   // PR-277: a nested run a signal stopped part-way did not finish normally: nothing in it recovers a row.
@@ -648,6 +680,7 @@ export async function runWithheldRecheck(d: RecheckDeps): Promise<RecheckSummary
         ...(r.killPosition !== undefined ? { killPosition: r.killPosition } : {}),
         ...(r.reproducedFailure !== undefined ? { reproducedFailure: r.reproducedFailure } : {}),
         coveringTests,
+        ...(r.coveredByStart !== undefined ? { coveredByStart: r.coveredByStart } : {}),
         isolatedRecheck: decision.isolatedRecheck,
       },
     });

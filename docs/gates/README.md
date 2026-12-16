@@ -78,6 +78,13 @@ compared across a scheme change. There a byte-identical twin's mutated text cann
   scheme or appear in its `LAGGING_SCHEME` list with an item. A listed file that has caught up fails too.
 - **Today's list:** R893 raised the scheme to 48 (coord task R-894). All 12 baselines were recorded at 48 in that
   change, each by one line, with no verdict moved. `envtool.baseline.json` waits on R683 (host only).
+  R14 raised it to 49. The ten v3 baselines are recorded at 49 (2026-12-14). So is `tables`, the only BC one
+  with a moved key ([tables.md](tables.md)). The other six BC ones are listed until their gate next runs, because the
+  AL each gate publishes is byte-identical before and after R14. A gate with an older baseline still compares every
+  mutant and prints that the scheme changed; any difference is a BLOCK.
+  Also still at scheme 48: the two stored BC reports that the v3 gate's legs D1 and D1c compare with
+  (`docs/measurements/r594/bc3-A.default.report.json` and `bc3-B`). Every verdict is still compared, but 8 twin rows in
+  each are not checked by their text until these are recorded again ("text verified" reads 16, not 24).
 
 ## A v3 baseline row changing on a pinned build (R849)
 
@@ -155,8 +162,11 @@ without `databaseId`, or an answer that ran a method without `workDate`, is a pl
 From 1.0.0.30 (R1170, PR-462) "LC Mutation Active" carries a `Generation` counter that every tuple write bumps, and a
 session that runs no op itself (a future client session) reloads the active tuple when it moves. A session inside its own
 op, or after its phase 3, never reloads, so the headless path is unchanged; the wire surface is unchanged, and the minimum
-stays 1.0.0.29. `bc4` stays on 1.0.0.29 (the setup script's per-server pin, also read by `bc-republish.ts control`) while
-lethal-bugs' DOTests series runs there, and so does `bc-demo` (`DEMO_CONTROL`, so the owner's laptop mode needs no new build).
+stays 1.0.0.29. `bc-demo` stays on 1.0.0.29 (`DEMO_CONTROL`, so the owner's laptop mode needs no new build).
+**Since PR-738 (R1386) no server is pinned:** `bc-linux-setup.ts` and `bc-republish.ts control` publish the current build
+everywhere, `bc4` and `bc5` included. lethal-bugs' DOTests series opts into 1.0.0.29 with
+`bc-linux-setup.ts --control-pin pr309`, and its drivers run `control-pin-check.ts --server bcN --want pr309` before each
+run, which refuses any other build.
 From 1.0.0.31 (R1170, PR-478) the control app carries the control-app half of a client-session backend. The headless path is
 unchanged, and so is the minimum (1.0.0.29). It adds:
 - a `client-run` op kind, which the stops refuse;
@@ -170,4 +180,4 @@ and the answer is `{read, total, from, rows}`. A client run needs 1.0.0.32 (`CLI
 path and its minimum (1.0.0.29) are unchanged.
 
 No `client-run` op is ever opened on `bc1`-`bc5`: an op bound from an OData session could never be ended there (the PR-478
-pre-commitment, amendment 6). `bc4`, `bc5` and `bc-demo` stay on 1.0.0.29.
+pre-commitment, amendment 6). `bc-demo` stays on 1.0.0.29; `bc4` and `bc5` get it only through `--control-pin pr309`.

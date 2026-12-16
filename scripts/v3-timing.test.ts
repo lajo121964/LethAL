@@ -1,13 +1,57 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   type RunTiming,
   buildTimingMarkdown,
   parseProbe,
   parseServeStats,
   percentile,
+  slotAttempt,
   summarizeEvents,
   summarizeProcs,
 } from "./v3-timing.ts";
+
+describe("R1375 v3-timing waits for heat before it takes a heavy slot", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "v3-timing-heat-"));
+  afterAll(() => rmSync(tmp, { recursive: true, force: true }));
+  let seq = 0;
+  // A fake acpitz zone at `c` C (none when undefined). A hot zone gets LETHAL_HEAT_WAIT_MAX_S=0, which ends its wait at
+  // once; a cool one keeps the default bound (a 0 bound would end before the third cool reading).
+  const attempt = (c: number | undefined) => {
+    const base = join(tmp, `case-${seq++}`);
+    const root = join(base, "thermal");
+    mkdirSync(root, { recursive: true });
+    if (c !== undefined) {
+      mkdirSync(join(root, "thermal_zone0"));
+      writeFileSync(join(root, "thermal_zone0", "type"), "acpitz\n");
+      writeFileSync(join(root, "thermal_zone0", "temp"), `${c * 1000}\n`);
+    }
+    const oldRoot = process.env.LETHAL_THERMAL_ROOT;
+    process.env.LETHAL_THERMAL_ROOT = root;
+    if (c !== undefined && c >= 90) process.env.LETHAL_HEAT_WAIT_MAX_S = "0";
+    try {
+      const lockDir = join(base, "locks");
+      const ran = join(base, "ran");
+      const r = slotAttempt(lockDir, () => ["touch", ran]);
+      return { r, slotTaken: existsSync(lockDir), ran: existsSync(ran) };
+    } finally {
+      if (oldRoot === undefined) Reflect.deleteProperty(process.env, "LETHAL_THERMAL_ROOT");
+      else process.env.LETHAL_THERMAL_ROOT = oldRoot;
+      Reflect.deleteProperty(process.env, "LETHAL_HEAT_WAIT_MAX_S");
+    }
+  };
+  const posix = test.skipIf(process.platform === "win32");
+  posix(
+    "a hot zone keeps the slot untaken and waits; no sensor ends with 2; a cool zone admits",
+    () => {
+      expect(attempt(104)).toEqual({ r: "wait", slotTaken: false, ran: false });
+      expect(attempt(undefined)).toEqual({ r: 2, slotTaken: false, ran: false });
+      expect(attempt(40)).toEqual({ r: 0, slotTaken: true, ran: true });
+    },
+  );
+});
 
 // The line `AlRunnerV3Backend.close()` prints, with D1-like figures.
 const SERVE =
@@ -59,6 +103,24 @@ describe("R774 v3-timing", () => {
     );
     expect(parseServeStats(withEchoDrop)).toEqual(parseServeStats(SERVE));
     expect(parseServeStats(withEchoDrop)?.pairRequests).toBe(40);
+  });
+
+  test("PR-807: the line with the print workers' figures after the bound checks still reads every figure", () => {
+    const withPool = SERVE.replace(
+      " over 57 checks.",
+      " over 57 checks (PR-807, whole process: in the print workers 900 ms, prints that waited for a worker to start 8); echo drop on (PR-679): group echoes sent 0.",
+    );
+    expect(withPool).not.toBe(SERVE);
+    expect(parseServeStats(withPool)).toEqual(parseServeStats(SERVE));
+  });
+
+  test("PR-884: the line with the thrown-away requests after the entries sent still reads every figure", () => {
+    const withDiscards = SERVE.replace(
+      "entries sent 812,",
+      "entries sent 812 (not counted: 131 in 1 request(s) thrown away and sent again, R1429; the wall ms below include their 60000 ms),",
+    );
+    expect(withDiscards).not.toBe(SERVE);
+    expect(parseServeStats(withDiscards)).toEqual(parseServeStats(SERVE));
   });
 
   test("parseProbe: cache, fresh, and no line", () => {

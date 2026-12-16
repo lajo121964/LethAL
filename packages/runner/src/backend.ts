@@ -123,6 +123,28 @@ export interface CoverageMap {
    * compare it too, and `SNAPSHOT_PAYLOAD_FORMAT` must be bumped.
    */
   readonly lineEvidence?: Readonly<Record<string, readonly number[]>>;
+  /**
+   * R1431: the method name of the FIRST row of this test's codeunit in the al-runner request this row came from, whatever
+   * that row's result. al-runner reports the lines of the login and of the codeunit's `OnRun` under that first test, so
+   * `startLinesOf` (selection.ts) reads them there, or in this row's own `startCoverage` when the session does not measure
+   * that first test; `entries` is never changed by it. Compared without case.
+   * Set by the al-runner v3 backend only. Absent: this row was its request's first (or only) one, or another backend
+   * ran it, and then its own entries hold everything that ran.
+   */
+  readonly startedBy?: string;
+}
+
+/**
+ * R1431: the coverage text of one baseline row, as a stored baseline's re-check compares it: the one map a row has, or
+ * both where it has both (see `TestVerdict.startCoverage`). One source for the stored side (orchestrator) and the fresh
+ * side (the v3 backend).
+ */
+export function baselineCoverageText(v: Pick<TestVerdict, "coverage" | "startCoverage">): string {
+  return JSON.stringify(
+    v.coverage !== undefined && v.startCoverage !== undefined
+      ? [v.coverage, v.startCoverage]
+      : (v.coverage ?? v.startCoverage ?? null),
+  );
 }
 
 /**
@@ -150,6 +172,10 @@ export interface FencedCoverageEvidence {
   /** Object-level entries in it. */
   readonly objects: number;
 }
+
+/** PR-885 (R1430): the tag, and the note, on a survivor of which a covering pass came from a cut echoed answer. */
+export const V3_ECHO_ONLY_CUT_TAG = "[v3-echo-only-cut]";
+export const V3_ECHO_ONLY_CUT_NOTE = `${V3_ECHO_ONLY_CUT_TAG} a covering test's pass came from an al-runner answer cut at another test's timeout, so only the echo at its group's head shows that this mutant was active (R1430)`;
 
 export interface TestVerdict {
   readonly ref: TestMethodRef;
@@ -239,6 +265,15 @@ export interface TestVerdict {
    */
   readonly discoveryError?: { readonly text: string; readonly frame: string };
   readonly coverage?: CoverageMap;
+  /**
+   * R1431: the lines of the first row of this codeunit's request, naming gaps included: the login and `OnRun` lines are in
+   * them. A baseline row has it in two cases only:
+   * - it was that first row, and it gives NO `coverage` (a timeout, or a refusal text in a fail);
+   * - it names a first row (`CoverageMap.startedBy`) that the session does not measure, so no other row keeps the lines.
+   * Set by the al-runner v3 backend only, and read only as START lines (`startLinesOf`). It never says that this test
+   * covers anything.
+   */
+  readonly startCoverage?: CoverageMap;
   /** PR-645: set only by bcdev on a fenced run that answered with rows; internal, never in a report. */
   readonly coverageEvidence?: FencedCoverageEvidence;
   /**
@@ -356,6 +391,11 @@ export interface TestVerdict {
    * moves a verdict. Internal only; absent on every backend but v3.
    */
   readonly readerNote?: string;
+  /**
+   * PR-885 (R1430): on a `pass` under a mutant, the row came from a v3 answer cut at a timeout, so its group rests on one
+   * echo (`V3_ECHO_ONLY_CUT_NOTE`, a survivor's `failureNote`). Never moves a verdict. Internal only.
+   */
+  readonly echoOnlyCut?: true;
   /**
    * R639: on a `runner-refused` row under a mutant, the test whose timeout was the call's first
    * not-run row and came before this one (R978: or whose plain failure was the call's first row that
@@ -527,6 +567,11 @@ export interface BackendCapabilities {
   readonly deploy: "publish" | "none";
   readonly isolation: "session" | "full-reset";
   readonly authoritative: boolean;
+  /**
+   * PR-739 (R1354), al-runner-v3 only: the `--al-runner-measure` facts value (`none` or
+   * `pin:<id>`) when this run MEASURES a build instead of running a gated one. Absent otherwise.
+   */
+  readonly alRunnerMeasure?: string;
 }
 
 export interface BackendStatus {
@@ -815,6 +860,8 @@ export interface ExecutionBackend {
   readonly stopGroups?: boolean | undefined;
   /** PR-402 (R1182), al-runner-v3 only: `alRunnerV3.loginReplay` is ON (`ALRUNNER_LOGIN_REPLAY=1` on mutant daemons). In the fingerprint and the lending build. Absent counts as off. */
   readonly loginReplay?: boolean | undefined;
+  /** PR-739, al-runner-v3 only: see `BackendCapabilities.alRunnerMeasure`. In the fingerprint and the lending build. */
+  readonly alRunnerMeasure?: string | undefined;
   /**
    * R907: one-shot mutant calls pass `--skip-after-timeout` (the build lists it). Absent counts as false.
    */
@@ -1242,6 +1289,19 @@ export interface ExecutionBackend {
       readonly source: string;
     }): void;
   }): void;
+
+  /**
+   * PR-887 (R1432), OPTIONAL (al-runner v3): the refusals that stopped every later run of this session, as the errors
+   * they were (several lanes can each meet one). `run()` gives only their text, and the session must judge whether the
+   * verdicts before them stand.
+   */
+  sessionRefusals?(): readonly Error[];
+
+  /**
+   * R1435, OPTIONAL (al-runner v3): called after a batch's last request, when every lane has settled. Throws when a file
+   * that the last requests read is not the one the batch was proved with; the batch's verdicts are then taken back.
+   */
+  proveBatchEnd?(): Promise<void>;
 
   /**
    * R948, OPTIONAL: asked right before the mutant loop activates a mutant (each lane's loop too,

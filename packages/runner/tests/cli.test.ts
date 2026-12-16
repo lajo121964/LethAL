@@ -3574,6 +3574,11 @@ const INVOCATIONS: ReadonlyArray<{ readonly sub: string; readonly argv: readonly
     argv: ["run", "--project", "P", "--tests", "T", "--backend", "bcdev", "--workers", "1"],
   },
   { sub: "run", argv: ["run", "--project", "P", "--dry-run"] },
+  // R1298: --accept-baseline-drift is read only beside a resume flag.
+  {
+    sub: "run",
+    argv: ["run", "--project", "P", "--tests", "T", "--backend", "bcdev", "--resume"],
+  },
   // PR-171: --confirm-sample and --confirm-seed are read only beside --confirm-from.
   {
     sub: "run",
@@ -3701,6 +3706,7 @@ const VALUE: Readonly<Record<string, string>> = {
   format: "mutation-elements",
   "max-new-tests": "60",
   "confirm-sample": "5",
+  "confirm-noted": "only-alone", // PR-858
   "hybrid-audit": "7", // PR-556
   // R1086: two environment variable NAMES.
   "credentials-env": "BC_USER,BC_PASSWORD",
@@ -3899,7 +3905,10 @@ describe("C02-07: flags are read or refused, never ignored", () => {
     // PR-466: --tier-slowdown-stop joined it (a dry run runs no test).
     // PR-521 (R1252): --selector-id, --control-id and --table-id left it (a dry run checks the ids against idRanges).
     // PR-556: --hybrid-from, --hybrid-audit and --hybrid-seed joined it (a dry run gates nothing).
-    expect(DRY_RUN_REFUSED.length).toBe(24);
+    // PR-739: --al-runner-measure joined it (a dry run runs no al-runner build).
+    // PR-858: --confirm-noted joined it.
+    // R1298: --accept-baseline-drift joined it (a dry run resumes nothing).
+    expect(DRY_RUN_REFUSED.length).toBe(27);
   });
 
   test("R377: --dry-run reads an optional --backend, validated as run validates it", () => {
@@ -3929,6 +3938,8 @@ describe("C02-07: flags are read or refused, never ignored", () => {
       // R857: only v3 reads it, and v3 parses only on Linux, so no invocation here can show it read;
       // r762-probe-cache.test.ts measures both sides, this table's bcdev runs show the refusal.
       if (flag === "isolate-tests") continue;
+      // PR-739: likewise; pr739-al-runner-measure.test.ts measures it read on Linux and refused off v3.
+      if (flag === "al-runner-measure") continue;
       // PR-77: the flag is refused without a line filter and no invocation here carries one;
       // changed-line-survivors.test.ts measures it read (with --lines and --changed-since) and refused.
       if (flag === "fail-on-survivors") continue;

@@ -8187,9 +8187,17 @@ exports[`C02-04 characterization 7: lease lost mid-batch 1`] = `
     {
       "event": {
         "batchIndex": 0,
+        "reason": "lease-lost: this batch's artifact was deployed under a lease this session could no longer prove it held (lease-lost: OverBudgetDetected (mutant M0002): RunMutant lease-invalid) — verdicts discarded (design §6)",
+        "seq": 20,
+        "type": "batch-invalidated",
+      },
+    },
+    {
+      "event": {
+        "batchIndex": 0,
         "lane": 0,
         "mutantId": "M0002",
-        "seq": 20,
+        "seq": 21,
         "type": "mutant-lane-finished",
       },
     },
@@ -8228,7 +8236,7 @@ exports[`C02-04 characterization 7: lease lost mid-batch 1`] = `
           "startIndex": 121,
           "startLine": 5,
         },
-        "seq": 21,
+        "seq": 22,
         "type": "mutant-scored",
         "verdict": "error",
       },
@@ -8236,14 +8244,14 @@ exports[`C02-04 characterization 7: lease lost mid-batch 1`] = `
     {
       "event": {
         "phase": "mutants",
-        "seq": 22,
+        "seq": 23,
         "type": "phase-left",
       },
     },
     {
       "event": {
         "phase": "teardown",
-        "seq": 23,
+        "seq": 24,
         "type": "phase-entered",
       },
     },
@@ -8254,16 +8262,8 @@ exports[`C02-04 characterization 7: lease lost mid-batch 1`] = `
     {
       "event": {
         "phase": "teardown",
-        "seq": 24,
-        "type": "phase-left",
-      },
-    },
-    {
-      "event": {
-        "batchIndex": 0,
-        "reason": "lease-lost: this batch's artifact was deployed under a lease this session could no longer prove it held (lease-lost: OverBudgetDetected (mutant M0002): RunMutant lease-invalid) — verdicts discarded (design §6)",
         "seq": 25,
-        "type": "batch-invalidated",
+        "type": "phase-left",
       },
     },
     {

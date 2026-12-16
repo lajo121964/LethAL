@@ -181,6 +181,7 @@ export const V3_GATE_INPUT_FILES = [
   PINS_FILE,
   "packages/runner/src/al-runner-v3-pin.ts",
   "packages/runner/src/al-runner-v3-contract.ts", // V3_SERVE_SAFE_REFUSALS
+  "packages/runner/src/al-runner-v3-keep-clean.ts", // leg C's serve-keep-clean (R1389)
   "packages/runner/src/al-runner-server.ts", // the serve keep rule (PR-515)
   "packages/runner/src/al-runner-v3-backend.ts", // the keep carry rules
   "packages/runner/src/al-runner-rows.ts", // what counts as a refusal
@@ -512,6 +513,14 @@ export const EM_CODE_EXEMPT: Readonly<Record<string, string>> = {
   "packages/runner/src/backend.ts": "types only",
   "packages/runner/src/al-runner-v3-probe.ts":
     "the leg-C contract probe's AL; leg EM does not call it",
+  "packages/runner/src/al-runner-v3-keep-clean.ts":
+    "leg C's fact serve-keep-clean (R1389); leg EM does not call it",
+  "packages/runner/src/al-runner-v3-coverage-facts.ts":
+    "leg C's three coverage facts (R1427, R1431); leg EM does not call them",
+  "packages/runner/src/al-runner-v3-baseline-batch.ts":
+    "only the batch request's body, for leg C's coverage facts; leg EM sends none",
+  "packages/runner/src/al-runner-v3-sleep.ts":
+    "only decodeV3Coverage, for leg C's coverage facts; leg EM reads no coverage",
   "packages/runner/src/al-runner-v3-texts.ts":
     "BC texts for leg C's facts; leg EM does not read them",
   "packages/runner/src/artifact.ts": "the leg-C probe's compile; leg EM does not call it",
@@ -652,7 +661,7 @@ export async function legEchoMode(
     const config = await deps.echoModeConfig?.();
     if (config === undefined || config.assemblyDirs.length === 0) {
       await deps.log(
-        `${deps.now()} ${tag}: leg EM not run: no assembly folders configured (the gate's echo-mode entry is missing or empty); echo-drop:sidecar and echo-drop:sidecar+stop are unmeasurable; nothing recorded`,
+        `${deps.now()} ${tag}: leg EM not run: no assembly folders configured (the gate's echo-mode entry is missing or empty); ${ECHO_MODE_FACTS.join(" and ")} are unmeasurable; nothing recorded`,
       );
       return not(`skipped (no echo-mode config: ${ECHO_MODE_CONFIG_FILE} is missing or empty)`);
     }
@@ -1640,9 +1649,17 @@ export async function gateOne(
       for (const [from, file] of [
         [receipt, "receipt.json"],
         [gateLog, "gate.log"],
+        // R1389: leg C's raw rows, written beside the receipt when serve-keep-clean is not a plain `matches`
+        [join(work, "serve-keep-clean.json"), "serve-keep-clean.json"],
       ] as const) {
-        if (!existsSync(from)) continue;
+        // R1389: the folder may hold an earlier run's raw rows; beside this run's gate.log they would mislead.
+        const stale = file === "serve-keep-clean.json" && !existsSync(from);
+        if (!stale && !existsSync(from)) continue;
         try {
+          if (stale) {
+            await rm(join(dir, `${prefix}${file}`), { force: true });
+            continue;
+          }
           await mkdir(dir, { recursive: true });
           await cp(from, join(dir, `${prefix}${file}`));
         } catch (err) {
@@ -1773,8 +1790,8 @@ export async function gateOne(
             return infra(deps, name);
           }
           // R1254: the private copy gets the candidate's sidecar as a daily-gated build does (R886, built from the build's
-          // commit into `<dest>/dotnet-sidecar`), or a note saying why not, never neither: without one every .NET call
-          // of a run on it is refused. Built after the gate, which is measured sidecar-less (R1016).
+          // commit into `<dest>/dotnet-sidecar`), or a note saying why not, never neither: without one a .NET call of
+          // a run on it goes to al-runner's embedded helper, which no gate measured (R1351). Built after the gate, which is measured sidecar-less (R1016).
           const sidecar =
             deps.buildSidecar !== undefined
               ? await sidecarFields(deps, tmpSidecar, version)
@@ -1848,10 +1865,20 @@ export async function gateOne(
     // PR-679: only from a gate whose leg ED passed; never inherited, not even by a regate.
     const echoDropEd = await receiptEchoDropFacts(receipt);
     // R886: a sidecar that fails to build cannot change the outcome. R1016: a candidate's was built before the gate and ran
-    // with it; that one is kept. A regate keeps `current`'s, or tries a build when it has none.
+    // with it; that one is kept. A regate keeps `current`'s while the file is still the recorded one, or tries a build: a
+    // session refuses a changed file (R1351), and the record must never name a sha256 the file does not have.
+    const kept = dirName === undefined ? gated.dotnetSidecar : undefined;
+    const keptSha =
+      kept === undefined
+        ? undefined
+        : await sha256OfFile(join(dest, kept.file)).catch(() => "missing");
+    if (kept !== undefined && keptSha !== kept.sha256)
+      await deps.log(
+        `${deps.now()} ${tag}: current's .NET sidecar is ${keptSha === "missing" ? "missing" : `changed (sha256 ${keptSha})`}, not the recorded ${kept.sha256}; building it again (R1351)`,
+      );
     const sidecar =
-      dirName === undefined && gated.dotnetSidecar !== undefined
-        ? { dotnetSidecar: gated.dotnetSidecar }
+      kept !== undefined && keptSha === kept.sha256
+        ? { dotnetSidecar: kept }
         : staged !== undefined && dirName !== undefined
           ? await keepStagedSidecar(deps, staged, dest, version)
           : await sidecarFields(deps, dest, version);
@@ -1936,7 +1963,7 @@ export async function gateOne(
     await writeFile(join(dest, ".gated"), `${JSON.stringify(next, null, 2)}\n`);
     if (emWhy !== undefined)
       await deps.log(
-        `${deps.now()} ${tag}: EM: ${emWhy}: not a full pass (no echo-drop:sidecar keys recorded; R1371)`,
+        `${deps.now()} ${tag}: EM: ${emWhy}: not a full pass (no echo-drop:sidecar+... keys recorded; R1371)`,
       );
     // PR-117: on every pass, whether the record just written lets a session batch.
     const pinForSleep = pinApplied !== undefined ? pinOf(pinApplied) : findV3Pin(version, sha);
@@ -2128,7 +2155,9 @@ export function argv0FromCmdline(cmdline: string): string | undefined {
 /** R934: the `scripts/heavy-slot.sh` wrapper's own process (`bash .../heavy-slot.sh [--wait] [--peak <p>] <class> ...`). */
 // R952: anchored at the command's start (heavy-slot.sh, or bash/sh running it), as corpus-snapshot's is.
 const HEAVY_SLOT_WRAPPER =
-  /^(?:(?:\S*\/)?(?:ba)?sh\s+)?(?:\S*\/)?heavy-slot\.sh\s+(--wait\s+)?(--peak\s+\S+\s+)?(baseapp|other)\s/;
+  /^(?:(?:\S*\/)?(?:ba)?sh\s+)?(?:\S*\/)?heavy-slot\.sh\s+(--wait\s+)?(--peak\s+\S+\s+)?(--cores\s+\S+\s+)?(baseapp|other)\s/;
+/** PR-844: the heat rule's guard (`bun .../heat-rule.ts run <cores> <cmd...>`) names its job, which runs in another group. */
+const HEAT_GUARD = /^(?:\S*\/)?bun\s+\S*heat-rule\.ts\s+run\s/;
 
 export function countHeavyJobs(
   procs: readonly Proc[],
@@ -2161,6 +2190,7 @@ export function countHeavyJobs(
     // R934: `heavy-slot.sh` itself is never the job: a holder's slot counts in `heldSlots`, its
     // command counts on its own, and a queued `--wait` waiter holds no slot and runs nothing yet.
     if (HEAVY_SLOT_WRAPPER.test(p.args) || aboveWrapper.has(p.pid)) continue;
+    if (HEAT_GUARD.test(p.args)) continue;
     if (WATCHER.test(p.args)) {
       const below = descendants(procs, p.pid);
       if (procs.some((q) => below.has(q.pid) && isJob(q))) continue;
@@ -2176,14 +2206,11 @@ export function countHeavyJobs(
 /**
  * PR-60: the gate's memory verdict from the same inputs the heavy-slot guard uses (`heldInputs`:
  * held slots, unslotted heavy processes, R992's small count), so R992's small-job allowance applies
- * to the gate too. Undefined when the cgroup names no limit. The gate holds no slot, so it marks none;
+ * to the gate too. Undefined when the cgroup names no limit. Outside a slot the gate marks none, and
  * an admission by the allowance goes to the small-admits ledger under the name `al-runner-v3-update`.
  * Seams: `readSample`, `psText`, `appendLedger` (tests stub them; none may touch /coord).
- * Accepted ceiling: the update holds no heavy slot, so while its gate runs it is not counted toward
- * R992's two-small-job cap, and a third small job may be admitted. That is bounded at about the
- * update's 2 GiB peak above the declared sum, once a day, and each job still passed used + peak +
- * reserve. A marker that counts the update would close this if wanted.
- * PR-226: a private gate DOES run inside its own slot; `opts.ownSlot` then leaves that slot out (see `ownSlotOf`).
+ * PR-226, R1381: every gate path runs inside its own slot (`updateSlotPlan`), so heavy-slot's guard and the heat
+ * rule's cap count it; `opts.ownSlot` then leaves that slot out (see `ownSlotOf`).
  */
 export function gateMemoryVerdict(
   dir: string,
@@ -2732,7 +2759,9 @@ export async function dailyOnce(
         for (const l of await deps.fixedScan())
           await deps.log(`${deps.now()} upstream-fixed-scan: ${l}`);
       } catch (err) {
-        await deps.log(`${deps.now()} upstream-fixed-scan: not run: ${String(err).slice(0, 300)}`);
+        await deps.log(
+          `${deps.now()} upstream-fixed-scan: THE SCAN DID NOT RUN, a line for the orchestrator: ${String(err).slice(0, 300)}`,
+        );
       }
     }
   }
@@ -2827,8 +2856,6 @@ export function realDeps(
     readonly gateWorktree?: string;
     /** Tests: replaces the command runner (default: `runToLog`), so no real command runs. */
     readonly run?: (argv: string[], env?: Record<string, string>, cwd?: string) => Promise<string>;
-    /** PR-226: this process runs inside its own heavy slot, which the memory rule must not count. */
-    readonly ownSlot?: boolean;
   } = {},
 ): UpdateDeps {
   const run =
@@ -3080,7 +3107,8 @@ export function realDeps(
             }).stdout.toString(),
           appendLedger: appendSmallAdmit,
         },
-        { ownSlot: opts.ownSlot === true },
+        // R1381: every gate path runs in its own slot (`updateSlotPlan`), which the memory rule must not count.
+        { ownSlot: true },
       ),
     // PR-60: `free -g` reads the HOST, not the container. `skippedForTheDay` calls this only when
     // `gateMemory` is undefined, i.e. the cgroup names no limit; under a limit the cgroup decides.
@@ -3564,8 +3592,8 @@ export async function privateGateOnce(
 
 /** PR-226: a private gate's real side effects: its own worktree, and a log under `<root>/private/`, never the daily logs. */
 export function privateRealDeps(root: string): UpdateDeps {
-  // `ownSlot`: it runs under `scripts/heavy-slot.sh`, so the memory rule must not count its own slot (S4).
-  const base = realDeps(root, { gateWorktree: join(root, "gate-worktree"), ownSlot: true });
+  // It runs under `scripts/heavy-slot.sh`, so the memory rule does not count its own slot (S4; `realDeps`).
+  const base = realDeps(root, { gateWorktree: join(root, "gate-worktree") });
   const log = join(root, "private", "update.log");
   return {
     ...base,
@@ -3698,8 +3726,69 @@ export async function dispatchUpdate(argv: readonly string[], h: UpdateHandlers)
   }
 }
 
+/** R1381: set on the copy of the update that heavy-slot.sh runs, so that copy never re-runs itself. */
+export const IN_SLOT_ENV = "LETHAL_V3_UPDATE_IN_SLOT";
+
+/**
+ * R1381: every mode but `--pin-digests` (no gate) runs inside its own heavy slot, so heavy-slot's guard and the heat
+ * rule's one-job cap see the whole run (2026-12-09: the daily update's 46-minute v3 legs held no slot). Outside one it
+ * re-runs itself under heavy-slot.sh; a re-run that still finds no slot of its own refuses by name, never loops.
+ * `inOwnSlot` is asked only for a gate mode: it reads `ps`, which `--pin-digests` must not need (Windows has none).
+ */
+export function updateSlotPlan(
+  mode: UpdateMode["mode"],
+  inOwnSlot: () => boolean,
+  reRun: boolean,
+): "run" | "re-run" | "refuse" {
+  if (mode === "pin-digests" || inOwnSlot()) return "run";
+  return reRun ? "refuse" : "re-run";
+}
+
+/**
+ * R1381: the re-run's command line. The update spawns no heavy-slot job of its own, so holding one cannot deadlock it.
+ * `setsid`: heavy-slot.sh in a process group of its own, so a signal to this update reaches the whole group. Sent to
+ * heavy-slot.sh alone, its TERM trap would wait for the foreground job, the inner update, to end (up to the gate's run).
+ */
+export function slotArgv(script: string, args: readonly string[], bun: string): string[] {
+  return [
+    "setsid",
+    `${dirname(script)}/heavy-slot.sh`, // `/`, not `join`: a POSIX command line on every host
+    "--wait",
+    "--peak",
+    "gate",
+    "other",
+    bun,
+    script,
+    ...args,
+  ];
+}
+
 if (import.meta.main) {
-  await dispatchUpdate(process.argv.slice(2), {
+  const argv = process.argv.slice(2);
+  const plan = updateSlotPlan(
+    parseUpdateArgs(argv).mode,
+    () => {
+      const ps = Bun.spawnSync(["ps", "-eo", "pid,ppid,pgid,args"], { stdout: "pipe" });
+      return ownSlotOf(lockDir(), process.pid, ps.stdout.toString()) !== undefined;
+    },
+    process.env[IN_SLOT_ENV] === "1",
+  );
+  if (plan === "refuse") {
+    console.error(
+      `al-runner-v3-update: run by heavy-slot.sh (${IN_SLOT_ENV}=1) but no heavy slot of its own found in ${lockDir()}; not running (R1381)`,
+    );
+    process.exit(2);
+  }
+  if (plan === "re-run") {
+    const child = Bun.spawn(slotArgv(import.meta.path, argv, process.execPath), {
+      stdio: ["inherit", "inherit", "inherit"],
+      env: { ...process.env, [IN_SLOT_ENV]: "1" },
+    });
+    for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const)
+      process.on(sig, () => process.kill(-child.pid, sig));
+    process.exit(await child.exited);
+  }
+  await dispatchUpdate(argv, {
     pinDigests: async () => {
       console.log(JSON.stringify(pinDigests()));
     },

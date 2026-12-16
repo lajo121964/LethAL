@@ -56,6 +56,7 @@ import {
   TESTPAGE_REFUSED_DIAGNOSIS,
 } from "./testpage-unsupported";
 import { TIER_SLOWDOWN_REASON_PREFIX } from "./tier-slowdown";
+import { unreachedTableLine } from "./unreached-table";
 
 export type { BatchArtifact };
 
@@ -196,6 +197,8 @@ export interface SessionOutcome {
   readonly coveringTests?: readonly string[];
   /** Which attribution path placed `coveringTests` — see `MutantOutcome.coverageAttribution`. */
   readonly coverageAttribution?: CoverageAttribution;
+  /** R1431: see `MutantOutcome.coveredByStart`. */
+  readonly coveredByStart?: readonly string[];
   /** Whether any instrumented guard fired while this mutant ran — see
    *  `MutantOutcome.guardObserved`. Absent when nothing ran it, or on a backend that cannot
    *  attest (al-runner). */
@@ -358,6 +361,7 @@ export type Caveat =
   | "al-runner-v3-serve-default-fallback"
   | "al-runner-v3-serve-default-fallback-warmup"
   | "al-runner-v3-coverage-off"
+  | "al-runner-v3-measure-mode"
   | "time-budget-reached"
   | "nondebuggable-no-coverage"
   | "withheld-kills"
@@ -427,7 +431,7 @@ export interface ResumeBaselineDrift {
     readonly now: "green" | "not-green";
     readonly earlier: readonly { readonly runId: number; readonly grade: "green" | "not-green" }[];
   }[];
-  /** Mutant codes whose verdict may rest on the other grade, sorted. */
+  /** Mutant codes that depend on a test turned red (R1298: `driftTouched`), sorted. */
   readonly mutants: readonly string[];
   /** Tests that turned red whose earlier green coverage no run stored: their mutants are not in `mutants`. */
   readonly coverageUnknown: readonly string[];
@@ -663,10 +667,11 @@ export const CAVEAT_INTERPRETATIONS: Record<Caveat, Interpretation> = {
   },
   "resume-baseline-drift": {
     meaning:
-      "A resumed run's baseline graded at least one test differently (green against not green) from an " +
-      "earlier run whose verdicts this report carries. Its coverage counted for some rows and not for " +
-      "others, so those rows rest on two different baselines. `resumeBaselineDrift` names each test, its " +
-      "grade per run, and the mutants whose verdict may rest on the other grade.",
+      "At least one baseline test was green in an earlier run whose verdicts this report carries and was " +
+      "red in this resumed run, and mutants depend on it. A resume refuses this by default; whoever ran it " +
+      "accepted it with `--accept-baseline-drift`. The test counted for some rows and not for others, so " +
+      "the report rests on two different baselines. `resumeBaselineDrift` names each test, its grade per " +
+      "run, and the mutants that depend on it.",
     entailedNegative:
       "A listed mutant's verdict is not comparable with another run's until the test is graded the same " +
       "way in both: a calendar-dependent test that passed yesterday and fails today moves every mutant " +
@@ -832,10 +837,10 @@ export const CAVEAT_INTERPRETATIONS: Record<Caveat, Interpretation> = {
   },
   "run-timings-void": {
     meaning:
-      "This run MAY have spanned a server1 suspend: the host's suspend log (`/coord/host/sleep.jsonl`, written by the " +
-      "sleep hook) shows one, or cannot vouch for the run (a writer gap, a lost start, an unreadable log), or LethAL's own " +
+      "This run MAY have spanned a suspend of the machine it ran on: the host's suspend log (the file LETHAL_SLEEP_LOG " +
+      "names) shows one, or cannot vouch for the run (a writer gap, a lost start, an unreadable log), or LethAL's own " +
       "clock saw one, or its freeze watch saw a task freeze or cannot vouch (PR-658). The `run-timings-void` warning says " +
-      "which. By the owner's rule (2026-12-01) every timed reading of this run is VOID: its wall time, per-mutant and " +
+      "which. Every timed reading of this run is VOID: its wall time, per-mutant and " +
       "per-phase figures, and any speed comparison made from it. Re-run it before quoting a time.",
     entailedNegative:
       "Does not mean any verdict is wrong because of a sleep: LethAL's deadlines are monotonic, so a sleep cannot turn a " +
@@ -915,6 +920,20 @@ export const CAVEAT_INTERPRETATIONS: Record<Caveat, Interpretation> = {
       "Not a statement that any one survivor is unreached: this run cannot tell. Not a wrong kill: a " +
       "killed mutant was killed by a test that ran.",
     basis: "R907",
+  },
+  "al-runner-v3-measure-mode": {
+    meaning:
+      "This run MEASURED an al-runner build (`--al-runner-measure`, named in the report's " +
+      "`alRunnerMeasure`): the build may never have passed the update gate. Facts only the gate measures " +
+      "were not taken from any record: the build's own pin was not used (only the pin `alRunnerMeasure` " +
+      "names), batching, echo drop, stop groups and login replay were off unless this session's own probe " +
+      "allowed them, timeout-is-cpu was not trusted (every timed-out kill was reproduced), the Assert half " +
+      "of message-has-no-type-prefix was not measured, and an `unlike-bc` defect warned instead of " +
+      "refusing. Compare it only with another run under the same `alRunnerMeasure` value.",
+    entailedNegative:
+      "Not a verdict on the project and never authoritative: no gate, baseline, freeze, hybrid or resume " +
+      "of a normal run accepts it. Not a statement that the build is wrong.",
+    basis: "R1354",
   },
   "time-budget-reached": {
     meaning:
@@ -1023,7 +1042,7 @@ export const CAVEAT_INTERPRETATIONS: Record<Caveat, Interpretation> = {
       "earlier method left behind (a SingleInstance codeunit's values or a binding it holds, GlobalLanguage) can reach " +
       "it. LethAL then ran it once more alone, in its own session, under the mutant, and decided it there as at position " +
       "1: a failure is a kill only when it also passes alone unmutated and the failure reproduces; a pass lets the walk " +
-      "go on. Each such row carries `aloneRecheck`, naming the tests. Measured on an invented probe (bc1, BC 28.4): " +
+      "go on. Each such row carries `aloneRecheck`, naming the tests. Measured on an invented probe (BC 28.4): " +
       "these rows were `error` (unstable) before.",
     entailedNegative:
       "Not a kill without a confirm: a recovered kill passed alone unmutated and reproduced. Not a claim about the " +
@@ -1051,7 +1070,12 @@ export const CAVEAT_INTERPRETATIONS: Record<Caveat, Interpretation> = {
       "`survivorsBesideUnrunTests` count is an UPPER BOUND on the survivors at risk. " +
       "`sharingACodeunit` (al-runner-v3 runs only) counts the survivors that carry the `[v3-refused-test-nearby]` note, a hint " +
       "and not a bound (omitted when coverage is off). Evidence: on one DO run, 9 of 47 survivors " +
-      "were killed on BC by a test v3 had refused at baseline. To narrow the count, run the " +
+      "were killed on BC by a test v3 had refused at baseline. `onlyAloneTests` (al-runner-v3 runs only, omitted when " +
+      "there is none) counts the survivors that carry `[v3-only-alone-tests]`: every test that covers them ran alone, " +
+      "because v3 refused another test of the same codeunit. Such a survivor may be false; it is not known to be. Check " +
+      "these first: all 9 above would carry the mark, but it rests on that one codeunit (R1406). " +
+      "`--confirm-from` runs the `survived` ones together with the other noted survivors (`--confirm-noted only-alone`: without " +
+      "the others), and BC may not be able to run the refused test either. A run with `isolateTests` or method isolation runs every test alone and marks none. To narrow the count, run the " +
       "survivors where those tests can run: in BC's client session for TestPage tests, on BC " +
       "(`lethal run --confirm-from`) for v3 refusals. A static call-graph reach that names the " +
       "survivors a refused test can reach was measured as no gain (PR-386, closed).",
@@ -1200,6 +1224,9 @@ const WITHHELD_FALLBACK_CUTS = [
   " the walk stopped after ",
 ];
 
+/** PR-867 (R1419): starts the note on each withheld kill of a recheck that did not run at all. */
+export const RECHECK_NOT_RUN_NOTE = "[recheck kept error: the recheck did not run (";
+
 export function withheldKillOf(
   verdict: string,
   cause: string | undefined,
@@ -1208,13 +1235,14 @@ export function withheldKillOf(
   if (verdict !== "error" || cause !== "runner-refused" || failureNote === undefined)
     return undefined;
   if (!failureNote.startsWith(WITHHELD_PREFIX)) return undefined;
-  if (failureNote.includes("left a manual event subscription bound")) return undefined;
-  const at = failureNote.lastIndexOf(WITHHELD_PHRASE);
+  // PR-867: only al-runner's own text, up to the suffix. A later note may quote an error that holds these words.
+  const s = failureNote.indexOf(WITHHELD_SUFFIX);
+  const own = s < 0 ? failureNote : failureNote.slice(0, s);
+  if (own.includes("left a manual event subscription bound")) return undefined;
+  const at = own.lastIndexOf(WITHHELD_PHRASE);
   if (at < 0) return undefined;
-  let rest = failureNote.slice(at + WITHHELD_PHRASE.length);
-  const end = rest.indexOf(WITHHELD_SUFFIX);
-  if (end >= 0) rest = rest.slice(0, end);
-  else
+  let rest = own.slice(at + WITHHELD_PHRASE.length);
+  if (s < 0)
     for (const cut of WITHHELD_FALLBACK_CUTS) {
       const i = rest.indexOf(cut);
       if (i >= 0) rest = rest.slice(0, i);
@@ -1230,7 +1258,6 @@ export function withheldKillOf(
   // PR-635 amendment 4: LethAL's own head note on a ran-after row (`withRanAfterHeads`), after the not-run suffix.
   // Review: only AFTER the suffix (al-runner's and the test's text come before it), and the name ends at the "]" that
   // closes the note (then the end, or LethAL's next "[" note), so a "]" inside an AL name stays in it.
-  const s = failureNote.indexOf(WITHHELD_SUFFIX);
   const h = s < 0 ? -1 : failureNote.indexOf(` ${RAN_AFTER_HEAD_NOTE}`, s);
   if (afterTest === undefined && h >= 0) {
     const name = failureNote.slice(h + RAN_AFTER_HEAD_NOTE.length + 1);
@@ -1685,7 +1712,8 @@ export const ERROR_CAUSE_INTERPRETATIONS: Record<MutantErrorCause, Interpretatio
  */
 export interface ReportValidity {
   /**
-   * `full` — whole project, green baseline. `narrowed` — `--only` scoped the run. `degraded` —
+   * `full` — whole project, green baseline. `narrowed` — a flag scoped the run, sites or files were left out, the
+   * run ended with mutants unmeasured (stopped, quarantined), or it is a hybrid run's BC half (R1423). `degraded` —
    * the baseline was not green, so some mutants could not be scored at all. `narrowed-degraded`
    * — both. Anything other than `full` means the score does NOT describe the project.
    */
@@ -1694,7 +1722,8 @@ export interface ReportValidity {
   readonly caveats: readonly Caveat[];
   /** One sentence naming what the score covers. Written for a consumer that will quote it. */
   readonly scoreDescribes: string;
-  /** Tests that ran at baseline, and how many of them failed. `failing > 0` bounds how much this
+  /** `total`: the tests of the session's list, also those that did not run (a resume that carried every
+   *  batch, a stopped baseline, a refusal). `failing`: how many failed at baseline. `failing > 0` bounds how much this
    *  run could measure at all: a mutant covered only by failing tests cannot be scored. `failing`
    *  counts fail/error only; tests refused before sending (R-236c) are in `testPageRefused`, not
    *  here. */
@@ -2000,6 +2029,11 @@ export interface SessionReport {
    * the `al-runner-v3-coverage-off` caveat; absent when coverage is on or was configured off.
    */
   readonly coverageOffFiles?: readonly string[];
+  /**
+   * PR-739 (R1354): the `--al-runner-measure` facts value (`none` or `pin:<id>`) when this run measured
+   * an al-runner build. Present only then, with the `al-runner-v3-measure-mode` caveat.
+   */
+  readonly alRunnerMeasure?: string;
   readonly baselineGreen: boolean;
   readonly batches: number;
   readonly counts: {
@@ -2288,12 +2322,13 @@ export interface SessionReport {
   /**
    * PR-381 (R1197): present when `notRunAtBaseline` is non-empty and the run has a `survived` or
    * `known-survivor` row (caveat `survivors-beside-unrun-tests`); see `notRunSurvivors`. An upper bound
-   * on the survivors at risk. `sharingACodeunit` is absent when coverage is off.
+   * on the survivors at risk. `sharingACodeunit` is absent when coverage is off, `onlyAloneTests` (R1406) when it is 0.
    */
   readonly survivorsBesideUnrunTests?: {
     readonly survivors: number;
     readonly notRunTests: number;
     readonly sharingACodeunit?: number;
+    readonly onlyAloneTests?: number;
   };
   /**
    * R72: KILLED mutants whose site carries a recognised platform kill mechanism, or (R1121) whose
@@ -2847,6 +2882,14 @@ export interface SessionReport {
       /** PR-589 (R1293): readings the suspend log left out before the stop (suspended / unvouched), each when > 0. */
       readonly droppedSuspended?: number;
       readonly droppedSleepUnknown?: number;
+      /**
+       * R1365: the rows inside the window (scored after `afterSeq`) that read `error`, whatever their note: a lost
+       * batch's, a cause-less error's own, or the window's. The fold counts them by the same rule that rewrites them
+       * (`inDegradedWindow` in report-fold.ts). The banner's "N row(s) in the window" and NOTHING SCORED read it.
+       * Optional only so a v3 report written before it still validates (v3 is edited in place); the fold always
+       * sets it (its own type requires it).
+       */
+      readonly rowsInWindow?: number;
     };
     /**
      * PR-277: the stop came after the main pass had scored every mutant (during the withheld-kill recheck, or just
@@ -2958,8 +3001,25 @@ export const RENEW_UNANSWERED_INTERPRETATION: Interpretation = {
   basis: "R1227",
 };
 
+/** R1432: a quarantine reason that begins like this was a late al-runner v3 error (`lateErrorReason`). */
+export const LATE_V3_ERROR_REASON_PREFIX = "al-runner-v3-late-error:";
+
+/** R1432: what that quarantine means. No server is involved, so none of the recovery above applies. */
+export const LATE_V3_ERROR_INTERPRETATION: Interpretation = {
+  meaning:
+    "An error ended this al-runner v3 run after its first verdict. No server and no lease is " +
+    "involved, so there is nothing to restart or clear. The reason names the error and says whether " +
+    "the verdicts recorded before it stand, were taken back, or cannot be judged. Recovery: fix " +
+    "what the reason names, then `--resume`; when every verdict was taken back, run from scratch.",
+  entailedNegative:
+    "The mutants after the error were never scored: they are ABSENT from this report, not " +
+    "`survived`. Where the reason says LethAL cannot say whether the last verdicts are sound, this " +
+    "report does not vouch for them.",
+  basis: "R1432",
+};
+
 /**
- * R1227: `QUARANTINE_INTERPRETATION`, or the renew stop's when that was the reason.
+ * R1227: `QUARANTINE_INTERPRETATION`, or the renew stop's or (R1432) the late v3 error's when that was the reason.
  *
  * LIMIT (owner ruling, N10): the choice reads the quarantine reason, the only signal the report
  * holds (no new `SessionReport` field). `SessionSafety` keeps the FIRST latch reason, so when another
@@ -2967,6 +3027,7 @@ export const RENEW_UNANSWERED_INTERPRETATION: Interpretation = {
  * window was still dropped and its rows corrected in the store.
  */
 export function quarantineInterpretationFor(reason: string): Interpretation {
+  if (reason.startsWith(LATE_V3_ERROR_REASON_PREFIX)) return LATE_V3_ERROR_INTERPRETATION;
   return reason.startsWith(RENEW_UNANSWERED_REASON_PREFIX)
     ? RENEW_UNANSWERED_INTERPRETATION
     : QUARANTINE_INTERPRETATION;
@@ -3244,6 +3305,13 @@ export interface MutantOutcome {
    */
   readonly coverageAttribution?: CoverageAttribution;
   /**
+   * R1431: the `coveringTests` that did not hit this mutant themselves. al-runner reports code that ran before a test
+   * codeunit's first test (the login, the codeunit's `OnRun`) under that first test, and does not say which lines those
+   * are. So where the first test hit the mutant, the codeunit's other green tests run against it too, and are named here.
+   * Absent: every covering test was chosen by its own lines (always so on a BC backend).
+   */
+  readonly coveredByStart?: readonly string[];
+  /**
    * Whether ANY instrumented guard executed during this mutant's runs (`RunMutant`'s per-run
    * `observedAny` attestation, OR-ed across the covering tests). See
    * `GUARD_EVIDENCE_INTERPRETATIONS` for what each of its three states means to a reader — the
@@ -3461,6 +3529,31 @@ export function survivorReachOf(
   return "not-decided";
 }
 
+/**
+ * PR-861: one survivor row's reach. `lethal explain` and the console summary both read it, so the two cannot disagree.
+ *
+ * R252: with coverage not measured, the reach states that name coverage ("covered-but-unreached",
+ * "unreached-and-uncovered") would state a coverage fact no one collected. Only the mutant's own
+ * measured reach is kept; everything else is not decided.
+ */
+export function survivorReachOfRow(
+  m: Pick<
+    MutantOutcome,
+    "coverageAttribution" | "guardObserved" | "guardReached" | "reachGrain" | "carried"
+  >,
+): SurvivorReach {
+  if (m.coverageAttribution === undefined)
+    // R1317: a carried row has `guardReached` only with the run that measured it.
+    return m.guardReached === true ? "reached-unnoticed" : "not-decided";
+  return survivorReachOf(
+    m.coverageAttribution,
+    guardEvidenceOf(m.guardObserved),
+    m.guardReached,
+    m.reachGrain,
+    m.carried === true,
+  );
+}
+
 /** What each `SurvivorReach` state means. Co-located with the type, as every registry here is. */
 export const REACH_INTERPRETATIONS: Record<SurvivorReach, Interpretation> = {
   "reached-unnoticed": {
@@ -3567,7 +3660,9 @@ function measuredExecutionContext(
       basis:
         "measured on al-runner v3 (R895, R-901): a test's GuiAllowed() answers Yes and a Confirm is " +
         "raised to the test's handler, so code behind GuiAllowed runs its client branch, unlike " +
-        "BC's fenced path (GuiAllowed=No); to run without a client set alRunnerV3.noClient (R-907)",
+        "BC's fenced path (GuiAllowed=No); to run without a client set alRunnerV3.noClient (R-907), " +
+        "which cannot be used where al-runner refuses the tests without a client because the login " +
+        "events are not pinned (upstream #10683, R1411)",
     };
   }
   // PR-479: bcdev-client runs a codeunit in a `/cs` web client session. Its GuiAllowed and ClientType are not measured
@@ -3908,6 +4003,7 @@ export function buildReport(statics: FoldStatics, events: readonly RunEvent[]): 
       ...(o.coverageAttribution !== undefined
         ? { coverageAttribution: o.coverageAttribution }
         : {}),
+      ...(o.coveredByStart !== undefined ? { coveredByStart: o.coveredByStart } : {}),
       ...(o.guardObserved !== undefined ? { guardObserved: o.guardObserved } : {}),
       // GH-24: the grain is a SITE property, off the manifest entry like `hangCapable` below.
       ...(o.mutant.reachGrain !== undefined ? { reachGrain: o.mutant.reachGrain } : {}),
@@ -4276,6 +4372,8 @@ export function buildReport(statics: FoldStatics, events: readonly RunEvent[]): 
     caveats.push("al-runner-v3-serve-default-fallback-warmup");
   // R907 - see CAVEAT_INTERPRETATIONS["al-runner-v3-coverage-off"].
   if ((input.caps.coverageOffFiles ?? []).length > 0) caveats.push("al-runner-v3-coverage-off");
+  // PR-739 - see CAVEAT_INTERPRETATIONS["al-runner-v3-measure-mode"].
+  if (input.caps.alRunnerMeasure !== undefined) caveats.push("al-runner-v3-measure-mode");
   // PR-381 (R1197) - see CAVEAT_INTERPRETATIONS["survivors-beside-unrun-tests"]. After the coverage-off
   // push above: the count's hint part reads it.
   // The field is filled for al-runner-v3 and bcdev (PR-387); the fold picks each backend's own list.
@@ -4329,7 +4427,10 @@ export function buildReport(statics: FoldStatics, events: readonly RunEvent[]): 
   if (input.resumedFrom !== undefined) caveats.push("resumed");
   // PR-595 (R1298): derived from the drift's FLIPS (the folded events), never from the warning code. An unknown
   // comparison alone is said in the field and the console, not as this caveat.
-  if ((input.resumeBaselineDrift?.tests.length ?? 0) > 0) caveats.push("resume-baseline-drift");
+  // R1298: only a flip that touches a mutant, or may: any other flip is in the field and the warning.
+  const drift = input.resumeBaselineDrift;
+  if (drift !== undefined && drift.mutants.length + drift.coverageUnknown.length > 0)
+    caveats.push("resume-baseline-drift");
   // PR-456: derived from the carried ROWS (`mutant-carried` with `acrossRestart`), never the warning code.
   if (input.carriedAcrossRestart !== undefined) caveats.push("resumed-across-restart");
   if (input.untargetedTriggerCount > 0) caveats.push("untargeted-triggers");
@@ -4485,6 +4586,10 @@ export function buildReport(statics: FoldStatics, events: readonly RunEvent[]): 
   const sessionKind = input.sessionKindSensitive;
   if (sessionKind !== undefined && sessionKind.backendSessionKind !== sessionKind.ciSessionKind)
     caveats.push("session-kind-mismatch");
+  // R1423: the one fact behind every way a session ends early. A session that finishes writes one row per planned
+  // mutant (1,824 of 1,824 stored runs), so fewer rows than planned means a part was never measured, whatever the cause.
+  const missingRows = Math.max(0, input.plannedMutants - input.outcomes.length);
+  const stop = input.timeBudget;
   const narrowed =
     input.only !== undefined ||
     // R221: an exclusion narrows the measured scope like any other filter, so `reliability` must
@@ -4504,7 +4609,13 @@ export function buildReport(statics: FoldStatics, events: readonly RunEvent[]): 
     // measurable sites, so they stay out of this.
     leftOutRows.length > 0 ||
     // R447: a site the hang checks refused (R196, R487/R501) was never mutated either.
-    hangRows.length > 0;
+    hangRows.length > 0 ||
+    missingRows > 0 ||
+    // R1423: three kinds that are a part even when every planned mutant has a row: a hybrid run's BC half, a quarantined
+    // session (its last row is the stranded one) and a slowdown stop (its window's rows are `error`).
+    input.hybrid !== undefined ||
+    input.quarantined !== undefined ||
+    stop?.stoppedByTierSlowdown !== undefined;
   // R190: a run that measured nothing is degraded whatever its baseline said.
   const degraded = !input.baselineGreen || allErrors;
   const reliability =
@@ -4544,7 +4655,7 @@ export function buildReport(statics: FoldStatics, events: readonly RunEvent[]): 
       ? `, ${input.lines.ranges.length} line range(s) only (${input.lines.excludedSiteCount} site(s) on other lines excluded)`
       : "") +
     (input.confirm !== undefined
-      ? `, ${input.confirm.selected.length} mutant(s) selected by --confirm-from (${input.confirm.excludedSiteCount} site(s) excluded)`
+      ? `, ${input.confirm.selected.length} mutant(s) selected by --confirm-from${input.confirm.noted !== undefined ? ` --confirm-noted ${input.confirm.noted}` : ""} (${input.confirm.excludedSiteCount} site(s) excluded)`
       : "");
   const refusedFilesText =
     refusedRows.length > 0
@@ -4562,6 +4673,15 @@ export function buildReport(statics: FoldStatics, events: readonly RunEvent[]): 
       : "") +
     (hangRows.length > 0
       ? `; ${sitesOf(hangRows)} hang-refused site(s) in ${hangRows.length} file(s) not mutated`
+      : "");
+  const partText =
+    (input.hybrid !== undefined ? "; only the mutants BC measured in a hybrid run" : "") +
+    (input.quarantined !== undefined ? "; quarantined before it finished" : "") +
+    (stop !== undefined && stop.afterMainPass !== true
+      ? `; stopped early${stop.baselineStopped !== undefined ? " inside a baseline" : ""}${stop.stoppedByTierSlowdown !== undefined ? ", with the slowdown window's mutants as errors" : ""}`
+      : "") +
+    (missingRows > 0
+      ? `; ${missingRows} of ${input.plannedMutants} planned mutant(s) are not in this report`
       : "");
   const refusedText =
     testPageRefusedTests.length > 0
@@ -4586,7 +4706,7 @@ export function buildReport(statics: FoldStatics, events: readonly RunEvent[]): 
     validity: {
       reliability,
       caveats,
-      scoreDescribes: `${scored} scored mutant(s) in ${scopeText}${refusedFilesText}${leftOutText}${baselineText}`,
+      scoreDescribes: `${scored} scored mutant(s) in ${scopeText}${refusedFilesText}${leftOutText}${partText}${baselineText}`,
       baselineTests: { total: input.baselineTests.length, failing: input.unsupportedTests.length },
       scoredMutants: { scored, recorded: input.outcomes.length },
       executionContexts,
@@ -4666,6 +4786,9 @@ export function buildReport(statics: FoldStatics, events: readonly RunEvent[]): 
     ...(input.caps.coverageOffFiles !== undefined
       ? { coverageOffFiles: input.caps.coverageOffFiles }
       : {}),
+    ...(input.caps.alRunnerMeasure !== undefined
+      ? { alRunnerMeasure: input.caps.alRunnerMeasure }
+      : {}), // PR-739
     baselineGreen: input.baselineGreen,
     batches: input.batches,
     counts,
@@ -4893,6 +5016,11 @@ export function renderConsole(r: SessionReport): string {
   if (!r.authoritative) {
     lines.push(`[backend: ${r.backend} — mock runtime, indicative]`);
   }
+  if (r.alRunnerMeasure !== undefined) {
+    lines.push(
+      `[MEASURE MODE (--al-runner-measure ${r.alRunnerMeasure}): a measurement of this al-runner build, not a gated run; compare only with the same value (PR-739)]`,
+    );
+  }
   if (r.validity.executionContexts.some((c) => c.isolateTests === true)) {
     lines.push("[--isolate-tests: every test ran alone; not comparable with a default run]");
   }
@@ -4968,8 +5096,13 @@ export function renderConsole(r: SessionReport): string {
       r.isolation === undefined
         ? ' Isolation "auto" scores most of them (R1102).'
         : ' They are in codeunits isolation "auto" kept on "test"; "method" runs them one test per session (R1102, #8218).';
+    const unchecked = r.mutants.filter((m) => m.failureNote?.includes(RECHECK_NOT_RUN_NOTE)).length;
+    const notRechecked =
+      unchecked > 0
+        ? ` The recheck did not run for ${unchecked} of them; each one's failureNote says why.`
+        : "";
     lines.push(
-      `at least ${withheld} of the ${r.counts.errors} error mutant(s) are withheld kills: a covering test failed under the mutant, but al-runner v3 did not trust the failure after an earlier test of its codeunit was refused, failed or ran out of time. The score leaves them out (validity.caveats "withheld-kills").${remedy}${notRunText !== undefined ? ` The score's survivors: ${notRunText}.` : ""}`,
+      `at least ${withheld} of the ${r.counts.errors} error mutant(s) are withheld kills: a covering test failed under the mutant, but al-runner v3 did not trust the failure after an earlier test of its codeunit was refused, failed or ran out of time. The score leaves them out (validity.caveats "withheld-kills").${notRechecked}${remedy}${notRunText !== undefined ? ` The score's survivors: ${notRunText}.` : ""}`,
     );
   }
   // R1131: rows not scored because the start WorkDate moved from the batch's baseline (ruling A).
@@ -5067,7 +5200,7 @@ export function renderConsole(r: SessionReport): string {
     const parts: string[] = [];
     if (drift.tests.length > 0)
       parts.push(
-        `${new Set(drift.tests.map((t) => t.test)).size} test(s) graded differently from an earlier carried run (${drift.mutants.length} mutant(s) may rest on the other grade${drift.coverageUnknown.length > 0 ? `; ${drift.coverageUnknown.length} red test(s) with no stored green coverage, their mutants not listed` : ""})`,
+        `${new Set(drift.tests.map((t) => t.test)).size} test(s) graded differently from an earlier carried run (${drift.mutants.length} mutant(s) depend on a test that turned red${drift.coverageUnknown.length > 0 ? `; ${drift.coverageUnknown.length} red test(s) with no stored green coverage, their mutants not listed` : ""})`,
       );
     if (drift.unknownRuns.length > 0)
       parts.push(
@@ -5395,7 +5528,42 @@ export function renderConsole(r: SessionReport): string {
   if (r.survivorsByProcedure.length > 0) {
     const shown = r.survivorsByProcedure.slice(0, 10);
     lines.push(`SURVIVORS BY PROCEDURE (${r.survivorsByProcedure.length} with survivors):`);
+    // PR-861: the two kinds of survivor need different work. A run that measured no reach says nothing about it.
+    const reachOf = new Map(
+      r.mutants
+        .filter((m) => m.verdict === "survived")
+        .map((m) => [`${m.file}::${m.mutantCode}`, survivorReachOfRow(m)] as const),
+    );
+    const countReach = (reaches: Iterable<SurvivorReach | undefined>) => {
+      const n = { unreached: 0, reached: 0, unknown: 0 };
+      for (const reach of reaches) {
+        if (reach === "covered-but-unreached" || reach === "unreached-and-uncovered") n.unreached++;
+        else if (reach === "reached-unnoticed") n.reached++;
+        else n.unknown++;
+      }
+      return n;
+    };
+    const all = countReach(reachOf.values());
+    const measured = all.unreached + all.reached > 0;
+    if (measured) {
+      const parts = [
+        ...(all.unreached > 0
+          ? [`${all.unreached} never reached: no test ran the changed code, so add a test case`]
+          : []),
+        ...(all.reached > 0
+          ? [`${all.reached} reached: tests ran it and still passed, so check its result`]
+          : []),
+        ...(all.unknown > 0 ? [`${all.unknown} unknown`] : []),
+      ];
+      lines.push(`  ${parts.join("; ")}. See each: lethal explain <report.json> --suggest`);
+    }
     for (const g of shown) {
+      const n = countReach(g.survivorCodes.map((c) => reachOf.get(`${g.file}::${c}`)));
+      const split = [
+        ...(n.unreached > 0 ? [`${n.unreached} never reached`] : []),
+        ...(n.unknown > 0 ? [`${n.unknown} unknown`] : []),
+      ];
+      const reachNote = measured && split.length > 0 ? ` (${split.join(", ")})` : "";
       const where =
         g.procedureName !== ""
           ? g.procedureName
@@ -5403,7 +5571,7 @@ export function renderConsole(r: SessionReport): string {
             ? g.coverageArmNames.join("/")
             : "<object>";
       lines.push(
-        `  ${g.survived.toString().padStart(3)} survived  ${g.codeunitName}.${where}  (${g.killed} killed, ${g.noCoverage} no-coverage)`,
+        `  ${g.survived.toString().padStart(3)} survived${reachNote}  ${g.codeunitName}.${where}  (${g.killed} killed, ${g.noCoverage} no-coverage)`,
       );
     }
     if (r.survivorsByProcedure.length > shown.length) {
@@ -5477,7 +5645,7 @@ export function renderConsole(r: SessionReport): string {
   // PR-171: the confirm axis. The score covers the selected mutants only; the merge joins it to v3's.
   if (r.confirm !== undefined) {
     lines.push(
-      `NARROWED (--confirm-from): ${r.confirm.selected.length} mutant(s) selected from ${r.confirm.inputPath} (sha256 ${r.confirm.inputSha256.slice(0, 12)}) — ${r.confirm.excludedSiteCount} mutation site(s) were excluded. The score above covers those mutants ONLY, it is not a project score. Join it to the v3 report with \`lethal confirm-merge\`.`,
+      `NARROWED (--confirm-from${r.confirm.noted !== undefined ? ` --confirm-noted ${r.confirm.noted}` : ""}): ${r.confirm.selected.length} mutant(s) selected from ${r.confirm.inputPath} (sha256 ${r.confirm.inputSha256.slice(0, 12)}) — ${r.confirm.excludedSiteCount} mutation site(s) were excluded. The score above covers those mutants ONLY, it is not a project score. Join it to the v3 report with \`lethal confirm-merge\`.`,
     );
   }
   // Same reasoning as NOT INSTRUMENTED above: a qualifier on the score belongs next to the score.
@@ -5511,17 +5679,23 @@ export function renderConsole(r: SessionReport): string {
     if (slow !== undefined) {
       // PR-466 (R1228): a spent budget, not a quarantine. N1/N2: nothing here speaks for rows BEFORE the window
       // (the ratios rose for hours before the stop in the measurements); kill confirmation guards those.
-      const inWindow = r.mutants.filter(
-        (m) => m.failureNote?.startsWith(TIER_SLOWDOWN_REASON_PREFIX) === true,
-      ).length;
+      // R1365: counted by the window, not by the note (a lost batch's or a cause-less error's own note hid rows). A
+      // report written before the field keeps the note count it was shown with then.
+      const inWindow =
+        slow.rowsInWindow ??
+        r.mutants.filter((m) => m.failureNote?.startsWith(TIER_SLOWDOWN_REASON_PREFIX) === true)
+          .length;
       lines.push(
         `STOPPED BY THE TIER-SLOWDOWN STOP (a first cut, R1228): passing tests ran at ${slow.median.toFixed(1)}× their baseline own duration (the median of the last ${slow.rows} passing rows over ${Math.round(slow.spanMs / 60_000)} min, host CPU pressure ${slow.psi.toFixed(1)}%), so the session stopped scheduling. Mutant rows after row ${slow.afterMutantId} (events after ${slow.afterSeq}) are in this report as error: ${inWindow} row(s) in the window. Continue with --resume, which re-runs them. This says nothing about verdicts before the window.`,
         `${r.timeBudget.unscheduledCount} mutant(s) of the batch it stopped in were left out of this report, apart from those ${inWindow} row(s), and ${r.timeBudget.batchesNotStarted} later batch(es) never started (their mutants are not counted): none of them are survivors, and none are in the score.`,
       );
-      // NIT 5: a window that starts at the first mutant leaves a report of errors only: "nothing scored" (exit 4) wins.
-      if (inWindow > 0 && inWindow === r.mutants.length) {
+      // NIT 5: a report of errors only: "nothing scored" (exit 4) wins. R1384: decided by `all-errors` (the exit code's
+      // own test), not by the window count: an earlier window or carried error rows are errors outside the count.
+      if (inWindow > 0 && r.validity.caveats.includes("all-errors")) {
         lines.push(
-          "NOTHING SCORED: every mutant in this report is in the slowdown window, so all of them read as error and the run measured nothing before it (exit code 4, not the time-budget one). Continue with --resume.",
+          inWindow === r.mutants.length
+            ? "NOTHING SCORED: every mutant in this report is in the slowdown window, so all of them read as error and the run measured nothing before it (exit code 4, not the time-budget one). Continue with --resume."
+            : `NOTHING SCORED: every mutant in this report is an error (${inWindow} in the slowdown window, the rest before it or carried from an earlier run), so the run measured nothing (exit code 4, not the time-budget one). Continue with --resume.`,
         );
       }
     } else if (churn !== undefined) {
@@ -5600,6 +5774,8 @@ export function renderConsole(r: SessionReport): string {
       `COVERAGE FALLBACK: ${r.untargetedTriggerCount} table trigger mutant(s) coverage could place nowhere — each was run against every green test rather than against an attributed set.`,
     );
   }
+  const unreached = unreachedTableLine(r.mutants);
+  if (unreached !== undefined) lines.push(unreached);
   // R896: which test codeunits the auto isolation moved, next to the score it shapes.
   if (r.isolation !== undefined) {
     const switched = r.isolation.codeunits.filter((c) => c.chosen === "method").length;

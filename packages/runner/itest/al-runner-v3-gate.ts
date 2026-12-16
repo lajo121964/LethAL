@@ -19,11 +19,25 @@ import {
   ENTRY_CARRY_PREFIX,
   STOP_EARLIER_KILLER_FACT,
   STOP_GROUPS_FACT,
+  TAIL_CUT_FACT,
+  TAIL_CUT_WEAK,
   V3_ENTRY_FACTS,
 } from "../src/al-runner-v3-contract";
 import { applyTPin, pinnedFactMatches } from "../src/al-runner-v3-pins";
 import type { V3BuildPin, XbPin } from "../src/al-runner-v3-pins";
 import { AlRunnerV3CoverageJoinError } from "../src/al-runner-v3-sleep";
+import {
+  SR_CARRY_FILES,
+  SR_CARRY_TABLE,
+  SR_FIRST_FILES,
+  SR_FIRST_TABLE,
+  type SrReport,
+  V3_SR_LEG,
+  judgeEmptyTestAnswers,
+  judgeMainPassKills,
+  judgeShapedLeg,
+  srSourcesSha256,
+} from "./alrunner-v3-legs";
 import { GateWarningsMismatchError, OBSERVE_WARNINGS_ENV, gateEndLine } from "./gate-warnings";
 import { bareHashRows, compareMutants } from "./mutant-equality";
 import type { MutantComparison, NormalizedMutant } from "./mutant-equality";
@@ -630,7 +644,7 @@ export function knownDifferencesRefusal(
 
 /**
  * Leg C's defect facts: each must read `defect-present` (r6; `none-selected-exit` since r7, R632;
- * `refusal-row-shape` since r9, R639). Every other fact of the 53 is a contract or capability fact and
+ * `refusal-row-shape` since r9, R639). Every other fact of the 54 is a contract or capability fact and
  * must read `matches`, except the warn facts.
  */
 export const V3_DEFECT_FACTS = [
@@ -657,9 +671,14 @@ export const V3_DEFECT_FACTS = [
  * fact and stop-groups. PR-442: 52, the 14 `entry-no-cross-*` facts (`V3_ENTRY_FACTS`, outside
  * `V3_CAPABILITY_FACTS`; a `diverged` only prints `al-runner-v3-entry-carry` or `al-runner-v3-entry-probe-dead`).
  * PR-452: 53, the fact `stop-groups-earlier-killer` (`STOP_EARLIER_KILLER_FACT`, gate-only; a `diverged` only prints
- * `al-runner-v3-stop-groups-earlier-killer-moved`).
+ * `al-runner-v3-stop-groups-earlier-killer-moved`). R1390: 54, the fact `tail-cut-keeps-rows` (`TAIL_CUT_FACT`,
+ * gate-only; its `diverged` is a gate-fail, and a `matches` with the `TAIL_CUT_WEAK` note prints
+ * `al-runner-v3-tail-cut-fact-weak`). R1389: 55, the fact `serve-keep-clean` (`KEEP_CLEAN_FACT`, gate-only; its `unclean`
+ * is a gate-fail, so it must never join `V3_WARN_FACTS`). R1427, R1431: 58, three `V3_COVERAGE_FACTS`
+ * (gate-only; a `diverged` is a gate-fail: a build that loses a trigger's coverage line can hide a kill). R1434: 59, the
+ * fourth of them, `coverage-empty-test-entry`.
  */
-export const V3_LEG_C_FACTS = 53;
+export const V3_LEG_C_FACTS = 59;
 
 /** F4 (R639): leg C's per-fact log line, with `measured` whole. */
 export const legCFactLine = (f: {
@@ -688,6 +707,7 @@ export function classifyLegC(
     readonly verdict: string;
     readonly measured?: string;
     readonly reference?: string;
+    readonly notes?: readonly string[];
   }>,
   defects: readonly string[],
   count: number,
@@ -703,6 +723,8 @@ export function classifyLegC(
   let held = false;
   for (const f of facts) {
     const want = defects.includes(f.fact) ? "defect-present" : "matches";
+    // R1389: for a person to act on; a note changes no outcome.
+    lines.push(...(f.notes ?? []));
     // R586c: a pinned fact that reads exactly as pinned is accepted. B1: one that does not is
     // judged by today's rules and then forced to at least `held` (the old reading means the build
     // moved back, which today's rules would pass).
@@ -715,6 +737,13 @@ export function classifyLegC(
       lines.push(`pin-mismatch: ${f.fact}: pinned ${p.verdict}, read ${f.verdict}`);
       held = true;
     }
+    // R1390: a `matches` that proves little changes no outcome, but whoever moves `current` must see it, and file it.
+    if (
+      f.fact === TAIL_CUT_FACT &&
+      f.verdict === want &&
+      f.measured?.includes(TAIL_CUT_WEAK) === true
+    )
+      lines.push(`al-runner-v3-tail-cut-fact-weak: ${f.fact}: ${TAIL_CUT_WEAK}`);
     if (f.verdict === want) continue;
     // R633 I1: what v3 returned, so the receipt itself carries the evidence.
     const m = f.measured !== undefined ? ` (measured ${f.measured.slice(0, 300)})` : "";
@@ -784,6 +813,11 @@ export function classifyLegC(
     } else if (want === "defect-present" && f.verdict === "gone") {
       held = true;
       lines.push(`held: ${f.fact}: defect-present -> gone (an upstream fix; re-pre-commit)${m}`);
+    } else if (f.verdict === "unclean") {
+      fail = true;
+      lines.push(
+        `gate-fail: ${f.fact}: unclean (a kept refusal leaves state behind, which can give a wrong verdict; if this build is already gated, its .gated stays and sessions go on using it: tell the orchestrator at once; R1389)${m}`,
+      );
     } else {
       fail = true;
       lines.push(`gate-fail: ${f.fact}: ${f.verdict}, pre-committed ${want}${m}`);
@@ -950,7 +984,8 @@ export function v3GateBackendCfg(
     // the fixtures need none, and every call carries --no-download as it did before R885.
     downloadDemoData: false,
     // R886: the frozen figures were measured with no .NET sidecar; a pinned build's own sidecar
-    // would be picked up by default and could turn a refusal into a run. Off, explicitly.
+    // would be picked up by default and could turn a refusal into a run. None is passed, and the gate runs a copy with none
+    // beside it; no leg's AL makes a .NET call, so al-runner's embedded helper never starts either (R1351).
     dotnetSidecar: false,
     isolation: "test", // R890: the gate keeps `--isolation test`, explicitly
     // PR-679: every frozen figure was measured with the group echoes, and a re-gate of `current` would otherwise drop
@@ -1013,6 +1048,48 @@ export class V3LegEnvironment extends Error {
     super(message);
     this.name = "V3LegEnvironment";
   }
+}
+
+/**
+ * Leg SR's three sessions (PR-537; R1431). Each is judged and its failures are printed BEFORE the next one starts. So when a
+ * later one throws, the earlier failures are in the log, and the leg is a `V3LegFailure` that names the first of them. With the
+ * earlier ones good, the session's error goes on as it is.
+ */
+export async function judgeShapedSessions<R extends SrReport>(
+  run: {
+    readonly sr: () => Promise<R>;
+    readonly first: () => Promise<R>;
+    /** R1434: the stdout lines of SR-first's daemons, complete when `first` ends. */
+    readonly firstAnswers: readonly string[];
+    readonly carry: () => Promise<R>;
+  },
+  log: (line: string) => void,
+): Promise<{ readonly sr: R; readonly first: R; readonly carry: R }> {
+  let fail: string | undefined;
+  const one = async (name: string, go: () => Promise<R>, judge: (r: R) => readonly string[]) => {
+    let r: R;
+    try {
+      r = await go();
+    } catch (e) {
+      if (fail === undefined) throw e;
+      log(`    - ${name}: the session threw: ${String(e)}`);
+      throw new V3LegFailure(fail);
+    }
+    const fails = judge(r);
+    for (const f of fails) log(`    - ${f}`);
+    fail ??= fails[0];
+    return r;
+  };
+  const sr = await one(V3_SR_LEG, run.sr, (r) => judgeShapedLeg(r, srSourcesSha256()));
+  const first = await one(SR_FIRST_TABLE.session, run.first, (r) => [
+    ...judgeMainPassKills(r, srSourcesSha256(SR_FIRST_FILES), SR_FIRST_TABLE),
+    ...judgeEmptyTestAnswers(run.firstAnswers),
+  ]);
+  const carry = await one(SR_CARRY_TABLE.session, run.carry, (r) =>
+    judgeMainPassKills(r, srSourcesSha256(SR_CARRY_FILES), SR_CARRY_TABLE),
+  );
+  if (fail !== undefined) throw new V3LegFailure(fail);
+  return { sr, first, carry };
 }
 
 /**

@@ -63,6 +63,7 @@ import {
   slotHeld,
   trySlots,
 } from "./corpus-snapshot.ts";
+import { heatCapVerdict } from "./heat-rule.ts";
 import { readSlotClass, writeSlotClass } from "./heavy-slot-class.ts";
 
 export interface LoadSample {
@@ -132,7 +133,7 @@ export interface TimingMeta {
 }
 
 const SERVE_LINE =
-  /serve-entries \(R635\): daemons (\d+), cached:false \d+, requests warm-up (\d+) \/ prefetch \d+ \/ live (\d+) \/ coverage (\d+) \/ echo (\d+), entries sent (\d+), echo mismatches \d+, kill pairs (\d+) .*?; wall ms warm-up (\d+) \/ prefetch (\d+) \/ live (\d+) \/ windows (\d+) \(coverage (\d+), echo (\d+)\) \/ bound (\d+) over (\d+) checks/;
+  /serve-entries \(R635\): daemons (\d+), cached:false \d+, requests warm-up (\d+) \/ prefetch \d+ \/ live (\d+) \/ coverage (\d+) \/ echo (\d+), entries sent (\d+)(?: \(not counted: [^)]*\(s\)[^)]*\))?, echo mismatches \d+, kill pairs (\d+) .*?; wall ms warm-up (\d+) \/ prefetch (\d+) \/ live (\d+) \/ windows (\d+) \(coverage (\d+), echo (\d+)\) \/ bound (\d+) over (\d+) checks/;
 
 /** The serve-entries counters line the backend prints on close, or `undefined` (one-shot). */
 export function parseServeStats(stderr: string): ServeStats | undefined {
@@ -325,16 +326,27 @@ function availGb(): number {
   return m === null ? 0 : Number(m[1]) / 1024 / 1024;
 }
 
-/** corpus-snapshot's count: other held slots plus runner/corpus jobs in no slot (ours excluded). */
-function otherHeavy(): { n: number; refuse: boolean } {
-  const held = SLOTS.filter((s) => s !== MY_SLOT && slotHeld(LOCKS, s));
+/**
+ * corpus-snapshot's count: other held slots plus runner/corpus jobs in no slot (ours excluded). R1378: the heat rule's
+ * job-count cap refuses too (`cap` holds its line), as heavy-slot's guard and corpus-snapshot's in-slot guard do.
+ */
+export function otherHeavy(
+  locks: string = LOCKS,
+  mine: number = MY_SLOT,
+): { n: number; refuse: boolean; cap: string | undefined } {
+  const held = SLOTS.filter((s) => s !== mine && slotHeld(locks, s));
   const pids = held
-    .map((s) => Number(readFileSync(join(LOCKS, `heavy.${s}`), "utf8").trim()))
+    .map((s) => Number(readFileSync(join(locks, `heavy.${s}`), "utf8").trim()))
     .filter((p) => !Number.isNaN(p));
   const ps = spawnSync("ps", ["-eo", "pid,ppid,pgid,args"], { encoding: "utf8" }).stdout;
-  const classes = held.map((s) => readSlotClass(LOCKS, s));
+  const classes = held.map((s) => readSlotClass(locks, s));
   const v = heavyVerdict(parsePs(ps), process.pid, pids, held.length, false, classes);
-  return { n: held.length + v.foreign.length, refuse: v.refuse };
+  const c = heatCapVerdict(held);
+  return {
+    n: held.length + v.foreign.length,
+    refuse: v.refuse || c.refuse,
+    cap: c.refuse ? c.message : undefined,
+  };
 }
 
 function sampleLoad(): LoadSample {
@@ -404,7 +416,7 @@ function subjects(o: {
     coverage,
     environment: "saas", // R938: stated (an unknown one is refused); saas is what these timings ran under
     downloadDemoData: false, // R885: a timing run measures v3, not the network
-    dotnetSidecar: false, // R886: and not a sidecar's start-up
+    dotnetSidecar: false, // R886: passes no sidecar (al-runner still picks its own for a .NET call, R1351)
     isolation: "test", // R896: the timings were measured under test; the default is now auto
     recheckWithheldKills: false, // PR-182: the recheck is on by default now; the timings were measured without it
     ...(o.cacheDir !== undefined ? { cacheDir: o.cacheDir } : {}),
@@ -523,21 +535,34 @@ async function runOne(s: Subject, rep: number, out: string, scratch: string): Pr
 }
 
 /**
+ * One try for a heavy slot (R1375): `trySlots` runs the heat rule first. The exit code to end with, or "wait": every slot
+ * held, the in-slot guard said retry (HEAVY_GUARD_EXIT), or still hot (75). No heat sensor ends with 2, never a wait.
+ */
+export function slotAttempt(lockDir: string, cmd: (slot: number) => string[]): number | "wait" {
+  const r = trySlots(lockDir, cmd, true);
+  if (r === null) return "wait";
+  if ("heat" in r) return r.heat === 75 ? "wait" : 2;
+  return r.code === HEAVY_GUARD_EXIT ? "wait" : r.code;
+}
+
+/**
  * Runs this script again under `flock` on the first free heavy slot (corpus-snapshot's `trySlots`).
  * Waits while none is free, under 10 GB is available, or the in-slot guard exits HEAVY_GUARD_EXIT.
  */
 async function underHeavySlot(argv: readonly string[]): Promise<never> {
   for (;;) {
     if (availGb() >= 10) {
-      const r = trySlots(
-        LOCKS,
-        (slot) => ["env", `V3_TIMING_SLOT=${slot}`, process.execPath, import.meta.path, ...argv],
-        true,
-      );
-      if (r !== null && r.code !== HEAVY_GUARD_EXIT) process.exit(r.code);
+      const r = slotAttempt(LOCKS, (slot) => [
+        "env",
+        `V3_TIMING_SLOT=${slot}`,
+        process.execPath,
+        import.meta.path,
+        ...argv,
+      ]);
+      if (r !== "wait") process.exit(r);
     }
     console.error(
-      "v3-timing: no free heavy slot, under 10 GB available, or the heavy-job cap reached; waiting 30 s",
+      "v3-timing: no free heavy slot, under 10 GB available, still hot, or the heavy-job cap reached; waiting 30 s",
     );
     await Bun.sleep(30_000);
   }
@@ -575,6 +600,7 @@ async function main(argv: readonly string[]): Promise<void> {
     writeSlotClass(LOCKS, MY_SLOT, "other"); // R905: v3 timing is not BaseApp-class
     const g = otherHeavy();
     if (g.refuse) {
+      if (g.cap !== undefined) console.error(g.cap);
       console.error(`v3-timing: ${g.n} other heavy job(s), at the cap; giving the slot back`);
       process.exit(HEAVY_GUARD_EXIT);
     }

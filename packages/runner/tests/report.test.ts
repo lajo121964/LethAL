@@ -245,6 +245,7 @@ describe("Caveat union", () => {
       "al-runner-v3-serve-default-fallback": true,
       "al-runner-v3-serve-default-fallback-warmup": true,
       "al-runner-v3-coverage-off": true,
+      "al-runner-v3-measure-mode": true,
       "time-budget-reached": true,
       "nondebuggable-no-coverage": true,
       "withheld-kills": true,
@@ -262,7 +263,7 @@ describe("Caveat union", () => {
       "prune-audit-mismatch": true,
       "bc-reach-prune-sampled": true,
     };
-    expect(Object.keys(all).length).toBe(52); // PR-537: + shaped-recheck-kills; PR-538: + alone-recheck-verdicts; PR-584: + run-timings-void; PR-595: + resume-baseline-drift; PR-596: + recheck-budget-exhausted; PR-658: + run-froze; PR-671: + prune-audit-mismatch, + bc-reach-prune-sampled
+    expect(Object.keys(all).length).toBe(53); // PR-537: + shaped-recheck-kills; PR-538: + alone-recheck-verdicts; PR-584: + run-timings-void; PR-595: + resume-baseline-drift; PR-596: + recheck-budget-exhausted; PR-658: + run-froze; PR-671: + prune-audit-mismatch, + bc-reach-prune-sampled; PR-739: + al-runner-v3-measure-mode
   });
 });
 
@@ -469,8 +470,21 @@ describe("buildReport: hangCapable travels the site property path (R196)", () =>
     expect(r.validity.caveats).toContain("resume-baseline-drift");
     const out = renderConsole(r);
     expect(out).toContain(
-      "resume baseline drift: 1 test(s) graded differently from an earlier carried run (3 mutant(s) may rest on the other grade; 1 red test(s) with no stored green coverage, their mutants not listed); run(s) 1 stored no baseline to compare (unknown, not unchanged); the resume chain reaches a run stored before PR-595 (earlier runs not compared). See resumeBaselineDrift (R1298).",
+      "resume baseline drift: 1 test(s) graded differently from an earlier carried run (3 mutant(s) depend on a test that turned red; 1 red test(s) with no stored green coverage, their mutants not listed); run(s) 1 stored no baseline to compare (unknown, not unchanged); the resume chain reaches a run stored before PR-595 (earlier runs not compared). See resumeBaselineDrift (R1298).",
     );
+    // R1298: a flip that touches no mutant is in the field, with no caveat.
+    const untouched = buildReport(
+      STATICS,
+      seq([
+        drift({
+          batchIndex: 0,
+          tests: [{ test: "T.Pond", now: "green", earlier: [{ runId: 2, grade: "not-green" }] }],
+        }),
+        ...base,
+      ]),
+    );
+    expect(untouched.resumeBaselineDrift?.tests).toHaveLength(1);
+    expect(untouched.validity.caveats).not.toContain("resume-baseline-drift");
     // Unknown only: the field and the line, no caveat. No event: neither.
     const unknown = buildReport(
       STATICS,
@@ -609,6 +623,24 @@ describe("buildReport: hangCapable travels the site property path (R196)", () =>
       expect(r.validity.caveats).not.toContain(code);
       expect("coverageOffFiles" in r).toBe(false);
       expect(renderConsole(r)).not.toContain("COVERAGE OFF");
+    });
+
+    // PR-739: a measure-mode run carries the field, the caveat and the banner; a normal run none of them.
+    test("PR-739: --al-runner-measure marks the report, its caveats and the console", () => {
+      const measured = buildReport(
+        { ...STATICS, caps: { ...STATICS.caps, kind: "al-runner-v3", alRunnerMeasure: "pin:x" } },
+        base,
+      );
+      expect(measured.alRunnerMeasure).toBe("pin:x");
+      expect(measured.validity.caveats).toContain("al-runner-v3-measure-mode");
+      expect(renderConsole(measured)).toContain("[MEASURE MODE (--al-runner-measure pin:x)");
+      const normal = buildReport(
+        { ...STATICS, caps: { ...STATICS.caps, kind: "al-runner-v3" } },
+        base,
+      );
+      expect("alRunnerMeasure" in normal).toBe(false);
+      expect(normal.validity.caveats).not.toContain("al-runner-v3-measure-mode");
+      expect(renderConsole(normal)).not.toContain("MEASURE MODE");
     });
   });
 

@@ -1192,14 +1192,66 @@ export function adoptV3Pin(version: string, binarySha256: string, from: string):
 /** Tests only: `adoptV3Pin` is process state. */
 export function resetAdoptedV3Pins(): void {
   adoptedPins.clear();
+  measurePins.clear();
+}
+
+/** PR-739: `--al-runner-measure`'s facts value: no pin, or one live hand pin by id. */
+export type V3MeasureFacts = "none" | `pin:${string}`;
+
+/** PR-739: the hand pin id a facts value names, or `undefined` for `none`. */
+export function measurePinOf(facts: V3MeasureFacts): string | undefined {
+  return facts === "none" ? undefined : facts.slice("pin:".length);
+}
+
+/** PR-739: `--al-runner-measure`'s pin per build key; `null` is `none`. Wins over every other pin. */
+const measurePins = new Map<string, string | null>();
+
+/**
+ * PR-739 (spec §3.2, review B1): in measure mode this build is read ONLY by the pin the facts value
+ * names (`pin` for `pin:<id>`, `undefined` for `none`), never by its own hand pin or manifest row,
+ * so two builds measured under one facts value take one path. `undefined` with `measure: false`
+ * clears it, for a normal session of the same bytes in the same process.
+ */
+export function setV3MeasurePin(
+  version: string,
+  binarySha256: string,
+  measure: { readonly on: boolean; readonly pin?: string },
+): void {
+  const key = `${version}|${binarySha256}`;
+  if (!measure.on) {
+    measurePins.delete(key);
+    return;
+  }
+  const problem = measure.pin === undefined ? undefined : v3MeasurePinProblem(measure.pin);
+  if (problem !== undefined) throw new Error(problem);
+  measurePins.set(key, measure.pin ?? null);
+}
+
+/** PR-739: why hand pin `id` cannot be a `pin:` facts value, or `undefined` when it can. */
+export function v3MeasurePinProblem(id: string): string | undefined {
+  const root = handV3Pin(id);
+  if (root !== undefined && root.frozen === undefined) return undefined;
+  return `al-runner-v3-measure-pin: "${id}" is ${root === undefined ? "no pin in this checkout" : "a frozen pin (PR-209 amendment 10)"}; --al-runner-measure pin:<id> takes a live hand pin id`;
 }
 
 /**
  * The pin for this exact binary: the version line AND the sha256 must both be equal. A hand pin wins,
  * then a committed gated build, then an adopted one (R814). Those two answer with the hand pin's
- * readings, the same objects, under that hand pin's id.
+ * readings, the same objects, under that hand pin's id. PR-739: a measure-mode build answers only
+ * by its measure pin (`setV3MeasurePin`).
  */
 export function findV3Pin(version: string, binarySha256: string): V3BuildPin | undefined {
+  const key = `${version}|${binarySha256}`;
+  if (measurePins.has(key)) {
+    const from = measurePins.get(key);
+    const root = from === undefined || from === null ? undefined : handV3Pin(from);
+    return root === undefined ? undefined : { ...root, version, binarySha256 };
+  }
+  return ownV3Pin(version, binarySha256);
+}
+
+/** PR-739: the build's own pin, measure mode aside (for the "own pin ignored" notice). */
+export function ownV3Pin(version: string, binarySha256: string): V3BuildPin | undefined {
   const hand = V3_BUILD_PINS.find((p) => p.version === version && p.binarySha256 === binarySha256);
   if (hand !== undefined) return hand;
   const from =
@@ -1307,12 +1359,22 @@ export const ECHO_DROP_FACT = "echo-drop-leg";
 
 /**
  * PR-680 (r5b): leg EM's two facts, one per set of paths a mutant request can be on with a PASSED sidecar: the sidecar
- * (`echo-drop:sidecar`), the sidecar and stop groups (`echo-drop:sidecar+stop`). A request drops its echoes only when the
- * key of its EXACT set reads `matches`. The sets `{}` and `{stop}` have no key: they never lift (the embedded helper,
- * PR-688), except `{}` under PR-679's own rule in a leg-ED or test session that rules the helper out.
+ * (`echo-drop:sidecar+timeout-stop`), the sidecar and stop groups (`echo-drop:sidecar+stop`). A request drops its echoes
+ * only when the key of its EXACT set reads `matches`. The sets `{}` and `{stop}` have no key: they never lift (the embedded
+ * helper, PR-688), except `{}` under PR-679's own rule in a leg-ED or test session that rules the helper out.
+ * PR-865 (R1413): the no-stop set's requests carry `stopAfterTimeout`, so its key is a new one (`ECHO_SIDECAR_OLD_KEY`).
  */
-export const ECHO_MODE_FACTS = ["echo-drop:sidecar", "echo-drop:sidecar+stop"] as const;
+export const ECHO_MODE_FACTS = [
+  "echo-drop:sidecar+timeout-stop",
+  "echo-drop:sidecar+stop",
+] as const;
 export type EchoModeFact = (typeof ECHO_MODE_FACTS)[number];
+
+/**
+ * PR-865: the no-stop set's key in records written before it. Leg EM no longer measures it. A record that has only this
+ * key keeps its behaviour: the echoes go, the request carries no `stopAfterTimeout`, and a cut is sent again with echoes.
+ */
+export const ECHO_SIDECAR_OLD_KEY = "echo-drop:sidecar";
 
 /** PR-680: the key of a request's set; `undefined` for a set that has none (`{}` and `{stop}`: never lifted by a key). */
 export function echoModeKeyFor(set: {
@@ -1320,7 +1382,7 @@ export function echoModeKeyFor(set: {
   readonly stop: boolean;
 }): EchoModeFact | undefined {
   if (set.sidecar && set.stop) return "echo-drop:sidecar+stop";
-  if (set.sidecar) return "echo-drop:sidecar";
+  if (set.sidecar) return "echo-drop:sidecar+timeout-stop";
   return undefined;
 }
 

@@ -297,6 +297,10 @@ describe("PR-479: the built backend", () => {
       expect(() => backendOf({ clientMode: true, coverageMode })).toThrow(
         ClientCoverageModeRefusedError,
       );
+    // R1256. Red: drop the words in brackets from the refusal in the BcDevMcpBackend constructor.
+    expect(() => backendOf({ clientMode: true, coverageMode: "fenced" })).toThrow(
+      /experimental: a download cut between two rows is not noticed, R1256/,
+    );
     const headless = backendOf({ coverageMode: "fenced" }).capabilities();
     expect(headless.kind).toBe("bcdev");
     expect(headless.coverage).toBe("fenced");
@@ -726,6 +730,13 @@ describe("PR-479: a client session", () => {
     expect(i.basis).toBe("R1170");
   });
 
+  // Red: drop the R1256 sentence from the caveat's meaning in report.ts.
+  test("R1256: client-mode-risks says that a coverage download cut between two rows is not noticed", () => {
+    const m = CAVEAT_INTERPRETATIONS["client-mode-risks"].meaning;
+    expect(m).toContain("a coverage download cut between two rows is not noticed");
+    expect(m).toContain("may read `no-coverage` or `survived` wrongly");
+  });
+
   // Red: drop the two sentences from the caveat's meaning in report.ts.
   test("amendment 7: the caveat says the killer is the first failing method and that a codeunit's methods share one isolation", () => {
     const m = CAVEAT_INTERPRETATIONS["client-mode-risks"].meaning;
@@ -832,6 +843,7 @@ describe("PR-479: a client session", () => {
     ["--exclude-test", { excludeTests: ["Alpha Tests.A1"] }, ClientModeRefusedError],
     ["workers above 1", { workers: 2 }, ClientModeRefusedError],
     ["--no-kill-ledger", { killLedger: false }, KillLedgerFlagBackendError],
+    ["--kill-ledger", { killLedger: true }, KillLedgerFlagBackendError],
     ["--confirm-from", { confirm: {} as never }, ClientNeverMixedError],
     ["--stop-hung-sessions", { stopHungSessions: true }, ClientModeRefusedError],
     // PR-466, merged in: the tier-slowdown monitor watches headless bcdev runs only.
@@ -865,7 +877,7 @@ describe("PR-479: a client session", () => {
   });
 
   // Red: drop `|| isBcdevClient(caps.kind)` from `killLedgerOff` (orchestrator.ts): the client rows read [Z1, A1, A1, Z1].
-  test("R197's ledger and R1174's re-walk are off on a client run; a headless run on the same rig has both", async () => {
+  test("R197's ledger and R1174's re-walk are off on a client run; a headless --kill-ledger run on the same rig has both", async () => {
     const client = new Stub(CLIENT);
     const c = await session(client);
     expect(c.report.mutants.find((m) => m.mutantCode === "M0002")?.verdict).toBe("survived");
@@ -874,7 +886,7 @@ describe("PR-479: a client session", () => {
     expect(client.runsOf("M0003")).toEqual(["A1", "Z1"]);
     c.store.close();
     const headless = new Stub({ ...HEADLESS, coverage: "none" });
-    const h = await session(headless);
+    const h = await session(headless, { killLedger: true });
     expect(headless.runsOf("M0002")).toEqual(["Z1", "A1", "A1", "Z1"]);
     h.store.close();
   });

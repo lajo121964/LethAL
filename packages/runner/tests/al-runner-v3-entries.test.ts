@@ -1330,6 +1330,32 @@ describe("7: selector parity: v2's staged resource selector bytes, and the echo"
     ).toBe("gone");
   });
 
+  // PR-918. Red: stage() without the `loginReplay` argument.
+  test("PR-918: with loginReplay on, serve-entries stages the login-replay selector, its echo and the three files", async () => {
+    const r = await rig({
+      extra: { loginReplay: true },
+      appExtra: { application: "28.0.0.0" }, // the System Application dependency the selector needs
+    });
+    const active = join(r.l.scratch, "active");
+    expect(await readFile(join(active, "MutationSelector.Codeunit.al"), "utf8")).toBe(
+      emitResourceSelector({
+        objectId: SELECTOR_ID,
+        artifactId: ARTIFACT,
+        targetAppId: "",
+        loginReplay: true,
+      }),
+    );
+    expect(await readFile(join(active, SELECTOR_ECHO_FILENAME), "utf8")).toBe(
+      emitSelectorEcho(ECHO, true),
+    );
+    const res = (n: string) => readFile(join(active, "LethALResources", n), "utf8");
+    expect([await res("active-mutant.txt"), await res("start-mutant.txt")]).toEqual([
+      "NONE",
+      "NONE",
+    ]);
+    expect(await res("login-ids.txt")).toBe("\n");
+  });
+
   test("assertBound refuses a resource file that is not NONE between requests", async () => {
     const r = await readyRig({ mutants: [] });
     await writeFile(resourceFile(join(r.l.scratch, "active")), "M0001");
@@ -3287,6 +3313,31 @@ describe("the CLI threads the option through (wiring)", () => {
     expect("alRunnerMeasure" in normal.capabilities()).toBe(false);
     expect(normal.alRunnerMeasure).toBeUndefined();
   });
+  // R1468: the default known hangs come from the run's own `--db` store; the CLI hands the backend that path.
+  test.skipIf(!LINUX)(
+    "--db reaches the backend as the store the default known hangs read",
+    async () => {
+      const keys = ["LETHAL_V3_UNIT_ORDER", "LETHAL_V3_KNOWN_HANGS"] as const;
+      const was = keys.map((k) => process.env[k]);
+      for (const k of keys) delete process.env[k];
+      const warn = spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const db = join(await mkdtemp(join(tmpdir(), "lethal-v3e-db-")), "own.sqlite");
+        roots.push(dirname(db));
+        await build({}, {}, { dbPath: db });
+        expect(
+          warn.mock.calls.map((c) => String(c[0])).filter((t) => t.includes("known hangs")),
+        ).toEqual([expect.stringContaining(`own results store ${db}: it does not exist yet`)]);
+      } finally {
+        warn.mockRestore();
+        keys.forEach((k, i) => {
+          const v = was[i];
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        });
+      }
+    },
+  );
   test("no transport builds a backend that is one-shot until the session decides (R761); transport serve-entries builds serve-entries", async () => {
     // Fork: v3 runs on Linux and Windows (`refuseV3Platform`); only another platform refuses.
     if (!LINUX && process.platform !== "win32") {

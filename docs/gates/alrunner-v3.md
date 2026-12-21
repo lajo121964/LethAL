@@ -129,7 +129,7 @@ The legs:
   keyed by the binary sha256, LethAL's probe code, bcVersion, the packages folder, alc, the cache dir and the `.gated`
   commit. This gate never does: it sets `LETHAL_V3_FRESH_PROBE=1` for every session it starts, and leg C calls
   `runV3ContractProbe` directly, so the figures below are always measured fresh. The update gate runs this gate.
-- C: the contract probe, 59 facts (`runV3ContractProbe`, `V3_LEG_C_FACTS`): 9 defect, 18 contract,
+- C: the contract probe, 60 facts (`runV3ContractProbe`, `V3_LEG_C_FACTS`): 9 defect, 18 contract,
   1 warn and 8 capability (r9, below; capability since PR-114a), plus the carry fact `batch-sequential-carry`
   (PR-340), `stop-groups` (PR-342), since PR-442 the 14 `entry-no-cross-*` facts and, since PR-452,
   `stop-groups-earlier-killer` (PR-256 amendments 6-7, invented ids 50790-50792): one fresh daemon, `testIsolation`
@@ -189,7 +189,18 @@ The legs:
   50450-50469. They are gate-only like `stop-groups`: a `diverged` never fails the gate, and leg C prints
   `al-runner-v3-entry-carry: <fact>` (a state crossed) or `al-runner-v3-entry-probe-dead: <fact>` (the probe did not
   measure: wrong rows, or a positive control that reads the default); `unmeasurable` is an `infra-fail`. The readings
-  ride in the build's record (`batchFacts`). The 8 capability facts
+  ride in the build's record (`batchFacts`). Since PR-918 also `login-replay` (`LOGIN_REPLAY_FACT_ID`; spec
+  `docs/superpowers/specs/2026-11-25-pr443-login-replay-fact.md`, section "PR-918"; code `al-runner-v3-login-replay-fact.ts`;
+  invented ids 50830-50869 and a stand-in login `--dep`): twelve fresh daemons (two apps, both isolation modes, OFF, ON and
+  ON+CHECK with `ALRUNNER_LOGIN_REPLAY_CHECK=1`), measured with test data OFF by design (a daemon with data, or no stderr,
+  is `unmeasurable`). It reads `matches` only when every row equals the pinned row (OFF too, the IsolatedStorage case
+  included: a test body's write never reaches a later login, so no OFF row may carry a value), ON's `login start:` and
+  ON+CHECK's `login replay check:` counts equal the pins, every `N differ` is 0, and OFF prints no login line. The pins are
+  measured on c45721d7d, where a login that writes IsolatedStorage IS imaged and replayed (upstream al-runner #10124,
+  86112a1082). Cases: E (the login reads the body file: entry 2 never replays), C and D (the start file and the codeunit are
+  in the key), F. A `diverged` never fails the gate: `al-runner-v3-login-replay-absent` (ON prints no `login start:` line:
+  a build without the switch) or `al-runner-v3-login-replay-differs`; `unmeasurable` is an `infra-fail`. It rides in
+  `batchFacts`, and `loginReplayFor` reads it. The 8 capability facts
   (`V3_CAPABILITY_FACTS`, spec `docs/superpowers/specs/2026-11-17-pr114a-batching-capability-facts.md`) are what
   baseline batching (PR-114b) will rest on, each one made of 1, 2 or 3 serve requests of LethAL's batch body over its own
   invented app (ids 50700-50779): `batch-no-cross-singleinstance`, `-library-global`, `-row` and `-subscriber` (no state
@@ -511,6 +522,8 @@ Both legs are one-shot (their measurement was one-shot): `LETHAL_ITEST_V3_TRANSP
 
 **Legs MOE and WRE (R918, pre-committed on master in `docs/superpowers/specs/2026-11-11-r918-moe-wre-precommitment.md`, e1ca5d11).** The same two sessions on `transport: "serve-entries"`, judged by MO's and WR's own checks (killers, counts, the WrappedArms refusal, clean-leg notes and warnings) and compared with MO's and WR's frozen ONE-SHOT baselines per mutant. They only compare (`compareOnlyEnv()`): a record request never reaches them, and they refuse at start without MO's and WR's baselines. Their serve counters are pinned (MOE entries 46, WRE 430 since R976, 436 since R975, was 448; one warm-up each). Both are default legs and in `V3_GATE_LEGS`. Since they measure the shapes equal to one-shot, a user project with a multi-object or `#if`-wrapped file now takes the serve-entries default; the `multi-object-or-wrapped` fallback reason R761 had is gone.
 
+**WRE's two sub-sessions WRE-O1 and WRE-O2 (R1447), pre-committed here before their first run.** WRE's session again on 2 lanes, with packs of at most 64 entries (at the usual 256 one lane would take the whole leg) and with the test-only window cap at 680 test methods a lane: O1 in manifest order, O2 with `LETHAL_V3_UNIT_ORDER=costliest-last-window`. Expected: 2 windows each, at least 3 blocks in the last one, both reports equal to WRE's per mutant (verdict, killing test, text), and WRE's warnings plus `al-runner-v3-lanes-started`. O2 must ask for the last window's blocks in another order than O1, and for the first window's in the same one; otherwise it fails, because it measured nothing. Added after the first run (2026-12-16), in which O2 reordered nothing: every test of this fixture measures 0 ms, so all blocks cost the same, and the rule for equal times was missing. Now such blocks go by their test methods, larger first, then in manifest order, and the leg asks for exactly that order. **What it does not show:** the order by milliseconds. The leg proves that another order keeps the verdicts on this fixture; the order by time rests on the unit tests.
+
 **Manifest rows gated before MOE and WRE (orchestrator ruling 2026-11-11).** `current` (edge-42af5d384) passed MOE and WRE; alpha.14-ef00a6a8f is re-gated with `--refresh-rows` at the R918 head. The other rows take serve for these shapes by ruling, NOT by measurement: alpha.12-d4bc8d3a5, alpha.13-23e7631be, edge-05d692e5e, edge-3096bf68f, edge-3138effad, edge-6bb821b98, edge-897b441eb, edge-9597b4a01 and edge-a0825f1d9 (R918 gives the ground). The next daily update re-gates `current` once, as R777 does whenever `V3_GATE_LEGS` gains a leg.
 
 Since R786, the serve-entries DEFAULT also falls back when the serve warm-up meets a row R612 refuses by name (a Company read, a missing DotNet sidecar). `lethal run` closes the serve attempt, builds a new one-shot backend, and re-runs the whole session with one `al-runner-v3-serve-default-fallback-warmup` warning that names the row. Nothing of the serve attempt is kept in the report; its run row stays in the store, marked (its config fingerprint gets an `|abandoned` suffix) so `--resume` skips it, and the warning names that run id. A fallback needs EVERY unkept warm-up row to be a named refusal. An explicit `serve-entries` still refuses (`al-runner-v3-entries-warmup-dirty`), and so does any other warm-up cause (a timeout, rows that differ from the baseline, a wrong echo). `--workers > 1` after a fallback is refused by name, before a second backend is built. The report carries the caveat `al-runner-v3-serve-default-fallback-warmup`.
@@ -614,6 +627,52 @@ R332 and R849, equal per mutant to a pre-committed expected file. It was recorde
   checks nothing; `C_ValueIsRight` only reads the kept value. Its 4 mutants are killed by `C_ValueIsRight` in the main pass, reproduced, with `coveredByStart` exactly `[Shaped Carry Tests.B_Unrelated, Shaped Carry Tests.C_ValueIsRight]`.
   No test codeunit has an Initialize guard, so the recheck does not start, and the report has no `shapedRecheck`: without R1431's rule all 4 survive. The baseline is one-shot, as SR's, and the warning set is SR's.
   Same judge, another table (`SR_CARRY_TABLE`). No baseline file. Live on 2026-12-15 (edge-c45721d7d) as pre-committed, and with the rule off all 4 `survived`.
+
+### Leg TS: the two-step send (PR-906, R1453)
+
+Pre-committed here and in `itest/v3-two-steps-leg.ts` before its first run; the design is `docs/superpowers/specs/2026-12-16-pr906-two-step-send.md`. It is a default itest
+leg, after SR, and it is NOT in `V3_GATE_LEGS`. It has no baseline file: its table pins every row.
+
+- **What it proves:** with `LETHAL_V3_PREFETCH_STEPS=2` a mutant's first two test codeunits go first, and the rest is sent only if they gave no confirmed kill. The result must
+  equal today's. A verdict alone proves nothing here, because a wrongly left-out codeunit is asked for live. So the leg also pins what was left out, sent and asked for live.
+- **No fixture:** the leg WRITES an invented app (`TS_FILES`, ids 76300-76399) into its scratch folder, as SR does. Four test codeunits, A to D, cover each procedure that can go in two steps.
+  The walk takes the test that covers the fewest procedures first, then goes by name. So `C4_CThenA`, `D3_KilledByD` and `D4_FormatLength` also call all six procedures, and step 1 is A and B.
+  The exception is `EndIt`: A, C, D and a fifth codeunit, E, cover it, and step 1 is D and E. B does not cover it, because a carry walk runs whole codeunits, and B's refused test would fail the walk.
+- **Two sessions** on the same build, serve-entries, two workers, packs of at most 8 entries: `TS-off` (the switch unset) and `TS-2`. Only packed requests go in two steps, and one worker does not pack.
+  No figure depends on whether the second lane starts in time: the first two procedures have one covering codeunit and are never split, so a prefetch has always come back before the first mutant that can be.
+- **The 31 mutants, 23 killed and 8 survived, equal in both sessions.** 18 can go in two steps: step 2 is left out for 4 and sent for 14, and 2 codeunits run live.
+- **On a real project (the A/B of 2026-12-17, not part of this gate):** no verdict differed between the switch at `2` and at `count`. On 2,073 mutants 29.4 % fewer test entries were sent, and on 395 mutants that only lose, nothing was left out. The figures are in the spec's section 7a.
+
+| Procedure | Mutants | Result | Step 2 under `2` |
+|---|---|---|---|
+| `FillOne`, `FillTwo` | 8 | killed by `A3_Fillers` | never split |
+| `KilledByA` | 2 | killed by `A4_KilledByA` | left out, 0 live |
+| `KilledByD` | 2 | killed by `D3_KilledByD` | sent |
+| `KilledByNone` | 2 | survived | sent |
+| `FormatLength`, empty body and `exit(0)` | 2 | survived (the value is 0 anyway) | sent |
+| `FormatLength`, the other two | 2 | al-runner refuses A's test under the mutant; killed by `D4_FormatLength` | sent |
+| `CThenA`, empty body | 1 | killed by `C4_CThenA`, which only step 2 holds | sent |
+| `CThenA`, the other two | 2 | A kills in step 1, but the kill counts start the walk at C: killed by `C4_CThenA` | left out, 1 live each |
+| `KilledByTail` | 2 | killed by `B5_KilledByTail`, which runs alone after B's refused test | sent |
+| `BeginIt` | 3 | survived | never split |
+| `EndIt` | 3 | killed by `C3_ModeIsOff` in the carry walk (A leaves the flag set, C reads it) | sent |
+| `IsSet`, empty body | 1 | survived | never split |
+| `IsSet`, the negated return | 1 | killed by `C3_ModeIsOff` | never split |
+
+- **The leg fails by name** (`judgeTwoStepsLeg`) on a missing or extra mutant, on any verdict or killing test, and on any step record that differs: whole, sent, left out, live, sent again, failed
+  kill checks. `TS-off` must have no record at all. Then `TS-2` is compared with `TS-off` per mutant, texts included.
+- **Warning set** (predicted, then observed), the same for both: `[al-runner-v3-baseline-refused-cut, al-runner-v3-lanes-started, al-runner-v3-refused-cut-tail, alone-confirm]`.
+- **Amendment of 2026-12-17, before any mutant of the leg was scored:** `al-runner-v3-test-data-off` is out of the warning sets of `TS-off` and `TS-2`. The first run (cd631d6f8, edge-c45721d7d) stopped `TS-off`
+  after its baseline and scored no mutant. The app's manifests named a `platform`, taken over from leg SR. With it al-runner says that test data is off, because the gate never downloads demo data, and LethAL then
+  stops if any baseline test did not pass (R904). `B4_RefusedFormat` is refused on purpose. Run directly in al-runner, the same app gives the note with `platform` and not without it, and the same result for each of
+  its 22 tests. So `platform` is gone, and with it two more lines of SR's without a reason here: `features` and `TestPermissions`. The table and the other four warnings are as they were first written.
+  The leg's setup changed once more the same day, with no expected figure: it also fixes the declared memory peak, as S1E-W2 does. A run of the leg alone had shown that the gate's 3 GiB slot held the second lane
+  (`al-runner-v3-lane-memory-hold`). That run had scored `TS-off`'s 31 mutants, but it stopped at the warning check, before any was compared with the table. The runs of the leg alone, this one and the ones below, are no gate results.
+- **First live result, 2026-12-17, leg TS alone** (edge-c45721d7d): as pre-committed.
+- **Red checks on the live leg, the same day,** each with the send broken on purpose: step 2 always left out fails on the 14 `sent` mutants; a refused test taken for a kill fails on 4 (`FormatLength`'s other two,
+  `KilledByTail`); step 2 never left out fails on the 4 `left out` mutants. **The breaks show only in the step records.**
+  No verdict moved, because a left-out codeunit is asked for live. A gate that compared verdicts alone would have been blind to all three.
+- **Not in the leg:** a hang (R164), and a kill that fails its check: a real al-runner with its fixed seed gives no flaky test. Both are in the fake-runner tests.
 
 ## `--workers N` (R766 step b)
 

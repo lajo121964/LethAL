@@ -68,6 +68,7 @@ import {
   UnfilteredExtensionsQueryError,
 } from "../src/harness";
 import { InstalledBundleError, bundleOfParts, openInstalledBundle } from "../src/installed-bundle";
+import { readOwnStoreHangs } from "../src/known-hangs";
 import { LeaseClient, LeaseUnavailableError } from "../src/lease";
 import { defaultQuarantineDir, generateMutationSet } from "../src/orchestrator";
 import { QuarantineStore } from "../src/quarantine-store";
@@ -2468,6 +2469,91 @@ describe("runFromCli: preprocessorSymbols reach the session (C02-06)", () => {
     expect(row.source_sha256).not.toBe(await hashTargetSource(projectDir, []));
   });
 
+  // R1468: the default known hangs read the run's own store when the backend is built. That must be before this run
+  // opens the store, so its last finished run is the earlier one and nothing of this run's stands in the way.
+  test("R1468: when the backend is built, the own store's earlier finished run is readable", async () => {
+    const root = scratch("lethal-cli-own-store-");
+    const projectDir = join(root, "app");
+    const testDir = join(root, "tests");
+    await mkdir(projectDir, { recursive: true });
+    await mkdir(testDir, { recursive: true });
+    await writeFile(
+      join(projectDir, "app.json"),
+      JSON.stringify({
+        id: "0f2b7c5e-4d3a-4917-8a1c-3b4a8d9f1027",
+        name: "Own Store Fixture",
+        publisher: "LethAL",
+        version: "1.0.0.0",
+        idRanges: [{ from: 79000, to: 79199 }],
+      }),
+    );
+    await writeFile(
+      join(projectDir, "Logic.Codeunit.al"),
+      `codeunit 79000 "Sandbox Logic"
+{
+    procedure IsOverBudget(Amount: Decimal; Budget: Decimal): Boolean
+    begin
+        exit(Amount > Budget);
+    end;
+}
+`,
+    );
+    await writeFile(
+      join(testDir, "app.json"),
+      JSON.stringify({ name: "Own Store Tests", publisher: "LethAL", version: "1.0.0.0" }),
+    );
+    await writeFile(
+      join(testDir, "Tests.Codeunit.al"),
+      `codeunit 79100 "Sandbox Tests"
+{
+    Subtype = Test;
+
+    [Test]
+    procedure OverBudgetDetected()
+    begin
+    end;
+}
+`,
+    );
+    const configPath = join(root, "lethal.config.json");
+    await writeFile(configPath, JSON.stringify({}));
+    const dbPath = testDbPath("lethal.sqlite");
+    const parsed: RunCliConfig = {
+      mode: "run",
+      projectDir,
+      testDir,
+      backendKind: "al-runner-v3",
+      dbPath,
+      configPath,
+      skipKnownSurvivors: false,
+      workers: 1,
+      keepEnv: false,
+      allowExpiringEnv: false,
+    };
+    const seen: ReturnType<typeof readOwnStoreHangs>[] = [];
+    const build = async (p: { readonly dbPath?: string }) => {
+      if (p.dbPath !== undefined) seen.push(readOwnStoreHangs(p.dbPath));
+      return new PassingBackend();
+    };
+    await runFromCli(parsed, {
+      validateSelectorIdsForProject: async () => {},
+      buildBackend: build,
+    });
+    await runFromCli(parsed, {
+      validateSelectorIdsForProject: async () => {},
+      buildBackend: build,
+    });
+    const store = new ResultsStore(dbPath);
+    const runs = store.db.query("SELECT id FROM runs ORDER BY id").all() as { id: number }[];
+    store.close();
+    expect(runs).toHaveLength(2);
+    // The first run: no store yet. The second: the first run, finished, read without a line.
+    expect(seen.map((s) => [s.hangs?.runId, s.line === undefined])).toEqual([
+      [undefined, false],
+      [runs[0]?.id, true],
+    ]);
+  });
+
   // PR-42: the bcdev section's `stopHungSessions: true` turns the stop on for the backend AND the
   // session (report caveat, resume), as the flag does; absent or false, or on another backend, not.
   test("PR-42: a bcdev section's stopHungSessions reaches the backend and the session", async () => {
@@ -3833,6 +3919,12 @@ describe("C02-07: flags are read or refused, never ignored", () => {
     ]);
   });
 
+  test("R1450: --help says what --tier-slowdown-stop can miss", () => {
+    expect(helpText("0.0.0").replace(/\s+/g, " ")).toContain(
+      "It can miss a server that was slow from the start",
+    );
+  });
+
   test("every flag's owners are where --help documents it", () => {
     // The independent spec for ownership, in both directions: the subcommands a flag appears under
     // in `--help` (its usage lines, plus the option lines of each per-subcommand section such as
@@ -3908,7 +4000,8 @@ describe("C02-07: flags are read or refused, never ignored", () => {
     // PR-739: --al-runner-measure joined it (a dry run runs no al-runner build).
     // PR-858: --confirm-noted joined it.
     // R1298: --accept-baseline-drift joined it (a dry run resumes nothing).
-    expect(DRY_RUN_REFUSED.length).toBe(27);
+    // R1412: --kill-ledger joined it (a dry run orders no tests).
+    expect(DRY_RUN_REFUSED.length).toBe(28);
   });
 
   test("R377: --dry-run reads an optional --backend, validated as run validates it", () => {

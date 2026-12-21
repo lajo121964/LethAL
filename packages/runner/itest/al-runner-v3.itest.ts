@@ -69,6 +69,7 @@ import {
 import { MEMORY_HEADROOM_GB_DEFAULT, baselineSampleIds } from "../src/al-runner-v3-baseline-check";
 import { AL_RUNNER_V3_NOT_AUTHORITATIVE } from "../src/al-runner-v3-config";
 import {
+  LOGIN_REPLAY_FACT_ID,
   STOP_EARLIER_KILLER_FACT,
   STOP_GROUPS_FACT,
   type V3KeepApp,
@@ -266,6 +267,14 @@ import { writeReportThenCheck } from "./leg-report";
 import { compareMutants, keyOf, normalizeForComparison } from "./mutant-equality";
 import { assertSymbolBuild, printSymbolTable } from "./symbol-fixture";
 import { adoptPlan, planPlainCopy, recordedBuildOf } from "./v3-plain-copy";
+import {
+  TS_FILES,
+  TS_IDS,
+  TS_PACK_ENTRIES,
+  type TsSession,
+  V3_TS_LEG,
+  judgeTwoStepsLeg,
+} from "./v3-two-steps-leg";
 import {
   ARMS_REFUSAL,
   WRAPPED_PROJECT_DIR,
@@ -760,7 +769,9 @@ async function legC(scratch: string): Promise<readonly string[]> {
           // PR-452: and stop-groups-earlier-killer, which amendment 7's series reads from the record (form (a)).
           f.fact === STOP_EARLIER_KILLER_FACT ||
           // PR-442: and the 14 entry-no-cross facts, which C1 and the echo drop read from the record.
-          (V3_ENTRY_FACTS as readonly string[]).includes(f.fact),
+          (V3_ENTRY_FACTS as readonly string[]).includes(f.fact) ||
+          // PR-918: and login-replay, which `loginReplayFor` reads from the record (a `diverged` is recorded as `diverged`).
+          f.fact === LOGIN_REPLAY_FACT_ID,
       )
       .map((f) => [f.fact, f.verdict]),
   );
@@ -2515,6 +2526,63 @@ async function legTC(scratch: string): Promise<SessionReport> {
   return on.r;
 }
 
+/**
+ * PR-906, leg TS (R1453): the two-step send on a real al-runner, unset and `2` on the same build (`v3-two-steps-leg.ts`). Two
+ * workers, because only packed requests go in two steps. No figure depends on whether lane 1 starts in time.
+ */
+async function legTS(scratch: string): Promise<void> {
+  for (const [path, text] of Object.entries(TS_FILES)) {
+    await mkdir(dirname(join(scratch, path)), { recursive: true });
+    await writeFile(join(scratch, path), text);
+  }
+  const projectDir = join(scratch, "target");
+  const testDir = join(scratch, "tests");
+  const packagesDir = await microsoftDeps(scratch);
+  const run = async (
+    name: "TS-off" | "TS-2",
+    more: Pick<AlRunnerV3Config, "prefetchSteps">,
+  ): Promise<TsSession & { readonly r: SessionReport }> => {
+    const dir = join(scratch, name);
+    await mkdir(dir, { recursive: true });
+    const b = new AlRunnerV3Backend(
+      backendCfg({
+        instrumentedDir: join(dir, "backend"),
+        testDir,
+        packagesDir,
+        bcVersion: SANDBOX_BC,
+        selectorObjectId: TS_IDS.selectorId,
+        sourceProjectDir: projectDir,
+        transport: "serve-entries",
+        packEntries: TS_PACK_ENTRIES,
+        ...more,
+      }),
+    );
+    // As in S1E-W2: a fixed memory reading and declared peak, so both lanes may start on every host.
+    b.seams.memoryReader = () => ({
+      usedBytes: 2 ** 30,
+      maxBytes: 32 * 2 ** 30,
+      source: "/sys/fs/cgroup/memory.max",
+    });
+    b.seams.classFilePath = () => "ts-fixed";
+    b.seams.readTextFile = () => "other 0 8";
+    const r = await session(dir, b, { projectDir, testDir, selectorIds: TS_IDS, workers: 2 });
+    return { r, mutants: r.mutants, records: b.prefetchStepRecords() };
+  };
+  const off = await run("TS-off", {});
+  const on = await run("TS-2", { prefetchSteps: 2 });
+  const fails = judgeTwoStepsLeg({ "TS-off": off, "TS-2": on });
+  for (const f of fails) console.log(`    - ${f}`);
+  const [first] = fails;
+  if (first !== undefined) throw new LegFailure(first);
+  const oracle = join(scratch, "ts-off.report.json");
+  await writeFile(oracle, `${JSON.stringify(off.r, null, 2)}\n`);
+  await assertPerMutant(on.r, oracle, "TS-2 vs TS-off");
+  const ends = [...on.records.values()].map((s) => s.end);
+  console.log(
+    `  TS: ${on.mutants.length} mutants, both sessions equal; step 2 left out for ${ends.filter((e) => e === "left-out").length} and sent for ${ends.filter((e) => e === "sent").length}, as pre-committed`,
+  );
+}
+
 /** R918: the serve legs' counters, pre-committed in
  *  `docs/superpowers/specs/2026-11-11-r918-moe-wre-precommitment.md` (master e1ca5d11). */
 const MOE_WRE_PINS: Record<"MOE" | "WRE", Readonly<Record<string, number>>> = {
@@ -2603,6 +2671,151 @@ async function legWR(scratch: string, serve = false): Promise<SessionReport> {
   assertCleanLeg(r, b, leg, V3_WR_STATE_NOTES);
   if (serve) logServeCounters(b, "WRE");
   return r;
+}
+
+/**
+ * R1447: the only place where the gate really reorders. WRE's session on 2 lanes, with packs, and with the TEST-ONLY window
+ * cap at 680 test methods a lane, which gives two windows and about 13 blocks in the last one: `WRE-O1` in manifest order,
+ * `WRE-O2` with `costliest-last-window`. Both must equal WRE's own report per mutant (verdict, killingTest, text). And O2 must
+ * have asked for the last window's blocks largest first (another order than O1's), with the first window's order
+ * unchanged: else it measured nothing. Own scratch each, so its own warning key.
+ * Packs of 64, not the usual 256: the whole leg sends about 206 entries, and at 256 lane 0 would take all of it in O1.
+ */
+async function wreLastWindowOrder(scratch: string, unforced: SessionReport): Promise<void> {
+  const oracle = join(scratch, "wre-unforced.report.json");
+  await writeFile(oracle, `${JSON.stringify(unforced, null, 2)}\n`);
+  const blocks: string[][] = [];
+  const mutantsOf = new Map<string, number>(); // each block's covered mutants, from O1
+  let tailBlocks = 0;
+  for (const [leg, unitOrder] of [
+    ["WRE-O1", "manifest"],
+    ["WRE-O2", "costliest-last-window"],
+  ] as const) {
+    const dir = join(scratch, leg);
+    await mkdir(dir, { recursive: true });
+    const b = new AlRunnerV3Backend(
+      backendCfg({
+        instrumentedDir: join(dir, "backend"),
+        testDir: WRAPPED_TEST_DIR,
+        packagesDir: await microsoftDeps(dir),
+        bcVersion: SANDBOX_BC,
+        selectorObjectId: WRAPPED_SELECTOR_IDS.selectorId,
+        preprocessorSymbols: WRAPPED_SYMBOLS,
+        sourceProjectDir: WRAPPED_PROJECT_DIR,
+        transport: "serve-entries",
+        testWindowMethods: 680,
+        packEntries: 64,
+        unitOrder,
+      }),
+    );
+    // As in S1E-W2: a fixed memory reading, so both lanes start on every host.
+    b.seams.memoryReader = () => ({
+      usedBytes: 2 ** 30,
+      maxBytes: 32 * 2 ** 30,
+      source: "/sys/fs/cgroup/memory.max",
+    });
+    b.seams.classFilePath = () => "wre-order-fixed";
+    b.seams.readTextFile = () => "other 0 8";
+    // What each lane asks for, in the order the queue handed it out.
+    const asked: string[] = [];
+    const lanes = b.lanes.bind(b);
+    b.lanes = (n: number) => {
+      const views = lanes(n);
+      for (const v of views) {
+        const was = v.prefetchMutants?.bind(v);
+        if (was === undefined) throw new LegFailure(`${leg}: a lane without a prefetch`);
+        v.prefetchMutants = (plans, opts) => {
+          asked.push(...plans.map((p) => p.mutantId));
+          return was(plans, opts);
+        };
+      }
+      return views;
+    };
+    const said: string[] = [];
+    const warn = console.warn;
+    console.warn = (...a: unknown[]) => {
+      const text = a.map(String).join(" ");
+      if (text.includes("unit order costliest-last-window")) said.push(text);
+      warn(...a);
+    };
+    let lanesMessage: string | undefined;
+    let r: SessionReport;
+    try {
+      r = await session(
+        dir,
+        b,
+        {
+          projectDir: WRAPPED_PROJECT_DIR,
+          testDir: WRAPPED_TEST_DIR,
+          selectorIds: WRAPPED_SELECTOR_IDS,
+          preprocessorSymbols: WRAPPED_SYMBOLS,
+          workers: 2,
+        },
+        (e) => {
+          if (e.type === "warning" && e.code === "al-runner-v3-lanes-started")
+            lanesMessage ??= e.message;
+        },
+      );
+    } finally {
+      console.warn = warn;
+    }
+    assertLanesStarted(lanesMessage, 2);
+    must(
+      lanesMessage?.includes("; 2 window(s) in this call's split") === true,
+      `${leg}: not 2 windows, as pre-committed (R1447): ${lanesMessage ?? "no notice"}`,
+    );
+    await assertPerMutant(r, oracle, `${leg} vs unforced WRE`);
+    // The queue's own block (`procedureScopeOf`): a trigger has an empty `procedureName` and goes by its own name.
+    const blockOf = new Map(
+      r.mutants.map((m) => [
+        m.mutantCode,
+        `${m.codeunitName}|${m.procedureName || m.triggerName || ""}`,
+      ]),
+    );
+    const nameOf = (id: string): string => blockOf.get(id) ?? `unknown ${id}`;
+    blocks.push([...new Set(asked.map(nameOf))]);
+    if (unitOrder === "manifest") {
+      for (const id of new Set(asked))
+        mutantsOf.set(nameOf(id), (mutantsOf.get(nameOf(id)) ?? 0) + 1);
+      must(said.length === 0, `${leg}: manifest order named the new one: ${said.join(" | ")}`);
+      continue;
+    }
+    const m =
+      /in force, the (\d+) blocks of the last of 2 windows .* in packs of at most 32 entries/.exec(
+        said.join("\n"),
+      );
+    must(
+      said.length === 1 && m !== null,
+      `${leg}: the order's line, pre-committed "in force" once with packs of 32: ${said.join(" | ")}`,
+    );
+    tailBlocks = Number(m?.[1]);
+    must(
+      tailBlocks >= 3,
+      `${leg}: ${tailBlocks} blocks in the last window, pre-committed 3 or more`,
+    );
+  }
+  const [manifest = [], reordered = []] = blocks;
+  console.log(`  WRE-O1 blocks: ${manifest.join(", ")}`);
+  console.log(`  WRE-O2 blocks: ${reordered.join(", ")}`);
+  const head = manifest.length - tailBlocks;
+  must(head > 0, `WRE-O2: ${manifest.length} blocks in all and ${tailBlocks} in the last window`);
+  must(
+    JSON.stringify(reordered.slice(0, head)) === JSON.stringify(manifest.slice(0, head)),
+    "WRE-O2: the first window's order moved, pre-committed unchanged",
+  );
+  // Every mutant here is covered by the one test codeunit, so a block's time and its test methods both go with its mutants:
+  // largest first, equal ones in manifest order (a stable sort).
+  const size = (b: string): number => mutantsOf.get(b) ?? 0;
+  const tail = manifest.slice(head);
+  const want = [...tail].sort((x, y) => size(y) - size(x));
+  must(
+    JSON.stringify(want) !== JSON.stringify(tail),
+    "WRE-O2: the last window's blocks already stand largest first in manifest order, so the leg measures nothing",
+  );
+  must(
+    JSON.stringify(reordered.slice(head)) === JSON.stringify(want),
+    `WRE-O2: the last window's blocks, pre-committed largest first, ties in manifest order: ${want.map((b) => `${b} (${size(b)})`).join(", ")}`,
+  );
 }
 
 /**
@@ -3765,6 +3978,8 @@ async function main(): Promise<void> {
             if (e instanceof BaselineRecordedError) throw e;
             throw new LegFailure(`SR: ${e instanceof Error ? e.message : String(e)}`);
           }
+        } else if (leg === V3_TS_LEG) {
+          await legTS(scratch); // PR-906: no baseline file, its table pins every row
         } else if (leg === "MOE") {
           // R918: the serve legs, compared with the ONE-SHOT legs' frozen baselines and never
           // recording (`compareOnlyEnv`): serve must equal one-shot per mutant.
@@ -3795,6 +4010,7 @@ async function main(): Promise<void> {
             if (e instanceof BaselineRecordedError) throw e;
             throw new LegFailure(`WRE: ${e instanceof Error ? e.message : String(e)}`);
           }
+          await wreLastWindowOrder(scratch, r);
         } else if (leg === "WR") {
           const r = await legWR(scratch);
           try {

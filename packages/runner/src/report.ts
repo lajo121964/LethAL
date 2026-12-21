@@ -36,7 +36,7 @@ import type { HybridRecord } from "./hybrid-run";
 import type { Interpretation } from "./interpretation";
 import type { IsolationChoiceRow } from "./isolation-auto";
 import type { ChangedSinceSource, LineRange } from "./line-filter";
-import { notRunLine, notRunSurvivors } from "./not-run-survivors";
+import { notRunLine, notRunNoCoverageLine, notRunSurvivors } from "./not-run-survivors";
 import { type PermissionCanaryResult, permissionCanaryWarnings } from "./permission-canary";
 import {
   PLATFORM_ARTIFACT_KILL_DIAGNOSIS,
@@ -378,8 +378,10 @@ export type Caveat =
   | "survivors-beside-unrun-tests"
   // PR-456 (R1229): a survivor was carried across a server restart that lost the database.
   | "resumed-across-restart"
-  // PR-472 (R197, R1174): `--no-kill-ledger` was on (bcdev only).
+  // PR-472: `--no-kill-ledger` in a run made before R1412, when the ledger was the default. New runs never raise it.
   | "kill-ledger-off"
+  // R1412: `--kill-ledger` was on (bcdev only).
+  | "kill-ledger-on"
   // PR-479: a bcdev-client run with coverage OFF, and no other: a survivor may be a mutant no test reached.
   | "client-no-coverage"
   // PR-511: every report of a bcdev-client run, coverage on or off: the mode's open risks.
@@ -1087,24 +1089,32 @@ export const CAVEAT_INTERPRETATIONS: Record<Caveat, Interpretation> = {
   },
   "kill-ledger-off": {
     meaning:
-      "`--no-kill-ledger` was on: every mutant's covering tests ran in the no-ledger order " +
-      "(narrowest test first, then the name), not in the order that puts tests that already " +
-      "killed first (R197). R1174's second walk of a survivor is not needed, because the two " +
-      "orders are the same. Verdicts may differ from the default in either direction: the flag " +
-      "uses one fixed order, the same for every mutant and free of earlier kills, while the " +
-      "default reorders by earlier kills. A test whose outcome depends on the tests run before it " +
-      "can therefore pass in one order and fail in the other. `killingTest` and the cost also move. " +
-      "A kill can take more tests to reach. Measured upper " +
-      "bounds, in seconds of test time on read-only copies of real runs: dropping the ledger adds " +
-      "at most 901 (Email), 878 (Queue), 69 (Subs), 1,533 (narrow Tests-Misc) and 8,232 (E-Documents) " +
-      "to kills, while the second walk it saves cost 2,911, 2,849, 1,761, 4,495 and 0. It suits " +
-      "files with many survivors, and is worse where kills ride on long tests in other codeunits.",
+      "An earlier LethAL made this run with `--no-kill-ledger`, when the kill ledger was still the " +
+      "default: every mutant's covering tests ran in one fixed order (narrowest test first, then the " +
+      "name), whatever had killed before. That order is the default now (R1412), so a new run in it " +
+      "does not carry this caveat. A verdict can differ from a run with the kill ledger, in either " +
+      "direction, where a test's outcome depends on the tests run before it.",
     entailedNegative:
-      "Neither order is the one the project's CI runs (a test codeunit's declared order; R1235). " +
-      "The same tests are tried in another order, and a mutant is `survived` only after every " +
-      "covering test passed in that order. A verdict that differs from a default run's rests on a " +
-      "test whose outcome depends on the tests run before it, not on the mutant alone.",
+      "Not a weaker run: a mutant is `survived` only after every covering test passed. The order is " +
+      "not the one the project's CI runs (a test codeunit's declared order; R1235).",
     basis: "R1174",
+  },
+  "kill-ledger-on": {
+    meaning:
+      "`--kill-ledger` was on: tests that already killed a mutant in the same procedure ran first " +
+      "(R197), so the order of a mutant's tests depended on earlier kills. That can put a test ahead " +
+      "of another test of its own codeunit. If the moved test fails only on state the other one " +
+      "leaves behind, it passes, and the mutant is reported `survived` although the default order " +
+      "kills it. Measured on BC on a fixture built for it: 4 of 52 survivors (R1412). A survivor " +
+      "whose order crossed two test codeunits is walked a second time (R1174); one whose order " +
+      "changed only inside a codeunit is not.",
+    entailedNegative:
+      "Not a claim that any one survivor here is wrong, and not about kills: a kill is confirmed as " +
+      "always. The default order is not free of every such effect either: it is not the order the " +
+      "project's CI runs (a test codeunit's declared order; R1235). And a bcdev report WITHOUT this " +
+      "caveat can still have used the ledger: before R1412 it was the default, and only a run " +
+      "without it was marked (`kill-ledger-off`). Compare two reports across that change with care.",
+    basis: "R1412",
   },
   "resumed-across-restart": {
     meaning:
@@ -1151,7 +1161,9 @@ export const CAVEAT_INTERPRETATIONS: Record<Caveat, Interpretation> = {
       "page background task) is not seen by coverage, because coverage is collected for the test's own " +
       "session only, so a mutant reached only through a child session may read `no-coverage`. Also with " +
       "coverage on, event subscribers in a dependency library are not scanned for a route coverage does not " +
-      "see; only the test app's own subscribers are. Every client op rebuilds the DEFAULT suite's method " +
+      "see; only the test app's own subscribers are. And a coverage download cut between two rows is not " +
+      "noticed: the rows after the cut are lost, so a mutant may read `no-coverage` or `survived` wrongly " +
+      "(R1256; never seen on a real server). Every client op rebuilds the DEFAULT suite's method " +
       "lines, which resets the user's own Run flags there, and that cannot be restored. Before the first " +
       "op the run reads DEFAULT's first viewport and refuses if a visible line has Run = false, but only " +
       "the first viewport is checked: a switched-off line further down is not seen, and is switched on.",
@@ -1191,8 +1203,9 @@ export const CAVEAT_INTERPRETATIONS: Record<Caveat, Interpretation> = {
       "stored one lent to it) showed those tests never reach the mutated line, so in one session they cannot see the " +
       "mutation. What the replay cannot rule out is checked only by a sample of audits (1 in N, plus at most one " +
       "batch-end audit per file and batch, when it can run): a test whose outcome or path depends on state another " +
-      "session left behind, and an `error` that would have read as `survived`. `bcReachPrune` gives the audits and " +
-      "their results (PR-671 §1, §4).",
+      "session left behind, and an `error` that would have read as `survived`. A stored replay is not proof of a " +
+      "healthy BC server: the check before storing it can miss a server that was slow from the start, or that became " +
+      "several times slower. `bcReachPrune` gives the audits and their results (PR-671 §1, §4).",
     entailedNegative:
       "Not a claim that any pruned survivor would have been killed. Not a claim about kills, or about mutants whose " +
       "walk did not stop: the prune dropped no test for those.",
@@ -4349,9 +4362,9 @@ export function buildReport(statics: FoldStatics, events: readonly RunEvent[]): 
     : events.some((e) => e.type === "warning" && e.code === "run-suspend-log")
       ? "clean"
       : undefined;
-  // PR-472 - see CAVEAT_INTERPRETATIONS["kill-ledger-off"]. From the warning itself: no field.
-  if (events.some((e) => e.type === "warning" && e.code === "kill-ledger-off"))
-    caveats.push("kill-ledger-off");
+  // PR-472, R1412 - see CAVEAT_INTERPRETATIONS. From the warning itself: no field. `-off` only in an older run's events.
+  for (const code of ["kill-ledger-off", "kill-ledger-on"] as const)
+    if (events.some((e) => e.type === "warning" && e.code === code)) caveats.push(code);
   // PR-479 - see CAVEAT_INTERPRETATIONS["client-no-coverage"]. From the backend's identity and its coverage mode: on a
   // bcdev-client report with coverage OFF only. PR-511: `client-mode-risks` is on EVERY bcdev-client report.
   if (isBcdevClient(input.caps.kind)) {
@@ -5011,6 +5024,33 @@ export function collapseNumberedRuns(symbols: readonly string[]): string[] {
   return symbols.flatMap((s) => (dropped.has(s) ? [] : [collapsed.get(s) ?? s]));
 }
 
+/**
+ * R1462: one line for the run when isolation `auto` moved a test codeunit to `method`. It says how many survivors a
+ * moved codeunit covers, and what that can mean. No survivor is marked: in two Microsoft apps every survivor was covered
+ * by a moved codeunit, so a mark on each would tell the reader nothing. Undefined: nothing moved, or no such survivor.
+ * A survivor covered by a moved codeunit and by one still on `test` counts once. A test key is split at its LAST dot, as
+ * elsewhere in the codebase, so a codeunit name with a dot is matched whole. "Covered" is only sure for `exact` and
+ * `line` coverage (`object`: the test ran something in the object; `all-green`: every green test), so the line says how
+ * many of them rest on those two.
+ */
+export function isolationMethodSurvivorLine(
+  r: Pick<SessionReport, "isolation" | "mutants">,
+): string | undefined {
+  const moved = new Set(
+    (r.isolation?.codeunits ?? []).filter((c) => c.chosen === "method").map((c) => c.name),
+  );
+  if (moved.size === 0) return undefined;
+  const survivors = r.mutants.filter((m) => m.verdict === "survived");
+  const apart = survivors.filter((m) =>
+    m.coveringTests.some((t) => moved.has(t.slice(0, t.lastIndexOf(".")))),
+  );
+  if (apart.length === 0) return undefined;
+  const sure = apart.filter(
+    (m) => m.coverageAttribution === "exact" || m.coverageAttribution === "line",
+  ).length;
+  return `isolation: ${apart.length} of ${survivors.length} survivor(s) are covered by a codeunit that auto moved to method (${sure} of them by exact or line coverage). There each test ran apart from the others, so a mutant that only an earlier test's left-over state would reveal can survive there. LethAL's own BC path also runs each test alone; BC's standard test runner keeps the session across a codeunit's tests (R890), so there such a mutant may be killed. Not measured per survivor (R1462).`;
+}
+
 export function renderConsole(r: SessionReport): string {
   const lines: string[] = [];
   if (!r.authoritative) {
@@ -5073,6 +5113,8 @@ export function renderConsole(r: SessionReport): string {
         : notRunText,
     );
   }
+  const notRunNoCoverage = notRunNoCoverageLine(r);
+  if (notRunNoCoverage !== undefined) lines.push(notRunNoCoverage);
   // R844: the `error` rows are outside the score; say how far it could move had they run.
   // N is `counts.errors`, which already holds the deadline-exceeded and unstable rows, exactly the
   // rows `mutationScore` leaves out. With nothing scored (denominator 0) the range is 0% to 100%.
@@ -5782,6 +5824,8 @@ export function renderConsole(r: SessionReport): string {
     lines.push(
       `isolation: ${switched} codeunit(s) switched to method, ${r.isolation.codeunits.length - switched} stayed on test (see report)`,
     );
+    const apart = isolationMethodSurvivorLine(r);
+    if (apart !== undefined) lines.push(apart);
   }
   // PR-537: the shaped-survivor recheck, next to the isolation choice it completes.
   if (r.shapedRecheck !== undefined) {

@@ -22,7 +22,7 @@
  * every other run goes to a warm `serve` daemon as entries with a per-entry resource override,
  * each mutant's group vouched for by an echo test (`al-runner-v3-entries.ts`).
  */
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   closeSync,
   existsSync,
@@ -52,9 +52,12 @@ import {
   CONTROL_REGISTER_FILENAME,
   CONTROL_SELECTOR_FILENAME,
   CONTROL_UPGRADE_FILENAME,
+  SELECTOR_CENSUS_MARKER,
+  SELECTOR_LOGIN_IDS_RESOURCE_NAME,
   SELECTOR_RESOURCE_FOLDER,
   SELECTOR_RESOURCE_NAME,
   SELECTOR_RESOURCE_NONE,
+  SELECTOR_START_RESOURCE_NAME,
   emitResourceSelector,
   emitStaticSelector,
 } from "@lethal/schemata";
@@ -135,6 +138,7 @@ import {
 } from "./al-runner-v3-empty-test";
 import {
   AlRunnerV3EntriesRefusedError,
+  CENSUS_TEST_FILENAME,
   ENTRIES_CHUNK_CAP,
   ENTRIES_REQUEST_BUDGET_BYTES,
   ENTRIES_UNMEASURED_CAP,
@@ -143,23 +147,39 @@ import {
   SELECTOR_ECHO_FILENAME,
   type SentCut,
   type SentEntry,
+  assertEntriesWellFormed,
   batchRefusalReason,
   callOf,
   decodeEntriesAnswer,
   echoMismatch,
   effectiveExclusion,
+  emitCensusTest,
   emitSelectorEcho,
   encodeGroups,
   groupHashVerdict,
   groupsThatFit,
   isolatedSelection,
   missingKeptTests,
+  parseCensusMessage,
   readTimeoutStop,
   selectedOnlyDecision,
   serveRow,
   withoutThrough,
 } from "./al-runner-v3-entries";
 import { type V3EnvironmentChoice, V3EnvironmentUnknownError } from "./al-runner-v3-environment";
+import {
+  GUARD_BODY_IDS,
+  LOGIN_CENSUS_CODE,
+  LOGIN_CENSUS_FAILED_CODE,
+  LOGIN_DAEMON_CODE,
+  LOGIN_GUARD_CODE,
+  censusFailedText,
+  censusOkText,
+  daemonLifeText,
+  guardText,
+  loginIdsText,
+  loginStartsOf,
+} from "./al-runner-v3-login-run";
 import {
   AlRunnerV3UngatedBuildError,
   type GatedBuild,
@@ -201,6 +221,7 @@ import {
 } from "./al-runner-v3-probe-cache";
 import {
   AlRunnerV3SeedError,
+  V3_LOGIN_REPLAY_CAPS,
   checkRunSeed,
   v3ChildEnv,
   v3MutantDaemonEnv,
@@ -225,6 +246,15 @@ import {
   testAppCacheKey,
 } from "./al-runner-v3-testapp-cache";
 import {
+  PREFETCH_STEPS_ENV,
+  PREFETCH_STEPS_OUT_ENV,
+  type V3PrefetchSteps,
+  type V3StepRecord,
+  readPrefetchSteps,
+  stepOneOf,
+  stepsSummary,
+} from "./al-runner-v3-two-steps";
+import {
   AlcCompileError,
   ArtifactCompiler,
   type ArtifactIo,
@@ -241,6 +271,8 @@ import type {
   TestMethodRef,
   TestVerdict,
   V3BaselineOneShotTimed,
+  V3LivePurpose,
+  V3RequestDiscard,
   V3RequestSized,
   V3RequestTimed,
   V3TimingValue,
@@ -251,6 +283,7 @@ import {
   type OtherFile,
   hashAlTree,
   listOtherFiles,
+  otherFilesDiffer,
   otherFilesDrift,
   printAlTree,
   printPoolCounts,
@@ -259,6 +292,13 @@ import {
   scanTestDir,
 } from "./baseline-snapshot";
 import { monoNow } from "./clock";
+import {
+  KNOWN_HANGS_ENV,
+  KNOWN_HANGS_OFF,
+  type KnownHangs,
+  readKnownHangs,
+  readOwnStoreHangs,
+} from "./known-hangs";
 import { assertManifestObjectsDeclared, readManifestObjectKeys } from "./line-map";
 import {
   V3_MUTANT_CHURN_CAP_CAUSE,
@@ -266,6 +306,7 @@ import {
   WINDOW_METHOD_CAP_MAX,
   WINDOW_METHOD_CAP_MIN,
 } from "./mutant-windows";
+import type { V3UnitOrder } from "./parallel-queue";
 import { type SpawnFn, absToolPath, defaultSpawn } from "./publisher";
 import { assertResourceSelectorRuntime, installResourceSelector } from "./resource-selector";
 import {
@@ -667,6 +708,12 @@ const fileStatKey = (path: string): Promise<string | undefined> =>
     (s) => `${s.size}/${s.mtimeNs}/${s.ctimeNs}/${s.ino}`,
     () => undefined,
   );
+
+function otherFileChanged(dir: string, rel: string): AlRunnerV3UnprovenBatchError {
+  return new AlRunnerV3UnprovenBatchError(
+    `a non-.al file in ${dir} changed after the alc proof (${rel})`,
+  );
+}
 
 /** R631/R655: a link under a bound root (`ProjectSymlinkRefusedError`) is unproven drift, by path. */
 async function linkIsUnproven<T>(hash: Promise<T>, where: string): Promise<T> {
@@ -1369,9 +1416,15 @@ export interface AlRunnerV3Config {
   /** PR-241: pack consecutive prefetch units into requests of up to this many entries. Internal. Unset: `LETHAL_V3_PACK_ENTRIES`. */
   readonly packEntries?: number;
   /** PR-281: the order of procedure scopes under lanes. Internal. Unset: `LETHAL_V3_UNIT_ORDER`. */
-  readonly unitOrder?: "costliest" | "manifest";
+  readonly unitOrder?: V3UnitOrder;
   /** PR-592: the split queue's look-ahead in windows (Infinity: no bound). Internal. Unset: `LETHAL_V3_LOOKAHEAD`. */
   readonly lookAhead?: number;
+  /** R1453: the two-step send. Internal. Unset: `LETHAL_V3_PREFETCH_STEPS`. */
+  readonly prefetchSteps?: V3PrefetchSteps;
+  /** R1463: an earlier run's store whose hangs the last window's order counts. Internal. Unset: `LETHAL_V3_KNOWN_HANGS`. */
+  readonly knownHangs?: string;
+  /** R1468: the session's own results store (`--db`), read softly for known hangs when `knownHangs` and the variable are unset. */
+  readonly knownHangsOwnStore?: string;
   /** PR-644: TEST-ONLY window cap a lane, in test methods (undefined: production). Internal. Unset: `LETHAL_V3_TEST_WINDOW_METHODS`. */
   readonly testWindowMethods?: number;
   /**
@@ -1563,24 +1616,26 @@ export function readPackEntries(
   return Number(raw);
 }
 
-/** PR-281: `LETHAL_V3_UNIT_ORDER=costliest` hands out procedure scopes costliest first (opt-in A/B knob); unset, empty or `manifest`: manifest order. */
+/**
+ * PR-281: `LETHAL_V3_UNIT_ORDER=costliest` hands out procedure scopes costliest first (opt-in A/B knob); `manifest`: manifest order.
+ * R1447: `costliest-last-window` does it in a batch's last window only, where lanes would else run out of work.
+ * R1468: that is the default (unset or empty); `manifest` turns it off.
+ */
 export const UNIT_ORDER_ENV = "LETHAL_V3_UNIT_ORDER";
 
 export class AlRunnerV3UnitOrderRefusedError extends Error {
   constructor(value: string) {
     super(
-      `lethal-v3-unit-order-refused: ${UNIT_ORDER_ENV} is "${value}"; use costliest to hand out the costliest scope first, manifest for the manifest order, or leave it unset (manifest)`,
+      `lethal-v3-unit-order-refused: ${UNIT_ORDER_ENV} is "${value}"; use costliest to hand out the costliest scope first, costliest-last-window to do so in the last window only, manifest for the manifest order, or leave it unset (costliest-last-window)`,
     );
     this.name = "AlRunnerV3UnitOrderRefusedError";
   }
 }
 
-/** Unset or empty: "manifest" (the default). `costliest` or `manifest`: as named. Anything else throws. */
-export function readUnitOrder(
-  raw: string | undefined = process.env[UNIT_ORDER_ENV],
-): "costliest" | "manifest" {
-  if (raw === undefined || raw === "") return "manifest";
-  if (raw === "manifest" || raw === "costliest") return raw;
+/** Unset or empty: "costliest-last-window" (the default, R1468). Each of the three values: as named. Anything else throws. */
+export function readUnitOrder(raw: string | undefined = process.env[UNIT_ORDER_ENV]): V3UnitOrder {
+  if (raw === undefined || raw === "") return "costliest-last-window";
+  if (raw === "manifest" || raw === "costliest" || raw === "costliest-last-window") return raw;
   throw new AlRunnerV3UnitOrderRefusedError(raw);
 }
 
@@ -2204,6 +2259,46 @@ interface BatchProof {
   readonly testAppSha256: string;
 }
 
+/** `ref`'s one row in `call`; `undefined` when the call was refused or misses a row, or the row is not there exactly once. */
+function soleRow(call: CallRows, ref: TestMethodRef): V3Row | undefined {
+  if (call.refusal !== undefined || call.missing !== undefined) return undefined;
+  const mine = call.rows.filter(
+    (x) => x.codeunit === ref.codeunitId && x.method.toLowerCase() === ref.method.toLowerCase(),
+  );
+  return mine.length === 1 ? mine[0] : undefined;
+}
+
+/**
+ * R778: `ref`'s row in `call` if it is a kill by its RAW status (a plain `fail`), else `undefined`. It says which kills get
+ * a batched pair; the scorer judges the row itself. Exported for its unit test.
+ */
+export function rawFailRow(call: CallRows, ref: TestMethodRef): V3Row | undefined {
+  const row = soleRow(call, ref);
+  return row?.status === "fail" && row.notRun !== true ? row : undefined;
+}
+
+/** R1453: what the scorer makes of `ref`'s row in `call` under a mutant (`runRow`'s two functions); `undefined`: no row. */
+function rowOutcome(
+  call: CallRows | undefined,
+  ref: TestMethodRef,
+): TestVerdict["outcome"] | undefined {
+  const row = call === undefined ? undefined : soleRow(call, ref);
+  if (call === undefined || row === undefined) return undefined;
+  return staleBufferGuard(
+    v3RowVerdict(ref, row, call.stopSeconds, call.wallMs, undefined, call.callId),
+  ).outcome;
+}
+
+/** R1453: the extra live tries of a codeunit that step 2 would have held (`extraTry`). */
+const LEFT_OUT_TRIES = 2;
+
+/** A mutant to prefetch. `order` (R1453): its `refs` in the walk's order, when two steps may split it. */
+interface PrefetchPlan {
+  readonly mutantId: string;
+  readonly refs: readonly TestMethodRef[];
+  readonly order?: readonly TestMethodRef[];
+}
+
 /** One codeunit call's answer for the active mutant, cached until the next `activate()`/`deploy()`. */
 interface CallRows {
   readonly rows: readonly V3Row[];
@@ -2356,6 +2451,29 @@ export const V3_STOP_SKIP_TEXT =
   /^NotRun: out-of-scope: the test Codeunit(\d+)\.(.+?) failed before it, and stopAfterFirstFailure \(--stop-after-first-failure\) /;
 
 /**
+ * R1471: a live request reached `send` without a purpose. A caller-contract violation (CLAUDE.md: fail loudly): the
+ * types require one at every live send site, so this means a path the types did not see. Extends `Error` directly.
+ */
+export class AlRunnerV3LivePurposeError extends Error {
+  constructor(where: string) {
+    super(
+      `al-runner-v3-live-purpose-missing: a live request was sent without a purpose (${where}) (R1471)`,
+    );
+    this.name = "AlRunnerV3LivePurposeError";
+  }
+}
+
+/**
+ * R1471: how a request's timed event leaves `send`. With `hold`, `send` stores the finished record there (its `wallMs`
+ * is fixed at the answer) and its caller emits it, once, after deciding whether the answer is thrown away.
+ */
+type SendTimed = {
+  readonly purpose?: V3LivePurpose;
+  readonly resend?: V3RequestDiscard;
+  readonly hold?: { rec?: V3RequestTimed };
+};
+
+/**
  * PR-256 (rule 6): a stop request of the wrong shape, refused by name BEFORE it is sent (`-shape`), or the
  * flag on a build without the `stop-groups` fact (`-unsupported`). A caller-contract violation: never
  * absorbed as a request error or a skipped pair.
@@ -2390,12 +2508,74 @@ export class AlRunnerV3EchoDropError extends Error {
  * Extends `Error` directly. Never absorbed as a skipped pair or a quiet fallback to one-shot calls.
  */
 export class AlRunnerV3LoginReplayError extends Error {
-  readonly code = "al-runner-v3-login-replay-unsupported";
-  constructor(why: string) {
-    super(`al-runner-v3-login-replay-unsupported: ${why} (PR-402)`);
+  readonly code: string;
+  constructor(why: string, code = "al-runner-v3-login-replay-unsupported") {
+    super(`${code}: ${why} (PR-402)`);
     this.name = "AlRunnerV3LoginReplayError";
+    this.code = code;
   }
 }
+
+/**
+ * PR-918 (R1223, form G): every confirm, kill-pair and reproduction request on a replay daemon carries a login key that can
+ * never match: `login-ids.txt` is the run's login set plus one fresh nonce line, so its login does a real login and never
+ * replays a recording (`withLoginNonce`). True now that this is built; the refusal below is kept for a build without it.
+ */
+export const LOGIN_REPLAY_CONFIRM_FRESH_KEY = true;
+/** The code is kept from the first R1223 refusal (the tests and B-2's compare read it). */
+export const LOGIN_REPLAY_R1223_CODE = "al-runner-v3-login-replay-r1223";
+export const LOGIN_REPLAY_R1223_MESSAGE =
+  "confirm, kill-pair and reproduction requests are not yet given a login key that can never match (R1223)";
+
+/** PR-918: the census could not be read (no parse, a missing row, an id the manifest does not know). Extends `Error` directly. */
+class LoginCensusError extends Error {
+  constructor(why: string) {
+    super(why);
+    this.name = "LoginCensusError";
+  }
+}
+
+/**
+ * PR-918 (R1223): a confirm, kill-pair or reproduction request was asked for on a replay daemon before the census gave the
+ * run its login set. Sent without a nonce it could replay a recording, so it is refused (never sent plain). Extends `Error`
+ * directly.
+ */
+export class AlRunnerV3LoginNonceError extends Error {
+  constructor(why: string) {
+    super(`al-runner-v3-login-replay-nonce-before-census: ${why} (PR-918)`);
+    this.name = "AlRunnerV3LoginNonceError";
+  }
+}
+
+/** The System Application's app id: the `Guided Experience` codeunit the login-path subscriber names lives there. */
+const SYSTEM_APPLICATION_ID = "63ca2fa4-4f03-4f2b-a480-172fef340d3f";
+export const LOGIN_REPLAY_NO_SYSTEM_APP_CODE = "al-runner-v3-login-replay-no-system-application";
+
+/**
+ * PR-918 (MUST 4): the login-replay selector names `Codeunit "Guided Experience"`, so the target must depend on the System
+ * Application: directly, or through app.json's `application` (the Microsoft Application, which includes it). Else alc would
+ * fail with AL0185 at the first compile; this is the clear refusal at stage.
+ */
+export function assertSystemApplicationDependency(
+  appJson: Readonly<Record<string, unknown>>,
+): void {
+  const deps = Array.isArray(appJson.dependencies) ? appJson.dependencies : [];
+  const direct = deps.some(
+    (d) =>
+      typeof d === "object" &&
+      d !== null &&
+      String((d as Record<string, unknown>).id ?? "").toLowerCase() === SYSTEM_APPLICATION_ID,
+  );
+  const viaApplication = typeof appJson.application === "string" && appJson.application !== "";
+  if (!direct && !viaApplication)
+    throw new AlRunnerV3LoginReplayError(
+      `"alRunnerV3.loginReplay" is on, but the target's app.json depends on neither the System Application (${SYSTEM_APPLICATION_ID}) nor the Microsoft Application ("application"); the login-replay selector subscribes to Codeunit "Guided Experience" and would not compile (AL0185). Add the dependency, or turn the switch off`,
+      LOGIN_REPLAY_NO_SYSTEM_APP_CODE,
+    );
+}
+
+/** PR-918: how long the guard check waits for a request's own `login start:` line (it is printed before the answer's marker). */
+const LOGIN_GUARD_WAIT_MS = 10_000;
 
 const loginReplayUnsupported = (lethalCommit: string | undefined): string =>
   `al-runner-v3-login-replay-unsupported: "alRunnerV3.loginReplay" is on, but this build's gate record (lethalCommit ${lethalCommit || "none"}) does not read the capability fact ${LOGIN_REPLAY_FACT} \`matches\`; the run is refused rather than started with a replay nobody measured on this build. Turn the flag off, or gate a build that carries the replay (PR-402, R1182)`;
@@ -3019,6 +3199,8 @@ interface Daemon {
   keptRefusal?: { readonly text: string; readonly test: string } | undefined;
   /** R948: set on the baseline's own daemon: the stop (seconds) it was started with. Absent: a mutant-phase daemon. */
   baselineStop?: number;
+  /** PR-918: started with `ALRUNNER_LOGIN_REPLAY=1`; its close prints the one replay line (`daemonLifeText`). */
+  replay?: true;
   /** R952: entries requests sent to it through `send()` (warm-up included; not the coverage window's plain ones), for the recycle bound. */
   requests: number;
   /**
@@ -3259,6 +3441,9 @@ const OTHER_FILES_UNBOUND = (rel: string): boolean => {
   return (
     lower === "app.json" ||
     lower === `${SELECTOR_RESOURCE_FOLDER}/${SELECTOR_RESOURCE_NAME}`.toLowerCase() ||
+    // PR-918: the login-replay selector's two files; LethAL rewrites them per request. They exist only with the switch on.
+    lower === `${SELECTOR_RESOURCE_FOLDER}/${SELECTOR_START_RESOURCE_NAME}`.toLowerCase() ||
+    lower === `${SELECTOR_RESOURCE_FOLDER}/${SELECTOR_LOGIN_IDS_RESOURCE_NAME}`.toLowerCase() ||
     rel.split("/").some((p) => LINK_EXCUSED_DIRS.includes(p.toLowerCase()))
   );
 };
@@ -3293,6 +3478,23 @@ async function readEchoId(dir: string): Promise<number> {
   if (typeof id !== "number" || !Number.isInteger(id) || id <= 0) {
     throw new Error(
       `al-runner-v3: ${join(dir, "mutant-manifest.json")} has no selectorIds.controlId, the echo codeunit's id (R635 §2)`,
+    );
+  }
+  return id;
+}
+
+/**
+ * PR-918: the census codeunit's object id, the manifest's `selectorIds.tableId`: the id of the upgrade codeunit v3 never
+ * stages (`stage()` removes it), so it is free there. Missing = loud.
+ */
+async function readCensusId(dir: string): Promise<number> {
+  const m = JSON.parse(await readFile(join(dir, "mutant-manifest.json"), "utf8")) as {
+    selectorIds?: { tableId?: unknown };
+  };
+  const id = m.selectorIds?.tableId;
+  if (typeof id !== "number" || !Number.isInteger(id) || id <= 0) {
+    throw new Error(
+      `al-runner-v3: ${join(dir, "mutant-manifest.json")} has no selectorIds.tableId, the login census codeunit's id (PR-918)`,
     );
   }
   return id;
@@ -3350,6 +3552,8 @@ class PrefetchState {
    * on, since the last prefetch (this lane's) or layout (both clear it). `runOn` reads it.
    */
   timedOutMutants = new Map<string, Set<string>>();
+  /** R1453: per mutant whose step 2 was left out, its codeunits with the extra live tries each has left (`extraTry`). */
+  leftOut = new Map<string, Map<number, number>>();
   /**
    * R778: the kill pairs `batchKillPairs` sent after the prefetch, per `<artifactId>|<mutantId>`.
    * Single-use (deleted at the first lookup, match or not) and cleared by a deploy, this lane's prefetch,
@@ -3374,6 +3578,7 @@ class PrefetchState {
     this.pairStore.clear();
     this.prefetched = new Map();
     this.timedOutMutants = new Map();
+    this.leftOut = new Map();
   }
 
   /** A new layout (a deploy). */
@@ -3418,6 +3623,8 @@ class Lane {
   pair: KillPair | undefined;
   /** R653: the confirm's verdict from the pair, for ONE `run`. */
   pairVerdict: TestVerdict | undefined;
+  /** R1453: the active half of this kill pair may have no stored answer (a lost echo), so a live request stands in for it. */
+  halfCheck: KillPair | undefined;
   /**
    * R937 review: the last one-shot echo's answer (`why` undefined: it named the mutant). The echo
    * does not depend on the codeunit, so one per mutant serves every one-shot call under it.
@@ -3427,6 +3634,17 @@ class Lane {
   plan: { readonly mutantId: string; readonly budgets: ReadonlyMap<string, number> } | undefined;
   /** The `active/` dir this lane's daemon reads, once deployed and proved. */
   deployedDir: string | undefined;
+  /**
+   * R1446: the non-.al files of this lane's COPY as they were when their hashes equalled the proof's, with the copy's own
+   * times. Used only under the same proof object and folder. Lane 0 has none: it runs on the proved tree itself.
+   */
+  other:
+    | {
+        readonly proof: BatchProof;
+        readonly dir: string;
+        readonly files: ReadonlyMap<string, OtherFile>;
+      }
+    | undefined;
   /** I-1: `deployedDir` under `realpath`, the form the Sleep index and the argv both use. */
   realActive: string | undefined;
   /**
@@ -3499,6 +3717,11 @@ class Lane {
     return join(this.activeDir(), SELECTOR_RESOURCE_FOLDER, SELECTOR_RESOURCE_NAME);
   }
 
+  /** PR-918: the login-replay selector's other two resource files of this lane's tree. */
+  resourcePathOf(name: string): string {
+    return join(this.activeDir(), SELECTOR_RESOURCE_FOLDER, name);
+  }
+
   /**
    * R635 §3: `{ command, sourcePaths, testIsolation }`, the same two roots one-shot passes. R857,
    * R890, R896: `mode` is the request's (`modeOfCall`); a request holds the entries of one mode.
@@ -3525,6 +3748,14 @@ class Lane {
   private readonly deployTaken = new Set<string>();
   /** PR-100: this lane has started a mutant-phase daemon (a redeploy after that is `after-deploy`). */
   startedMutantDaemon = false;
+  /** PR-918 (R1223, form G): the nonce line `login-ids.txt` holds while a confirm, pair or repro request is in flight. */
+  loginNonce: string | undefined;
+  /** PR-918: a kill-pair request (`sendKillPairOn`, `batchKillPairs`) is being sent: its callers set this. */
+  pairInFlight = false;
+  /** PR-918: `activate(null)` in the mutant phase was the confirm of this mutant (the last one activated). */
+  confirmOf: string | undefined;
+  /** PR-918: the mutant now active is being reproduced (it was activated right after its confirm). */
+  reproOf: string | undefined;
 
   /** PR-100: the mode keys of this lane's MUTANT-phase daemons (a baseline daemon's close causes nothing). */
   daemonKeys(): string[] {
@@ -3594,12 +3825,15 @@ class Lane {
 
   /** Every daemon of the lane (each mode's): a failure on one costs the other its warm daemon only.
    *  R939: returns how many it closed (0 when the lane had none), so a close is counted per daemon. */
-  async closeDaemon(): Promise<number> {
+  async closeDaemon(onClosed?: (d: Daemon) => void): Promise<number> {
     // R653 C5: at most a lost saving; a pair is stored only after its request() returned.
     this.dropPair();
     const ds = [...this.daemons.values()];
     this.daemons.clear();
-    for (const d of ds) await d.server.close();
+    for (const d of ds) {
+      await d.server.close();
+      onClosed?.(d); // PR-918: after the close, so the daemon's last stderr is in
+    }
     return ds.length;
   }
 
@@ -3608,6 +3842,7 @@ class Lane {
     this.rowsByCodeunit = new Map();
     this.oneShotEcho = undefined;
     this.deployedDir = undefined;
+    this.other = undefined;
     this.lastActivated = null;
     this.lastMutant = undefined;
     this.prefetch.reset(); // PR-99 (§10.5)
@@ -4151,6 +4386,12 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     noEmbeddedHelper?: boolean;
     /** PR-402: forces the `login-replay` build fact (unit tests that do not run `status()`). */
     loginReplayFact?: boolean;
+    /** PR-918 (R1223): overrides `LOGIN_REPLAY_CONFIRM_FRESH_KEY` (tests only). */
+    confirmFreshKey?: boolean;
+    /** PR-918 (tests only): no census and no guard check, an empty login set; the PR-402 tests do not exercise them. */
+    skipLoginPreflight?: boolean;
+    /** PR-918 (tests only): the guard check's request deadline in ms, given the stop seconds and the request's test count. */
+    guardDeadlineMs?: (stopSeconds: number, tests: number) => number;
     /** PR-256 (tests only): bends an entries body after it is built and before the shape guard. */
     entriesBodyTamper?: (body: Record<string, unknown>) => void;
     /** PR-115: replaces `BASELINE_BATCH_SIZE` (leg DBM and the unit tests). */
@@ -4209,9 +4450,13 @@ export class AlRunnerV3Backend implements ExecutionBackend {
   /** PR-241: the pack cap in entries (option or `LETHAL_V3_PACK_ENTRIES`, read at construction); undefined = off. */
   private readonly packEntries: number | undefined;
   /** PR-281: `LETHAL_V3_UNIT_ORDER` (option or env, read at construction). */
-  private readonly unitOrderKnob: "costliest" | "manifest";
+  private readonly unitOrderKnob: V3UnitOrder;
+  /** R1463: `LETHAL_V3_KNOWN_HANGS` (option or env), read at construction under `costliest-last-window` only. */
+  private readonly knownHangsRead: KnownHangs | undefined;
   /** PR-592: `LETHAL_V3_LOOKAHEAD` (option or env, read at construction). */
   private readonly lookAheadKnob: number;
+  /** R1453: `LETHAL_V3_PREFETCH_STEPS` (option or env, read at construction); undefined = off. */
+  private readonly prefetchStepsKnob: V3PrefetchSteps | undefined;
   private readonly testWindowMethodsKnob: number | undefined;
   /** PR-281: the manifest-first covered mutant of the batch (from `prepareBatch`); the session-first warm-up's mode comes from it. */
   private batchFirstPlan:
@@ -4335,7 +4580,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     // R1426: the second signal and the signal watchers close a daemon under a running lane.
     if ((reason === "session-end" || reason === "stop-signal") && this.realStop())
       lane.markClosedForStop();
-    if ((await lane.closeDaemon()) === 0) return;
+    if ((await lane.closeDaemon((d) => this.noteDaemonLife(lane, d))) === 0) return;
     // PR-100: the next warm-up of each MUTANT-phase mode closed here is caused by this close; routine
     // closes cost no warm-up of their own, and a redeploy is noted on every lane (`noteDeploy`).
     if (!V3_ROUTINE_CLOSES.has(reason)) for (const k of keys) lane.lastClose.set(k, reason);
@@ -4625,7 +4870,23 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     this.sequentialSamplesEnv = readSequentialSamples();
     this.packEntries = cfg.packEntries ?? readPackEntries(); // refuses a bad value here, at startup
     this.unitOrderKnob = cfg.unitOrder ?? readUnitOrder(); // refuses a bad value here, at startup
+    // R1463: read only for the order that uses it; a named store that does not fit refuses here, at startup.
+    // R1468: unset reads the session's own store softly; `off` reads none.
+    const hangs = (cfg.knownHangs ?? process.env[KNOWN_HANGS_ENV]) || undefined; // empty = unset
+    const lastWindowOrder = this.unitOrderKnob === "costliest-last-window";
+    if (hangs !== undefined && hangs !== KNOWN_HANGS_OFF && !lastWindowOrder)
+      console.warn(
+        `[lethal] ${KNOWN_HANGS_ENV} is set, but ${UNIT_ORDER_ENV} is not costliest-last-window: the known hangs are not read and change nothing (R1463)`,
+      );
+    if (!lastWindowOrder || hangs === KNOWN_HANGS_OFF) this.knownHangsRead = undefined;
+    else if (hangs !== undefined) this.knownHangsRead = readKnownHangs(hangs);
+    else if (cfg.knownHangsOwnStore !== undefined) {
+      const own = readOwnStoreHangs(cfg.knownHangsOwnStore);
+      if (own.line !== undefined) console.warn(own.line);
+      this.knownHangsRead = own.hangs;
+    } else this.knownHangsRead = undefined;
     this.lookAheadKnob = cfg.lookAhead ?? readLookAhead(); // refuses a bad value here, at startup
+    this.prefetchStepsKnob = cfg.prefetchSteps ?? readPrefetchSteps(); // refuses a bad value here, at startup
     // PR-644 Amendment 2: a config-set cap passes the env value's checks (range, the retired knob) at startup too.
     this.testWindowMethodsKnob =
       cfg.testWindowMethods !== undefined
@@ -4946,6 +5207,14 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     this.loginReplayFact = loginReplayFor(gatedRecord);
     if (this.cfg.loginReplay === true && !this.loginReplayFact)
       return { ok: false, details: loginReplayUnsupported(gatedRecord?.lethalCommit) };
+    if (
+      this.cfg.loginReplay === true &&
+      !(this.seams.confirmFreshKey ?? LOGIN_REPLAY_CONFIRM_FRESH_KEY)
+    )
+      return {
+        ok: false,
+        details: `${LOGIN_REPLAY_R1223_CODE}: "alRunnerV3.loginReplay" is on, but ${LOGIN_REPLAY_R1223_MESSAGE}; turn the flag off (PR-918)`,
+      };
     if (this.cfg.loginReplay === true && !this.loginReplayNoticed) {
       this.loginReplayNoticed = true;
       console.warn(LOGIN_REPLAY_NOTICE);
@@ -4988,7 +5257,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     if (refusals.length > 0) return { ok: false, details: refusals.join("\n") };
     return {
       ok: true,
-      details: `${reported}; ${v3ContractSummary(this.contract)}${probeNote !== "" ? `; ${probeNote}` : ""}; §6 Sleep rule ${this.sleepRuleRetired ? "retired" : "applies"} (R779); baseline batching: ${this.baselineBatchingWhyOff === undefined ? "allowed" : `off (${this.baselineBatchingWhyOff})`} (PR-114a)${this.baselineBatchingKnobOff ? `; baseline batching turned off by ${BASELINE_BATCHING_ENV}=off (PR-235)` : ""}${process.env[REACH_PRUNE_ENV] === "on" ? `; test codeunits that cannot reach a mutant's site left out by ${REACH_PRUNE_ENV}=on (PR-303)` : ""}${this.unitOrderKnob === "costliest" ? `; procedure scopes handed out costliest first by ${UNIT_ORDER_ENV}=costliest (PR-281)` : ""}${this.lookAheadKnob !== 1 ? `; split look-ahead ${this.lookAheadKnob === Number.POSITIVE_INFINITY ? "unbounded" : `${this.lookAheadKnob} windows`} by ${LOOKAHEAD_ENV} (PR-592)` : ""}${this.testWindowMethodsKnob !== undefined ? `; window cap ${this.testWindowMethodsKnob} test methods a lane by ${TEST_WINDOW_METHODS_ENV} (PR-644; test-only, not for production)` : ""}${this.entries ? `; transport serve-entries (R635), secondEcho ${this.cfg.secondEcho !== false}; ${this.echoDropLine()}` : ""}${this.cfg.serveFallbackWarmup !== undefined ? `; transport one-shot (the serve-entries default fell back at the warm-up: ${this.cfg.serveFallbackWarmup}; R786)` : ""}`,
+      details: `${reported}; ${v3ContractSummary(this.contract)}${probeNote !== "" ? `; ${probeNote}` : ""}; §6 Sleep rule ${this.sleepRuleRetired ? "retired" : "applies"} (R779); baseline batching: ${this.baselineBatchingWhyOff === undefined ? "allowed" : `off (${this.baselineBatchingWhyOff})`} (PR-114a)${this.baselineBatchingKnobOff ? `; baseline batching turned off by ${BASELINE_BATCHING_ENV}=off (PR-235)` : ""}${process.env[REACH_PRUNE_ENV] === "on" ? `; test codeunits that cannot reach a mutant's site left out by ${REACH_PRUNE_ENV}=on (PR-303)` : ""}${this.unitOrderKnob === "costliest" ? `; procedure scopes handed out costliest first by ${UNIT_ORDER_ENV}=costliest (PR-281)` : ""}${this.unitOrderKnob === "manifest" ? `; procedure scopes in manifest order by ${UNIT_ORDER_ENV}=manifest (R1468: the default asks for a batch's last window costliest first)` : ""}${this.lookAheadKnob !== 1 ? `; split look-ahead ${this.lookAheadKnob === Number.POSITIVE_INFINITY ? "unbounded" : `${this.lookAheadKnob} windows`} by ${LOOKAHEAD_ENV} (PR-592)` : ""}${this.testWindowMethodsKnob !== undefined ? `; window cap ${this.testWindowMethodsKnob} test methods a lane by ${TEST_WINDOW_METHODS_ENV} (PR-644; test-only, not for production)` : ""}${this.entries ? `; transport serve-entries (R635), secondEcho ${this.cfg.secondEcho !== false}; ${this.echoDropLine()}` : ""}${this.cfg.serveFallbackWarmup !== undefined ? `; transport one-shot (the serve-entries default fell back at the warm-up: ${this.cfg.serveFallbackWarmup}; R786)` : ""}`,
     };
   }
 
@@ -5829,6 +6098,9 @@ export class AlRunnerV3Backend implements ExecutionBackend {
           mode,
           1,
           { calls: new Map([[id, selection]]), first: id },
+          undefined,
+          false,
+          { purpose: "tail-stability" }, // R1471
         );
         if (cut !== undefined) return false;
         const entry = sent.find((e) => !e.echo && e.call === id);
@@ -5969,6 +6241,9 @@ export class AlRunnerV3Backend implements ExecutionBackend {
             mode,
             1,
             { calls, first },
+            undefined,
+            false,
+            { purpose: "tail-stability-pack" }, // R1471
           ),
         );
       } finally {
@@ -6050,6 +6325,40 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     return { ...this.pairRefusals };
   }
 
+  /**
+   * R1453: one record per mutant that two steps could split, over every lane: this batch's by mutant id (an id is unique in
+   * its batch only), and the whole run's. Empty with the switch unset.
+   */
+  private stepRecords = new Map<string, V3StepRecord>();
+  private readonly allStepRecords: V3StepRecord[] = [];
+  private stepBatch = 0;
+
+  prefetchStepRecords(): ReadonlyMap<string, V3StepRecord> {
+    return this.stepRecords;
+  }
+
+  private stepsOffSaid = false;
+
+  /** R1453: see `ExecutionBackend.prefetchStepsOff`. */
+  prefetchStepsOff(why: string): void {
+    if (this.prefetchStepsKnob === undefined || this.stepsOffSaid) return;
+    this.stepsOffSaid = true;
+    this.notify(
+      "al-runner-v3-prefetch-steps-off",
+      `[lethal] al-runner-v3-prefetch-steps-off: ${PREFETCH_STEPS_ENV} is set, but ${why}; every mutant's test codeunits go in one step, as without it (R1453).`,
+    );
+  }
+
+  /** R1453: see `ExecutionBackend.leftOutOf`. */
+  leftOutOf(
+    mutantId: string,
+  ): { readonly codeunits: ReadonlySet<number>; readonly liveMs: number } | undefined {
+    const r = this.stepRecords.get(mutantId);
+    return this.prefetchStepsKnob === 2 && r?.end === "left-out"
+      ? { codeunits: r.rest, liveMs: r.liveMs }
+      : undefined;
+  }
+
   /** PR-99 (§10.2): per-unit scoring times and per-window prefetch walls of an N = 1 run, for the scheduling bound. */
   private readonly unitTimes: { units: UnitTiming[]; windows: WindowTiming[] } = {
     units: [],
@@ -6121,12 +6430,23 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     // PR-340 §1: a MUTANT-RUN serve daemon always carries AL_STRICT_SEQUENTIAL=1 (the walk needs it).
     if (!mutantRun) return { env: v3ChildEnv(extra) };
     // PR-402 (R1182): the replay is on only for a mutant-run daemon, and only with the build fact.
-    const replay = this.cfg.loginReplay === true;
-    if (replay && (this.seams.loginReplayFact ?? this.loginReplayFact) !== true)
+    // PR-918: a failed census turns replay off for the rest of the run (the artifact keeps its shape, the set is empty).
+    const replay = this.loginReplayLive();
+    if (
+      this.cfg.loginReplay === true &&
+      (this.seams.loginReplayFact ?? this.loginReplayFact) !== true
+    )
       throw new AlRunnerV3LoginReplayError(
         `"alRunnerV3.loginReplay" is on, but this session read no ${LOGIN_REPLAY_FACT} fact for its build`,
       );
-    return { env: v3MutantDaemonEnv(extra, replay) };
+    if (replay && !(this.seams.confirmFreshKey ?? LOGIN_REPLAY_CONFIRM_FRESH_KEY))
+      throw new AlRunnerV3LoginReplayError(
+        `"alRunnerV3.loginReplay" is on, but ${LOGIN_REPLAY_R1223_MESSAGE}`,
+        LOGIN_REPLAY_R1223_CODE,
+      );
+    // PR-918 step 4: the replay daemons carry the recording caps explicitly.
+    const pinned = v3MutantDaemonEnv(extra, replay);
+    return { env: replay ? { ...pinned, ...V3_LOGIN_REPLAY_CAPS } : pinned };
   }
 
   /** R807: the seed the build reported (already checked to be the pinned one); absent when none. */
@@ -6145,6 +6465,8 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     this.batchBlind = undefined;
     this.latchBy = undefined;
     this.coveringOf = new Map(); // PR-20: a new layout plans its mutants again
+    this.stepRecords = new Map(); // R1453
+    this.stepBatch += 1;
     this.mutantChurn.clear(); // PR-545
     this.l4Counted = new Set();
     this.refusedCutCounted = new Set();
@@ -6174,13 +6496,27 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     }
     const { artifactId } = await readManifestIds(toDir);
     if (this.entries) {
-      assertResourceSelectorRuntime(
-        JSON.parse(await readFile(join(toDir, "app.json"), "utf8")) as Record<string, unknown>,
-        "resource",
-      );
-      await installResourceSelector(toDir, this.cfg.selectorObjectId, artifactId);
+      const stagedJson = JSON.parse(await readFile(join(toDir, "app.json"), "utf8")) as Record<
+        string,
+        unknown
+      >;
+      assertResourceSelectorRuntime(stagedJson, "resource");
+      const replay = this.cfg.loginReplay === true;
+      if (replay) assertSystemApplicationDependency(stagedJson);
+      await installResourceSelector(toDir, this.cfg.selectorObjectId, artifactId, replay);
       const echoId = await readEchoId(toDir);
-      await writeFile(join(toDir, SELECTOR_ECHO_FILENAME), emitSelectorEcho(echoId), "utf8");
+      await writeFile(
+        join(toDir, SELECTOR_ECHO_FILENAME),
+        emitSelectorEcho(echoId, replay),
+        "utf8",
+      );
+      if (replay) {
+        await writeFile(
+          join(toDir, CENSUS_TEST_FILENAME),
+          emitCensusTest(await readCensusId(toDir)),
+          "utf8",
+        );
+      }
       return artifactId;
     }
     await writeFile(
@@ -6238,6 +6574,11 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     this.announceMemoryGuard(); // R948: the guard's first line, before any process starts
     await this.closeAllDaemons("deploy");
     this.resetLayoutState();
+    // PR-918: a new deploy stages a new login-ids.txt: the census of the last one no longer holds.
+    this.loginSet = undefined;
+    this.loginIdsExpected = undefined;
+    this.loginPreflight = undefined;
+    this.loginReplayOff = false;
     const active = this.lane.activeDir();
     const artifactId = await this.stage(instrumentedDir, active);
     if (this.entries) this.echoId = await readEchoId(active);
@@ -8434,10 +8775,12 @@ export class AlRunnerV3Backend implements ExecutionBackend {
   }
 
   /**
-   * R766 (b): lanes 1..N-1 read their own copy `active.<k>/` of the proved tree (timestamps kept, so
-   * the "other files" proof sees the same mtimes). Each copy is checked once against the proof, by
-   * `assertBound(lane)` (the .al bound print, the other files, `app.json`, the selector, the resource file):
-   * a copy that differs refuses by name. Every lane also gets its own cwd `daemon-<k>/`.
+   * R766 (b): lanes 1..N-1 read their own copy `active.<k>/` of the proved tree. Each copy is checked once against the
+   * proof: the other files here, by name, size and hash (`lane.other`), then `assertBound(lane)` (the .al bound print, the
+   * other files again, `app.json`, the selector, the resource file). A copy that differs refuses by name. Every lane also
+   * gets its own cwd `daemon-<k>/`.
+   * R1446: `preserveTimestamps` keeps whole milliseconds only, so the proof's times do not fit a copy. Each lane keeps its
+   * copy's own.
    */
   private async copyLanes(active: string): Promise<void> {
     if (!this.lanesBuilt) return;
@@ -8451,6 +8794,16 @@ export class AlRunnerV3Backend implements ExecutionBackend {
       l.deployedDir = dir;
       l.realActive = await realpath(dir);
       try {
+        const proof = this.proof;
+        if (proof !== undefined) {
+          const files = await linkIsUnproven(
+            listOtherFiles(dir, OTHER_FILES_UNBOUND, true),
+            `${dir} after the alc proof`,
+          );
+          const differs = otherFilesDiffer(files, proof.activeOther);
+          if (differs !== undefined) throw otherFileChanged(dir, differs);
+          l.other = { proof, dir, files }; // R1446: only after its hashes equalled the proof's
+        }
         await this.assertBound(l);
       } catch (err) {
         if (err instanceof AlRunnerV3UnprovenBatchError) {
@@ -8545,6 +8898,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
       chooseIsolation: no("chooseIsolation"),
       // PR-99 (§2.1): a lane prefetches its own unit's covered mutants on its own daemon.
       prefetchMutants: (plans, opts) => b.prefetchMutantsOn(lane, plans, opts),
+      leftOutOf: (id) => b.leftOutOf(id), // R1453: the records are the batch's
       status: no("status"),
       close: no("close"),
     };
@@ -9015,6 +9369,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     // R653: the pair is taken out here; only the expected next activation puts anything back.
     const pair = lane.pair;
     lane.dropPair();
+    lane.halfCheck = undefined;
     const proof = this.proof;
     const dir = lane.deployedDir;
     if (proof === undefined || dir === undefined) {
@@ -9038,18 +9393,33 @@ export class AlRunnerV3Backend implements ExecutionBackend {
         lane.prefetch.prefetched.delete(mutantId);
         lane.rowsByCodeunit = pre;
       }
-      if (mutantId !== null) lane.lastMutant = mutantId;
+      // PR-918 (R1223): the orchestrator's order is the evidence. `activate(null)` in the mutant phase confirms the mutant
+      // activated last; the next activation of that same mutant is its reproduction.
+      if (mutantId === null) {
+        lane.confirmOf = this.inBaseline ? undefined : lane.lastMutant;
+        lane.reproOf = undefined;
+      } else {
+        lane.reproOf = lane.confirmOf === mutantId ? mutantId : undefined;
+        lane.confirmOf = undefined;
+      }
+      if (mutantId !== null) {
+        lane.lastMutant = mutantId;
+        const step = this.stepRecords.get(mutantId);
+        if (step !== undefined) step.scored = true;
+      }
       if (pair?.next === "null" && mutantId === null) {
         // The kill's confirm: its rows, or the verdict its server error maps to.
         if (pair.none !== undefined) lane.rowsByCodeunit.set(this.callId(pair.ref), pair.none);
         else if (pair.noneVerdict !== undefined) lane.pairVerdict = pair.noneVerdict;
         lane.pair = { ...pair, next: "mutant" };
+        if (pair.fallback !== undefined) lane.halfCheck = pair;
       } else if (pair?.next === "mutant" && mutantId === pair.mutantId) {
         // The reproduction, asked for only after the confirm passed (R577).
         lane.stats.pairRequests += 1;
         if (pair.fallback === 1) lane.stats.pairFallbacks1Passed += 1;
         if (pair.fallback === 2) lane.stats.pairFallbacks2Passed += 1;
         if (pair.m !== undefined) lane.rowsByCodeunit.set(this.callId(pair.ref), pair.m);
+        if (pair.fallback !== undefined) lane.halfCheck = pair;
       }
       lane.lastActivated = mutantId;
       return;
@@ -9096,17 +9466,19 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     if (activePrintNow !== proof.activePrint) {
       throw new AlRunnerV3UnprovenBatchError(`an .al file in ${dir} changed after the alc proof`);
     }
+    // R1446: a lane's copy against its own sizes and times, if they were taken under THIS proof for THIS folder.
+    const own =
+      lane.other?.proof === proof && lane.other.dir === dir ? lane.other.files : undefined;
     const activeOtherDrift = await linkIsUnproven(
-      otherFilesDrift(dir, listOtherFiles(dir, OTHER_FILES_UNBOUND, false), proof.activeOther).then(
-        (d) => d ?? "",
-      ),
+      otherFilesDrift(
+        dir,
+        listOtherFiles(dir, OTHER_FILES_UNBOUND, false),
+        own ?? proof.activeOther,
+        own !== undefined,
+      ).then((d) => d ?? ""),
       `${dir} after the alc proof`,
     );
-    if (activeOtherDrift !== "") {
-      throw new AlRunnerV3UnprovenBatchError(
-        `a non-.al file in ${dir} changed after the alc proof (${activeOtherDrift})`,
-      );
-    }
+    if (activeOtherDrift !== "") throw otherFileChanged(dir, activeOtherDrift);
     if ((await fileSha256(join(dir, "app.json"))) !== proof.activeAppJsonSha256) {
       throw new AlRunnerV3UnprovenBatchError(`${dir}/app.json changed after the alc proof`);
     }
@@ -9122,6 +9494,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
         objectId: this.cfg.selectorObjectId,
         artifactId: proof.artifactId,
         targetAppId: "",
+        ...(this.cfg.loginReplay === true ? { loginReplay: true } : {}),
       });
       if (selector !== want) {
         throw new AlRunnerV3UnprovenBatchError(
@@ -9133,6 +9506,34 @@ export class AlRunnerV3Backend implements ExecutionBackend {
         throw new AlRunnerV3UnprovenBatchError(
           `${SELECTOR_RESOURCE_NAME} holds ${JSON.stringify(onDisk.slice(0, 40))}, not ${SELECTOR_RESOURCE_NONE}, outside the coverage window`,
         );
+      }
+      if (this.cfg.loginReplay === true) {
+        // PR-918: the start file holds an id only inside a window and only for a login-set id; login-ids.txt is the census's set, constant.
+        const start = await readFile(
+          lane.resourcePathOf(SELECTOR_START_RESOURCE_NAME),
+          "utf8",
+        ).catch(() => "<missing>");
+        if (
+          start !== SELECTOR_RESOURCE_NONE &&
+          !(this.inWindow && this.loginSet?.has(start) === true)
+        ) {
+          throw new AlRunnerV3UnprovenBatchError(
+            `${SELECTOR_START_RESOURCE_NAME} holds ${JSON.stringify(start.slice(0, 40))}, not ${SELECTOR_RESOURCE_NONE}, outside an entry for a login-set id`,
+          );
+        }
+        if (this.loginIdsExpected !== undefined) {
+          const ids = await readFile(
+            lane.resourcePathOf(SELECTOR_LOGIN_IDS_RESOURCE_NAME),
+            "utf8",
+          ).catch(() => "<missing>");
+          // A confirm, pair or repro request holds the plain set plus its own nonce line; nothing else is allowed.
+          const want = `${this.loginIdsExpected}${lane.loginNonce !== undefined ? `${lane.loginNonce}\n` : ""}`;
+          if (ids !== want) {
+            throw new AlRunnerV3UnprovenBatchError(
+              `${SELECTOR_LOGIN_IDS_RESOURCE_NAME} changed after the census (${JSON.stringify(ids.slice(0, 60))}); it is constant for the run (plus one nonce line on a confirm, pair or repro request), as it is in every recording's key`,
+            );
+          }
+        }
       }
     } else if (selector !== this.selectorText(proof.artifactId, id)) {
       throw new AlRunnerV3UnprovenBatchError(
@@ -9315,7 +9716,8 @@ export class AlRunnerV3Backend implements ExecutionBackend {
       const made = toAlone
         ? tailAlone && !forced
           ? await this.tailCall(lane, ref)
-          : await this.aloneCall(lane, ref)
+          : // R1471: a forced call is a reproduction or confirm; otherwise a timeout cut elsewhere sent it alone
+            await this.aloneCall(lane, ref, forced ? "alone-confirm" : "alone-cut")
         : forced
           ? await this.callCodeunit(
               lane,
@@ -9328,7 +9730,12 @@ export class AlRunnerV3Backend implements ExecutionBackend {
             ? await this.liveCall(lane, ref)
             : await this.callCodeunit(lane, ref, opts.timeoutMs, opts.coverage !== "none");
       seen.alone = toAlone || forced;
-      if ("verdict" in made) return made.verdict;
+      if ("verdict" in made) {
+        const half = lane.halfCheck;
+        if (half !== undefined && refKey(half.ref) === refKey(ref))
+          this.countFailedCheck(half.mutantId, ref);
+        return made.verdict;
+      }
       call = made.call;
       alone = toAlone || forced;
     }
@@ -9354,7 +9761,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
         const capped = this.churnCapVerdict(lane, ref); // PR-545
         if (capped !== undefined) return capped;
         this.stopCounts.reruns += 1;
-        const made = await this.aloneCall(lane, ref, true);
+        const made = await this.aloneCall(lane, ref, "alone-rerun");
         seen.alone = true;
         if ("verdict" in made) return made.verdict;
         cached = made.call;
@@ -9378,7 +9785,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     ) {
       const capped = this.churnCapVerdict(lane, ref); // PR-545
       if (capped !== undefined) return capped;
-      const made = await this.aloneCall(lane, ref);
+      const made = await this.aloneCall(lane, ref, "alone-cut"); // R1471: a cut call with no row for this ref
       seen.alone = true;
       if ("verdict" in made) return made.verdict;
       call = made.call;
@@ -9903,11 +10310,15 @@ export class AlRunnerV3Backend implements ExecutionBackend {
       }, STOP_SIGNAL_POLL_MS);
       let answer: Awaited<ReturnType<AlRunnerServer["runEntries"]>>;
       try {
-        await writeFile(lane.resourcePath(), m, "utf8");
+        await this.putMutant(lane, m);
         // S1: the mark of a REAL walk, at its first send (never for a call that sends nothing).
         if (answers.length === 0) this.carryWalkSink?.();
         daemon.requests += 1;
-        answer = await daemon.server.runEntries(body, v3CallDeadlineMs(s, tests));
+        // R1223, form G: a carry walk is a scoring request, except when it re-runs a kill (a confirm or a reproduction).
+        const walk = () => daemon.server.runEntries(body, v3CallDeadlineMs(s, tests));
+        answer = this.confirmLikeNow(lane)
+          ? await this.withLoginNonce(lane, daemon, walk)
+          : await walk();
       } catch (err) {
         if (signalClosed) return failed("a stop signal ended the walk");
         // A timeout (or any request error) leaves the daemon unknown: it is replaced, never scored.
@@ -9927,6 +10338,12 @@ export class AlRunnerV3Backend implements ExecutionBackend {
         if (prior !== undefined)
           await writeFile(lane.resourcePath(), prior, "utf8").catch(() => undefined);
         else await rm(lane.resourcePath(), { force: true }).catch(() => undefined);
+        if (this.cfg.loginReplay === true)
+          await writeFile(
+            lane.resourcePathOf(SELECTOR_START_RESOURCE_NAME),
+            SELECTOR_RESOURCE_NONE,
+            "utf8",
+          ).catch(() => undefined);
       }
       await this.refuseDaemonDependencySkip(lane, daemon);
       const rows: V3Row[] = [];
@@ -10156,6 +10573,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
           CONTROL_REGISTER_FILENAME,
           CONTROL_UPGRADE_FILENAME,
           SELECTOR_ECHO_FILENAME,
+          CENSUS_TEST_FILENAME,
         ].map(normalizeFileKey),
       );
       for (const f of entry.coverage) {
@@ -10312,14 +10730,13 @@ export class AlRunnerV3Backend implements ExecutionBackend {
         // R652: the last await before the spawn; nothing below reads the disk before v3 does.
         beforeSpawn: async () => {
           await this.checkBound(lane);
-          if (mutantInFile !== undefined)
-            await writeFile(lane.resourcePath(), mutantInFile, "utf8");
+          if (mutantInFile !== undefined) await this.putMutant(lane, mutantInFile);
         },
         ...(onlyTest !== undefined ? { onlyTest } : {}),
         mutantActive: aloneTest === undefined && !this.isBaselineCall(lane),
       }).finally(async () => {
         if (mutantInFile !== undefined) {
-          await writeFile(lane.resourcePath(), SELECTOR_RESOURCE_NONE, "utf8");
+          await this.clearMutant(lane);
         }
         if (held) this.memoryRelease();
       });
@@ -10461,7 +10878,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
         testDir: this.realTestDir ?? resolve(this.cfg.testDir),
         beforeSpawn: async () => {
           await this.checkBound(lane);
-          await writeFile(lane.resourcePath(), m, "utf8");
+          await this.putMutant(lane, m);
         },
       });
       if ("spawnError" in made) return `could not run v3 for the echo: ${made.spawnError}`;
@@ -10475,7 +10892,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
       if ("why" in decoded) return decoded.why;
       return echoMismatch(decoded.rows, m);
     } finally {
-      await writeFile(lane.resourcePath(), SELECTOR_RESOURCE_NONE, "utf8");
+      await this.clearMutant(lane);
     }
   }
 
@@ -11049,6 +11466,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
       warmupsSent: 0,
       sidecarShaAtStart,
       ...(cause !== undefined ? { cause } : {}),
+      ...(mutantRun && this.loginReplayLive() ? { replay: true as const } : {}),
     };
     if (cause !== undefined) lane.startedMutantDaemon = true;
     lane.setDaemon(mode, daemon);
@@ -11108,6 +11526,330 @@ export class AlRunnerV3Backend implements ExecutionBackend {
   }
 
   private batchProbed = false;
+
+  // ---- PR-918 steps 2, 4, 5: the login-replay run (all of it only with `alRunnerV3.loginReplay` on) ----------------------
+
+  /** The run's login set, once the census parsed; `undefined` before it, with the switch off, and after a failed census. */
+  private loginSet: ReadonlySet<string> | undefined;
+  /** True only while `login-ids.txt` reads CENSUS: `encodeGroups` refuses every scoring entry then. */
+  private loginCensusActive = false;
+  /** A failed census turns replay off for the rest of the run: daemons started after it carry `=0`. */
+  private loginReplayOff = false;
+  /** What every lane's `login-ids.txt` must read from the census on (constant for the run); `undefined` before. */
+  private loginIdsExpected: string | undefined;
+  private loginPreflight: Promise<void> | undefined;
+
+  /** True while this run's mutant daemons start with replay on: the switch, and no failed census. */
+  private loginReplayLive(): boolean {
+    return this.cfg.loginReplay === true && !this.loginReplayOff;
+  }
+
+  /** The login state `encodeGroups` takes; `undefined` with the switch off (today's entries, byte for byte). */
+  private loginEncode(
+    nonce = false,
+    /** PR-921: one request's nonces by entry id, so every encoding of that request gives an entry the same one. */
+    requestNonces: Map<string, string> = new Map(),
+  ): Parameters<typeof encodeGroups>[5] {
+    if (this.cfg.loginReplay !== true) return undefined;
+    const base = { set: this.loginSet ?? new Set<string>(), census: this.loginCensusActive };
+    if (!nonce) return base;
+    // R1223 (MUST 2): a confirm, pair or repro entry without a login set to key from is never sent plain.
+    const ids = this.loginIdsExpected;
+    if (ids === undefined)
+      throw new AlRunnerV3LoginNonceError(
+        "a confirm, kill-pair or reproduction request on a replay daemon was asked for before the census gave the run its login set",
+      );
+    const next = (entryId: string): string => {
+      const had = requestNonces.get(entryId);
+      if (had !== undefined) return had;
+      const line = this.freshLoginNonce();
+      requestNonces.set(entryId, line);
+      return line;
+    };
+    return { ...base, nonce: { ids, next } };
+  }
+
+  /**
+   * Writes mutant `m` where the selector reads it: a login-set id in `start-mutant.txt` (the body file NONE), any other id
+   * in the body file. Off: the body file only, as before.
+   */
+  private async putMutant(lane: Lane, m: string): Promise<void> {
+    if (this.loginSet?.has(m) === true) {
+      await writeFile(lane.resourcePathOf(SELECTOR_START_RESOURCE_NAME), m, "utf8");
+      await writeFile(lane.resourcePath(), SELECTOR_RESOURCE_NONE, "utf8");
+      return;
+    }
+    // a body id: the start file is written NONE here, not left to the last `clearMutant`
+    if (this.cfg.loginReplay === true)
+      await writeFile(
+        lane.resourcePathOf(SELECTOR_START_RESOURCE_NAME),
+        SELECTOR_RESOURCE_NONE,
+        "utf8",
+      );
+    await writeFile(lane.resourcePath(), m, "utf8");
+  }
+
+  /** Puts both files back to NONE (the start file only with the switch on). */
+  private async clearMutant(lane: Lane): Promise<void> {
+    await writeFile(lane.resourcePath(), SELECTOR_RESOURCE_NONE, "utf8");
+    if (this.cfg.loginReplay === true)
+      await writeFile(
+        lane.resourcePathOf(SELECTOR_START_RESOURCE_NAME),
+        SELECTOR_RESOURCE_NONE,
+        "utf8",
+      );
+  }
+
+  /**
+   * R1223: true while the lane's activation is a kill's confirm (`activate(null)` in the mutant phase) or its reproduction
+   * (a mutant activated right after its confirm). The orchestrator's order is the evidence; no entry text is read.
+   */
+  private confirmLikeNow(lane: Lane): boolean {
+    if (this.cfg.loginReplay !== true || this.inBaseline) return false;
+    return (
+      lane.lastActivated === null ||
+      (lane.reproOf !== undefined && lane.reproOf === lane.lastActivated)
+    );
+  }
+
+  /** Runs `f` (a kill pair's request) with the lane marked as sending a pair. */
+  private async asPair<T>(lane: Lane, f: () => Promise<T>): Promise<T> {
+    lane.pairInFlight = true;
+    try {
+      return await f();
+    } finally {
+      lane.pairInFlight = false;
+    }
+  }
+
+  /** Every nonce line of this run: one is never used twice. */
+  private readonly loginNonces = new Set<string>();
+
+  /**
+   * A fresh nonce line: crypto random, from nothing any request sends, never reused in the run. It starts with `#`, which no
+   * mutant id does (ids are the manifest's), so the selector's set holds it as a key no id can equal: it is never an id.
+   */
+  private freshLoginNonce(): string {
+    const line = `#nonce:${randomBytes(16).toString("hex")}`;
+    if (this.loginNonces.has(line) || this.proof?.manifestIds.has(line) === true)
+      throw new Error(`al-runner-v3: login nonce ${line} was seen before or is an id (PR-918)`);
+    this.loginNonces.add(line);
+    return line;
+  }
+
+  /**
+   * R1223, form G, for the one request that has no entries: the carry walk (a batch body, one session). Runs `f` with the
+   * FILE `login-ids.txt` = the run's login set plus a nonce line, so the key of its login can never match a recording. The
+   * plain set is put back after, even on a throw. Every other request carries a nonce PER ENTRY (`encodeGroups`). A daemon
+   * that is not a replay daemon (the switch off, a failed census) gets nothing; a replay daemon before the census throws.
+   */
+  private async withLoginNonce<T>(
+    lane: Lane,
+    daemon: Daemon | undefined,
+    f: () => Promise<T>,
+  ): Promise<T> {
+    if (daemon?.replay !== true) return f();
+    const plain = this.loginIdsExpected;
+    if (plain === undefined)
+      throw new AlRunnerV3LoginNonceError(
+        "a confirm-like carry walk on a replay daemon was asked for before the census gave the run its login set",
+      );
+    const path = lane.resourcePathOf(SELECTOR_LOGIN_IDS_RESOURCE_NAME);
+    lane.loginNonce = this.freshLoginNonce();
+    try {
+      await writeFile(path, `${plain}${lane.loginNonce}\n`, "utf8");
+      return await f();
+    } finally {
+      lane.loginNonce = undefined;
+      await writeFile(path, plain, "utf8");
+    }
+  }
+
+  /** The one place the census and the guard check start from: once per run, after the baseline, before any mutant daemon. */
+  private async loginPreflightOnce(): Promise<void> {
+    if (this.cfg.loginReplay !== true) return;
+    if (this.seams.skipLoginPreflight === true) {
+      this.loginSet ??= new Set<string>();
+      this.loginIdsExpected ??= loginIdsText([]);
+      return;
+    }
+    this.loginPreflight ??= this.runLoginPreflight();
+    await this.loginPreflight;
+  }
+
+  private async setLoginIds(text: string): Promise<void> {
+    for (const l of this.laneList)
+      await writeFile(l.resourcePathOf(SELECTOR_LOGIN_IDS_RESOURCE_NAME), text, "utf8");
+  }
+
+  private async runLoginPreflight(): Promise<void> {
+    const lane = this.lane;
+    const s = this.serveStopSeconds();
+    if (s === undefined) throw new AlRunnerV3ServeStopUnsetError();
+    this.transportFrozen = true; // R761
+    const t0 = monoNow();
+    let ids: readonly string[];
+    this.loginCensusActive = true;
+    try {
+      ids = await this.runCensus(lane, s);
+    } catch (err) {
+      this.loginCensusActive = false;
+      if (!(err instanceof LoginCensusError || err instanceof AlRunnerServerRequestError))
+        throw err;
+      this.loginReplayOff = true;
+      this.loginSet = new Set<string>();
+      this.loginIdsExpected = loginIdsText([]);
+      await this.setLoginIds(this.loginIdsExpected);
+      this.notify(LOGIN_CENSUS_FAILED_CODE, censusFailedText(err.message, monoNow() - t0));
+      return;
+    }
+    this.loginCensusActive = false;
+    // login-ids.txt is written ONCE, to every lane, and is constant from here on (it is in every recording's key).
+    this.loginSet = new Set(ids);
+    this.loginIdsExpected = loginIdsText(ids);
+    await this.setLoginIds(this.loginIdsExpected);
+    this.notify(LOGIN_CENSUS_CODE, censusOkText(ids, monoNow() - t0));
+    await this.runGuardCheck(lane, s);
+  }
+
+  /** A fresh replay-OFF session (the lane's baseline daemon gives way) runs the census codeunit as one NONE entry. */
+  private async runCensus(lane: Lane, s: number): Promise<readonly string[]> {
+    const first = [...this.suitePerCodeunit.keys()].sort((a, b) => a - b)[0];
+    if (first === undefined)
+      throw new LoginCensusError("the suite has no test codeunit to take the mode from");
+    const mode = this.modeOfCall(first);
+    const censusId = await readCensusId(lane.activeDir());
+    const test = `Codeunit${censusId}.`;
+    const entries = [
+      {
+        id: `${SELECTOR_RESOURCE_NONE}|census`,
+        resources: {
+          [SELECTOR_RESOURCE_NAME]: SELECTOR_RESOURCE_NONE,
+          [SELECTOR_START_RESOURCE_NAME]: SELECTOR_RESOURCE_NONE,
+        },
+        test,
+      },
+    ];
+    assertEntriesWellFormed(entries, test, true, true); // the census entry is the group's one echo-shaped entry
+    await this.closeLane(lane, "probe");
+    await writeFile(
+      lane.resourcePathOf(SELECTOR_LOGIN_IDS_RESOURCE_NAME),
+      SELECTOR_CENSUS_MARKER,
+      "utf8",
+    );
+    try {
+      const daemon = await this.spawnDaemon(lane, mode, s); // replay OFF: a baseline-kind daemon
+      const answer = await daemon.server.runEntries(
+        { ...lane.requestBase(mode), entries },
+        v3CallDeadlineMs(s, 1),
+      );
+      const row = answer.tests.find((t) => String(t.entry) === entries[0]?.id);
+      if (row === undefined)
+        throw new LoginCensusError("the census entry has no row in the answer");
+      const parsed = parseCensusMessage(
+        row.message === undefined ? undefined : String(row.message),
+      );
+      if ("why" in parsed) throw new LoginCensusError(parsed.why);
+      const known = this.proof?.manifestIds;
+      if (known === undefined)
+        throw new LoginCensusError(
+          "the run has no proven manifest to check the census ids against",
+        );
+      const stray = parsed.ids.find((id) => !known.has(id));
+      if (stray !== undefined)
+        throw new LoginCensusError(`the login asked id ${stray}, which the manifest does not know`);
+      return parsed.ids;
+    } finally {
+      await this.closeLane(lane, "probe");
+    }
+  }
+
+  /**
+   * Step 5: on a replay-ON daemon, each test codeunit gets its OWN request with two entries, body ids G1 then G2 (start
+   * NONE). The `login start:` line is per request and its counts are cumulative over the daemon, so a codeunit's replays are
+   * the change in `replayed` across its request; one request holding several codeunits could not say which one replayed.
+   * A codeunit whose second entry did not replay is named in the warning. Report only: its entries run as usual.
+   */
+  private async runGuardCheck(lane: Lane, s: number): Promise<void> {
+    const t0 = monoNow();
+    const byMode = new Map<string, { mode: RequestMode; cus: number[] }>();
+    for (const cu of [...this.suitePerCodeunit.keys()].sort((a, b) => a - b)) {
+      const mode = this.modeOfCall(cu);
+      const k = modeKey(mode);
+      const g = byMode.get(k) ?? { mode, cus: [] };
+      g.cus.push(cu);
+      byMode.set(k, g);
+    }
+    const missed: number[] = [];
+    const unread: { cu: number; why: string }[] = [];
+    let checked = 0;
+    for (const { mode, cus } of byMode.values()) {
+      checked += cus.length;
+      await this.closeLane(lane, "probe");
+      let daemon: Daemon | undefined;
+      for (const cu of cus) {
+        // Report only, in fact (MUST 3): ANY error of one codeunit (a timeout, a dead daemon, a refusal, an unparsable
+        // line) marks that codeunit unread with its reason, and the check goes on with a fresh daemon. Only a stop signal
+        // ends it. The deadline is the codeunit's own: its guard request runs the codeunit TWICE (G1, G2), so two times its
+        // test count (a codeunit with no recorded suite counts 1).
+        const tests = 2 * (this.suitePerCodeunit.get(cu)?.length ?? 1);
+        try {
+          daemon ??= await this.spawnDaemon(lane, mode, s, undefined, true); // replay ON
+          const test = `Codeunit${cu}.`;
+          const entries = GUARD_BODY_IDS.map((id) => ({
+            id: `${id}|${cu}`,
+            resources: {
+              [SELECTOR_RESOURCE_NAME]: id,
+              [SELECTOR_START_RESOURCE_NAME]: SELECTOR_RESOURCE_NONE,
+            },
+            test,
+          }));
+          assertEntriesWellFormed(entries, "Codeunit0.", false, true);
+          const before = loginStartsOf(daemon.server.stderrSoFar());
+          await daemon.server.runEntries(
+            { ...lane.requestBase(mode), entries },
+            (this.seams.guardDeadlineMs ?? v3CallDeadlineMs)(s, tests),
+          );
+          let after = before;
+          for (let waited = 0; waited < LOGIN_GUARD_WAIT_MS; waited += 100) {
+            after = loginStartsOf(daemon.server.stderrSoFar());
+            if (after.length > before.length) break;
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          if (after.length <= before.length)
+            unread.push({ cu, why: "left no readable 'login start:' line" });
+          else if (
+            (after[after.length - 1]?.replayed ?? 0) - (before[before.length - 1]?.replayed ?? 0) <
+            1
+          )
+            missed.push(cu);
+        } catch (err) {
+          await this.closeLane(lane, "probe");
+          if (this.endedByStop(err)) throw err;
+          // the daemon is unknown after any error: the next codeunit gets a fresh one
+          daemon = undefined;
+          unread.push({
+            cu,
+            why: (err instanceof Error ? err.message : String(err)).slice(0, 160),
+          });
+        }
+      }
+      await this.closeLane(lane, "probe");
+    }
+    this.notify(LOGIN_GUARD_CODE, guardText(checked, missed, unread, monoNow() - t0));
+  }
+
+  /** Step 5, per daemon life: one warning line at close from the daemon's own stderr. */
+  private noteDaemonLife(lane: Lane, d: Daemon): void {
+    if (d.replay !== true) return;
+    let text: string;
+    try {
+      text = daemonLifeText(lane.index, d.server.stderrSoFar());
+    } catch (err) {
+      text = `[lethal] ${LOGIN_DAEMON_CODE}: lane ${lane.index}: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    this.notify(LOGIN_DAEMON_CODE, text);
+  }
 
   private async startDaemon(lane: Lane, mode: RequestMode): Promise<Daemon> {
     const s = this.serveStopSeconds();
@@ -11527,6 +12269,8 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     excluded?: ExcludedFn,
     /** PR-679: send every group with its echo, whatever the record says (the fallback re-send). */
     echoForced = false,
+    /** R1471: the live request's purpose (required for `live`), a resend's reason, and where to hold the timed record. */
+    timed: SendTimed = {},
   ): Promise<SendAnswer> {
     // PR-100: the kind in flight on the lane, for `serve-daemon-closed`'s phase; closes inside the
     // request (a failure, an unreadable answer, a dependency skip, a batch refusal) read it.
@@ -11542,6 +12286,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
         alone,
         excluded,
         echoForced,
+        timed,
       );
     } finally {
       lane.inFlight = prev;
@@ -11561,7 +12306,11 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     /** R1004: the tests each plain codeunit entry leaves out (PR-20: per group, for the L4 cut). */
     excluded?: ExcludedFn,
     echoForced = false,
+    timed: SendTimed = {},
   ): Promise<SendAnswer> {
+    // R1471: a live request names its purpose before anything is sent.
+    if (kind === "live" && timed.purpose === undefined)
+      throw new AlRunnerV3LivePurposeError("send");
     // PR-885: sticky, because the tail's stability runs read any error of one send as "unstable".
     if (this.hashMixed !== undefined) throw this.hashMixedError(this.hashMixed);
     const daemon = lane.daemonFor(mode);
@@ -11581,10 +12330,18 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     // exactly as an echoing session makes them. Only then is its set of paths known (the stop it really carries, the
     // sidecar the session runs), and only then may it drop its echoes: below, once `stop` is decided.
     let echo = true;
+    // R1223, form G: a confirm, a kill pair or a reproduction on a replay daemon gives EVERY entry its own nonce key. A scoring
+    // request (the warm-up, the prefetch, a first mutant request sent live) reads the plain set. The pair callers say so with
+    // `pairInFlight`; the others are told apart by the activation (`confirmLikeNow`), never by the entry text.
+    const nonceNow =
+      daemon.replay === true && kind === "live" && (lane.pairInFlight || this.confirmLikeNow(lane));
     const echoMayDrop = kind !== "warmup" && !echoForced && this.sessionEchoWhy() === undefined;
     // The choices the decision pass ended on, so a drop re-encodes the SAME groups the same way.
     let finalGroups: readonly EntryGroup[] = groups;
     let finalWithCut = true;
+    // PR-921: each entry's nonce is drawn once for THIS request and reused by every encoding below (the decision pass, the
+    // echo drop), so PR-680's re-encode can equal the echoed one. A new request (a fallback re-send) calls here again: new map.
+    const requestNonces = new Map<string, string>();
     const encode = (gs: readonly EntryGroup[], withRefusedCut: boolean) =>
       encodeGroups(
         gs,
@@ -11592,6 +12349,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
         (id) => alone?.calls.get(id) ?? this.isolated(id),
         excluded === undefined ? undefined : (cu, g) => excluded(cu, g, withRefusedCut),
         echo,
+        this.loginEncode(nonceNow, requestNonces),
       );
     // PR-94: a prefetch or live request whose entries are all whole or a prefix cut sends
     // `runSelectedOnly`, so the excluded tail does not run. Never in `requestBase` (the baseline and the
@@ -11784,7 +12542,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
           ? (daemon.cause ?? (daemon.proven !== undefined ? "lazy-prove" : "first"))
           : undefined;
       if (kind === "warmup") daemon.cause = undefined;
-      this.requestTimedSink?.({
+      const rec: V3RequestTimed = {
         kind,
         lane: lane.index,
         wallMs: monoNow() - timedAt,
@@ -11793,7 +12551,13 @@ export class AlRunnerV3Backend implements ExecutionBackend {
         ...(selectedOnly.flag ? { selectedOnly: true as const } : {}),
         ...extra,
         ...(cause !== undefined ? { cause } : {}),
-      });
+        // R1471: the purpose on a live request only; a resend's reason on any kind
+        ...(kind === "live" && timed.purpose !== undefined ? { purpose: timed.purpose } : {}),
+        ...(timed.resend !== undefined ? { resend: timed.resend } : {}),
+      };
+      // R1471: a caller that decides afterwards whether the answer is thrown away holds the record and emits it once.
+      if (timed.hold !== undefined) timed.hold.rec = rec;
+      else this.requestTimedSink?.(rec);
     };
     // R1014: a stop signal ends a request that is still running (a hang waits out the whole test
     // timeout, 1,762 s on DO), by closing its daemon. The answer would be dropped anyway (R955: the
@@ -12020,12 +12784,27 @@ export class AlRunnerV3Backend implements ExecutionBackend {
    * and the entries before it stand, every later entry is returned in `resend` as groups (an
    * unkept ECHO's whole group too). A group's rows are `refusal`s when its echo is wrong.
    */
+  // R1471: a live request cannot be written without its purpose; a prefetch takes none.
+  private async request(
+    lane: Lane,
+    groups: readonly EntryGroup[],
+    phase: "prefetchMs",
+    alone?: AloneSelection,
+  ): Promise<RequestOut>;
+  private async request(
+    lane: Lane,
+    groups: readonly EntryGroup[],
+    phase: "liveMs",
+    alone: AloneSelection | undefined,
+    purpose: V3LivePurpose,
+  ): Promise<RequestOut>;
   private async request(
     lane: Lane,
     groups: readonly EntryGroup[],
     phase: "prefetchMs" | "liveMs",
     /** R895: one test alone (see `send`); its entry's rows are checked by the caller, not `suiteMissing`. */
     alone?: AloneSelection,
+    purpose?: V3LivePurpose,
   ): Promise<RequestOut> {
     // R896: a request holds one mode's entries. A group whose calls span two modes is split into
     // one group per mode (same mutant and key, each with its own echo), sent as one request per
@@ -12043,7 +12822,18 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     }
     const outs: RequestOut[] = [];
     for (const { mode, groups: mine } of byMode.values()) {
-      outs.push(await this.requestOne(lane, mine, phase, mode, groups.length, alone));
+      outs.push(
+        await this.requestOne(
+          lane,
+          mine,
+          phase,
+          mode,
+          groups.length,
+          alone,
+          false,
+          purpose !== undefined ? { purpose } : {},
+        ),
+      );
     }
     const [first, ...rest] = outs;
     if (first === undefined) throw new Error("al-runner-v3: request() with no entries");
@@ -12065,16 +12855,62 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     };
   }
 
+  /**
+   * R1471: one request, with its timed event emitted exactly once. `send` holds the record; the body emits it at the
+   * moment it decides (with `discarded` if the answer is thrown away), in the same tick as the answer; the `finally`
+   * emits it if the body threw first, so no sent request loses its event.
+   */
   private async requestOne(
+    lane: Lane,
+    groups: readonly EntryGroup[],
+    phase: "prefetchMs" | "liveMs",
+    mode: RequestMode,
+    groupCount: number,
+    alone?: AloneSelection,
+    echoForced = false,
+    tag: { readonly purpose?: V3LivePurpose; readonly resend?: V3RequestDiscard } = {},
+  ): Promise<RequestOut> {
+    if (phase === "liveMs" && tag.purpose === undefined)
+      throw new AlRunnerV3LivePurposeError("requestOne");
+    const hold: { rec?: V3RequestTimed } = {};
+    let emitted = false;
+    const emitHeld = (discarded?: V3RequestDiscard): void => {
+      if (emitted || hold.rec === undefined) return;
+      emitted = true;
+      this.requestTimedSink?.({ ...hold.rec, ...(discarded !== undefined ? { discarded } : {}) });
+    };
+    try {
+      return await this.requestOneHeld(
+        lane,
+        groups,
+        phase,
+        mode,
+        groupCount,
+        alone,
+        echoForced,
+        tag,
+        hold,
+        emitHeld,
+      );
+    } finally {
+      emitHeld();
+    }
+  }
+
+  private async requestOneHeld(
     lane: Lane,
     groups: readonly EntryGroup[],
     phase: "prefetchMs" | "liveMs",
     mode: RequestMode,
     /** Build review 4: how many groups the caller asked for, before the split by mode. */
     groupCount: number,
-    alone?: AloneSelection,
+    alone: AloneSelection | undefined,
     /** PR-679: the fallback re-send: every group with its echo. */
-    echoForced = false,
+    echoForced: boolean,
+    /** R1471: the live purpose and a resend's reason, passed to `send` and on to a re-send. */
+    tag: { readonly purpose?: V3LivePurpose; readonly resend?: V3RequestDiscard },
+    hold: { rec?: V3RequestTimed },
+    emitHeld: (discarded?: V3RequestDiscard) => void,
   ): Promise<RequestOut> {
     const seq = ++this.requestSeq;
     // PR-24 (L2): every entries request passes here (prefetch chunks, live calls, kill pairs, the
@@ -12154,6 +12990,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
               ? this.cutAfterKiller(cu, g.through, withRefusedCut)
               : this.mutantExcludes(lane, cu, g.mutantId, withRefusedCut),
           echoForced,
+          { ...tag, hold }, // R1471: the record is held; requestOne emits it once
         ),
       );
     } finally {
@@ -12227,6 +13064,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     const fallback = answer.noEcho?.fallback;
     if (fallback !== undefined) {
       uncount();
+      emitHeld("echo-fallback"); // R1471: this request's time was spent; its answer is thrown away
       if (fallback === "cut") lane.stats.echoFallbacksCut += 1;
       else if (fallback === "batch") lane.stats.echoFallbacksBatch += 1;
       else lane.stats.echoFallbacksKept += 1;
@@ -12237,7 +13075,10 @@ export class AlRunnerV3Backend implements ExecutionBackend {
           lane,
           fallback === "cut" ? "timeout" : "unkept-row",
         );
-      return this.requestOne(lane, groups, phase, mode, groupCount, alone, true);
+      return this.requestOne(lane, groups, phase, mode, groupCount, alone, true, {
+        ...tag,
+        resend: "echo-fallback",
+      });
     }
     // PR-94 (H1): v3's test scan is shallow (a `[Test]` with another attribute on its line is missed), so
     // under `runSelectedOnly` a test LethAL knows can fail to run, and the kept tests after it start from
@@ -12256,6 +13097,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
       }
       if (gaps.size > 0) {
         uncount();
+        emitHeld("scan-gap"); // R1471
         for (const [cu, miss] of gaps) {
           this.neverFlag.add(cu);
           this.notify(
@@ -12265,7 +13107,10 @@ export class AlRunnerV3Backend implements ExecutionBackend {
         }
         // The codeunit is now in neverFlag, so `sendInFlight` strips any pair cut (PR-102, H1).
         // PR-679: a re-send of an echoed fallback keeps its echoes (its fallback must not come back).
-        return this.requestOne(lane, groups, phase, mode, groupCount, alone, echoForced);
+        return this.requestOne(lane, groups, phase, mode, groupCount, alone, echoForced, {
+          ...tag,
+          resend: "scan-gap",
+        });
       }
     }
     // PR-56: the request after a kept refusal must not differ from the baseline where it cannot. On
@@ -12278,6 +13123,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
       const drift = this.keptRefusalDrift(sent, rows, alone);
       if (drift !== undefined) {
         uncount();
+        emitHeld("kept-refusal-drift"); // R1471
         lane.stats.keptDrifts += 1;
         const event: V3KeptDrift = { lane: lane.index, refusal: prior.text, ...drift };
         this.driftSink?.(event);
@@ -12305,9 +13151,12 @@ export class AlRunnerV3Backend implements ExecutionBackend {
           groupCount,
           alone,
           echoForced,
+          { ...tag, resend: "kept-refusal-drift" },
         );
       }
     }
+    // R1471: the answer is kept: its timed event goes out now, before the sized event, in the same tick as the answer.
+    emitHeld();
     daemon.keptRefusal = this.firstKeptRefusal(sent, rows);
     // PR-98: the lane gate's per-daemon peak is the highest reading of the session.
     if (
@@ -13000,7 +13849,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
    */
   private async prefetchMutantsOn(
     lane: Lane,
-    plans: readonly { readonly mutantId: string; readonly refs: readonly TestMethodRef[] }[],
+    plans: readonly PrefetchPlan[],
     opts?: {
       readonly remainingMs?: () => number;
       readonly unitSizes?: readonly number[];
@@ -13013,8 +13862,10 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     lane.dropPair();
     lane.prefetch.pairStore.clear();
     if (!this.entries) return;
+    await this.loginPreflightOnce(); // PR-918: the census, then the guard check; a no-op with the switch off
     lane.prefetch.prefetched = new Map();
     lane.prefetch.timedOutMutants = new Map();
+    lane.prefetch.leftOut = new Map();
     this.registerPlans(plans, opts?.batchPlans);
     if (this.lanesBuilt) {
       if (lane.index === 0) await this.warmSessionFirst(lane, plans);
@@ -13035,13 +13886,23 @@ export class AlRunnerV3Backend implements ExecutionBackend {
   }
 
   /** PR-281: the order the split queue hands out procedure scopes in. */
-  unitOrder(): "costliest" | "manifest" {
+  unitOrder(): V3UnitOrder {
     return this.unitOrderKnob;
+  }
+
+  /** R1463: the hangs `LETHAL_V3_KNOWN_HANGS` named, read only under `costliest-last-window`; else undefined. */
+  knownHangs(): KnownHangs | undefined {
+    return this.knownHangsRead;
   }
 
   /** PR-592: the split queue's look-ahead in windows (Infinity: no bound). */
   lookAheadWindows(): number {
     return this.lookAheadKnob;
+  }
+
+  /** R1453: the two-step send (`2`), its count only (`count`), or undefined (off). */
+  prefetchSteps(): V3PrefetchSteps | undefined {
+    return this.prefetchStepsKnob;
   }
 
   /** PR-644: TEST-ONLY window cap a lane, in test methods; undefined keeps `WINDOW_METHOD_CAP`. */
@@ -13122,6 +13983,8 @@ export class AlRunnerV3Backend implements ExecutionBackend {
             (id) => this.isolated(id),
             // uncounted: `mutantExcludes` without its stats
             (cu, g) => this.cutAfterLastCovering(cu, g.mutantId, this.mutantLeftOutNames(cu)),
+            true,
+            this.loginEncode(),
           );
           const flag =
             !mode.runSelectedOnly &&
@@ -13153,9 +14016,10 @@ export class AlRunnerV3Backend implements ExecutionBackend {
 
   private async prefetchWindow(
     lane: Lane,
-    plans: readonly { readonly mutantId: string; readonly refs: readonly TestMethodRef[] }[],
+    plans: readonly PrefetchPlan[],
     unitSizes?: readonly number[],
   ): Promise<void> {
+    const ranBefore = this.prefetchBatch?.ran === true; // R1453: read before this call's own requests
     const groups = this.prefetchGroups(plans);
     for (const g of groups) for (const cu of g.codeunits) this.union.add(cu);
     // PR-241: the unit of each mutant of a packed call (absent: one unit, today's chunks).
@@ -13167,7 +14031,145 @@ export class AlRunnerV3Backend implements ExecutionBackend {
         at += size;
       }
     }
-    const unitOf = (g: EntryGroup): number => unitOfMutant.get(g.mutantId) ?? 0;
+    const unitOfGroup = (g: EntryGroup): number => unitOfMutant.get(g.mutantId) ?? 0;
+    const unitOf = unitSizes === undefined ? undefined : unitOfGroup;
+    // R1453: the mutants two steps could split, with step 1's codeunits. Empty with the switch unset.
+    const firsts = new Map<string, ReadonlySet<number>>();
+    if (this.prefetchStepsKnob !== undefined)
+      for (const p of plans) {
+        const first = this.stepOne(p);
+        if (first !== undefined) firsts.set(p.mutantId, first);
+      }
+    const inFirst = (p: PrefetchPlan, r: TestMethodRef): boolean =>
+      firsts.get(p.mutantId)?.has(r.codeunitId) === true;
+    const note = (p: PrefetchPlan, end: V3StepRecord["end"]): void => {
+      const rest = this.serveRefs(p.refs).filter((r) => !inFirst(p, r));
+      const record: V3StepRecord = {
+        batch: this.stepBatch,
+        mutantId: p.mutantId,
+        rest: new Set(rest.map((r) => r.codeunitId)),
+        end,
+        scored: false,
+        live: 0,
+        liveMs: 0,
+        retries: 0,
+        checksFailed: 0,
+      };
+      this.stepRecords.set(p.mutantId, record);
+      this.allStepRecords.push(record);
+    };
+    const candidates = plans.filter((p) => firsts.has(p.mutantId));
+    // Not before a prefetch of the batch had an entry that ran: a first step 1 that is refused throughout would read as
+    // "the whole batch is refused" and stop the session (R912).
+    const split = this.prefetchStepsKnob === 2 && ranBefore ? candidates : [];
+    const resent = new Set<string>(); // one for both steps: a mutant is sent again at most once a call
+    const asked = await this.sendPrefetchGroups(
+      lane,
+      split.length === 0
+        ? groups
+        : this.prefetchGroups(
+            plans.map((p) =>
+              firsts.has(p.mutantId) ? { ...p, refs: p.refs.filter((r) => inFirst(p, r)) } : p,
+            ),
+          ),
+      resent,
+      unitOf,
+    );
+    // R1151 (PR-267): ONE kill-pair batch for the whole call, packed or not; it still chunks by cost
+    // (`groupsThatFit`). Every unit is scored after this, so each pair still follows its kill's prefetch.
+    await this.batchKillPairs(lane, plans);
+    if (!ranBefore) for (const p of candidates) note(p, "whole-at-start");
+    else if (this.prefetchStepsKnob === "count")
+      // An upper count: it sees that a step-1 test failed, not that the kill was confirmed.
+      for (const p of candidates) {
+        const calls = lane.prefetch.prefetched.get(p.mutantId);
+        const killed = p.refs.some(
+          (r) => inFirst(p, r) && rowOutcome(calls?.get(r.codeunitId), r) === "fail",
+        );
+        note(p, killed ? "left-out" : "sent");
+      }
+    // After an early stop nothing of this call is scored, so there is no step 2 and nothing to count.
+    if (split.length === 0 || !asked || this.stopHandle?.spent() === true) return;
+    const step2 = split.filter(
+      (p) =>
+        !this.confirmedKill(
+          lane,
+          p.mutantId,
+          p.refs.filter((r) => inFirst(p, r)),
+        ),
+    );
+    const askedRest = await this.sendPrefetchGroups(
+      lane,
+      this.prefetchGroups(step2.map((p) => ({ ...p, refs: p.refs.filter((r) => !inFirst(p, r)) }))),
+      resent,
+      unitOf,
+    );
+    // A mutant has room for one pair, and a second one would give a chance kill a second check. So a mutant with a failing
+    // row in step 1, by the raw test that picked the first batch, gets none here: its kill in step 2 is checked live.
+    await this.batchKillPairs(
+      lane,
+      step2.filter((p) => {
+        const calls = lane.prefetch.prefetched.get(p.mutantId);
+        return !p.refs.some((r) => {
+          const call = inFirst(p, r) ? calls?.get(r.codeunitId) : undefined;
+          return call !== undefined && rawFailRow(call, r) !== undefined;
+        });
+      }),
+    );
+    if (!askedRest) return;
+    const sent = new Set(step2);
+    for (const p of split) {
+      note(p, sent.has(p) ? "sent" : "left-out");
+      if (!sent.has(p))
+        lane.prefetch.leftOut.set(
+          p.mutantId,
+          new Map(
+            this.serveRefs(p.refs.filter((r) => !inFirst(p, r))).map((r) => [
+              this.callId(r),
+              LEFT_OUT_TRIES,
+            ]),
+          ),
+        );
+    }
+  }
+
+  /**
+   * R1453, rule 1: one of `refs` killed `mutantId` in this prefetch call, and the kill's stored pair confirms it (passes
+   * unmutated, fails again under the mutant), each row judged as the scorer judges it. Only this leaves a step 2 out.
+   */
+  private confirmedKill(lane: Lane, mutantId: string, refs: readonly TestMethodRef[]): boolean {
+    const artifactId = this.proof?.artifactId;
+    const calls = lane.prefetch.prefetched.get(mutantId);
+    return refs.some((r) => {
+      const cu = r.codeunitId;
+      const pair = lane.prefetch.pairStore.get(`${artifactId}|${this.pairTag(mutantId, cu)}`);
+      return (
+        rowOutcome(calls?.get(cu), r) === "fail" &&
+        rowOutcome(pair?.none, r) === "pass" &&
+        rowOutcome(pair?.m, r) === "fail"
+      );
+    });
+  }
+
+  /** R1453: step 1's codeunits of a plan; `undefined`: it goes whole. */
+  private stepOne(p: PrefetchPlan): ReadonlySet<number> | undefined {
+    return stepOneOf(p.order ?? [], {
+      oneShot: (cu) => this.oneShotCodeunits.has(cu),
+      perTest: (cu) => this.perTest(cu),
+    });
+  }
+
+  /**
+   * Sends `groups` as prefetch requests and stores their rows in the lane's record. `resent`: the mutants already sent
+   * again in this prefetch call (each one once). `unitOf`: the unit of a group of a packed call (PR-241); absent, one unit.
+   * False: it ended early (a stop, the budget, the memory guard), so the session stops and this call is not scored.
+   */
+  private async sendPrefetchGroups(
+    lane: Lane,
+    groups: readonly EntryGroup[],
+    resent: Set<string>,
+    unitOf: ((g: EntryGroup) => number) | undefined,
+  ): Promise<boolean> {
     // R987: each chunk is cut when it is sent, from the costs measured so far (`groupsThatFit`).
     // Resent groups form their own segment after the window's, as their own chunks did before.
     const segments: EntryGroup[][] = groups.length > 0 ? [[...groups]] : [];
@@ -13177,19 +14179,18 @@ export class AlRunnerV3Backend implements ExecutionBackend {
       const fit = groupsThatFit(seg, this.costOf);
       const chunk = seg.splice(
         0,
-        unitSizes === undefined ? fit : this.packCut(lane, seg, fit, unitOf),
+        unitOf === undefined ? fit : this.packCut(lane, seg, fit, unitOf),
       );
       if (seg.length === 0) segments.shift();
       return chunk;
     };
-    const resent = new Set<string>();
     for (let chunk = nextChunk(); chunk !== undefined; chunk = nextChunk()) {
       // R948: a prefetch request starts no group while the container is over its memory bound; the
       // session stops by the guard (R955's path), so the rest is never scored.
-      if (!(await this.memoryGate())) break;
+      if (!(await this.memoryGate())) return false;
       // R1014: nor once the budget is spent or a stop signal arrived: each chunk (and each re-sent
       // segment after a cut) would start a daemon and a request no verdict can use.
-      if (this.stopHandle?.spent() === true) break;
+      if (this.stopHandle?.spent() === true) return false;
       let out: Awaited<ReturnType<AlRunnerV3Backend["request"]>>;
       try {
         // PR-99: the prefetch runs on the lane that scores these mutants, with today's grouping.
@@ -13198,7 +14199,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
         if (err instanceof AlRunnerServerRequestError) {
           // R1014 (review 6): a request the budget or a stop signal ended: nothing runs live after
           // it, so the warning below would be wrong; the session stops with its report.
-          if (this.stopHandle?.spent() === true) break;
+          if (this.stopHandle?.spent() === true) return false;
           // Never silent: its mutants run live, so a cause like a timer overflow shows.
           lane.stats.prefetchDropped += 1;
           this.notify(
@@ -13218,9 +14219,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
       for (const g of again) resent.add(g.mutantId);
       if (again.length > 0) segments.push([...again]);
     }
-    // R1151 (PR-267): ONE kill-pair batch for the whole call, packed or not; it still chunks by cost
-    // (`groupsThatFit`). Every unit is scored after this, so each pair still follows its kill's prefetch.
-    await this.batchKillPairs(lane, plans);
+    return true;
   }
 
   /**
@@ -13250,13 +14249,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     for (const p of plans) {
       for (const r of p.refs) {
         const call = lane.prefetch.prefetched.get(p.mutantId)?.get(this.callId(r));
-        if (call === undefined || call.refusal !== undefined || call.missing !== undefined)
-          continue;
-        const mine = call.rows.filter(
-          (x) => x.codeunit === r.codeunitId && x.method.toLowerCase() === r.method.toLowerCase(),
-        );
-        const row = mine[0];
-        if (mine.length === 1 && row?.status === "fail" && row.notRun !== true) {
+        if (call !== undefined && rawFailRow(call, r) !== undefined) {
           // PR-102: the kill ledger can make ANY failing covering test of this codeunit the killer
           // (R197), so the pair is cut after the LAST one in baseline order, never after `r` alone:
           // every possible killer is then inside the prefix (`takeStoredPair` refuses one past it).
@@ -13315,7 +14308,9 @@ export class AlRunnerV3Backend implements ExecutionBackend {
       const liveBefore = lane.stats.liveRequests; // PR-99: the lane's own counter
       let out: Awaited<ReturnType<AlRunnerV3Backend["request"]>>;
       try {
-        out = await this.request(lane, groups, "liveMs");
+        out = await this.asPair(lane, () =>
+          this.request(lane, groups, "liveMs", undefined, "kill-pair-batch"),
+        );
       } catch (err) {
         // Like `prefetchMutants`: only a request error is absorbed; a refusal, an unproven batch
         // or a skipped dependency stops the session (S1: never serve stored pairs after one).
@@ -13336,7 +14331,11 @@ export class AlRunnerV3Backend implements ExecutionBackend {
         const none = out.results.get(noneKey)?.get(k.cu);
         const m = out.results.get(`${tag}#m`)?.get(k.cu);
         if (none !== undefined && m !== undefined) {
-          lane.prefetch.pairStore.set(`${proof.artifactId}|${tag}`, {
+          const key = `${proof.artifactId}|${tag}`;
+          // R1453: a second pair over a first one would lose a failed check, and a chance kill could pass the next.
+          if (lane.prefetch.pairStore.has(key))
+            throw new Error(`al-runner-v3: a second kill pair for ${tag} in one prefetch call`);
+          lane.prefetch.pairStore.set(key, {
             cu: k.cu,
             seq: out.seq,
             none,
@@ -13448,20 +14447,25 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     const started = monoNow();
     let out: Awaited<ReturnType<AlRunnerV3Backend["request"]>>;
     try {
-      out = await this.request(
-        lane,
-        [
-          // PR-102 (R1097): both entries stop after the killer, if the request is flagged
-          { mutantId: SELECTOR_RESOURCE_NONE, codeunits: [cu], through: ref.method },
-          { mutantId, codeunits: [cu], through: ref.method },
-        ],
-        "liveMs",
+      out = await this.asPair(lane, () =>
+        this.request(
+          lane,
+          [
+            // PR-102 (R1097): both entries stop after the killer, if the request is flagged
+            { mutantId: SELECTOR_RESOURCE_NONE, codeunits: [cu], through: ref.method },
+            { mutantId, codeunits: [cu], through: ref.method },
+          ],
+          "liveMs",
+          undefined,
+          "kill-pair",
+        ),
       );
     } catch (err) {
       if (
         err instanceof AlRunnerV3EntriesRefusedError ||
         err instanceof AlRunnerServerRequestError
       ) {
+        this.countFailedCheck(mutantId, ref);
         // As `liveCall` maps the same throw (a refusal latches).
         const noneVerdict = this.liveFailure(lane, ref, err, monoNow() - started);
         lane.pair = { mutantId, ref, noneVerdict, next: "null" };
@@ -13500,6 +14504,16 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     };
   }
 
+  /**
+   * R1453: a kill check that got no answer. In a left-out codeunit it has no extra try (spec, rule 3), so it is counted.
+   * Not by `leftOut`: an answer clears it.
+   */
+  private countFailedCheck(mutantId: string, ref: TestMethodRef): void {
+    const step = this.stepRecords.get(mutantId);
+    if (step !== undefined && this.leftOutOf(mutantId)?.codeunits.has(ref.codeunitId) === true)
+      step.checksFailed += 1;
+  }
+
   /** R635 §4: one group (the echo + `ref`'s codeunit) under `lastActivated ?? NONE`. */
   private async liveCall(
     lane: Lane,
@@ -13512,26 +14526,73 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     const m = lane.lastActivated ?? SELECTOR_RESOURCE_NONE;
     const id = this.callId(ref);
     this.union.add(id);
+    // R1453: the count and the time of a codeunit that step 2 would have held, each codeunit counted at its first try.
+    const tries = lane.prefetch.leftOut.get(m)?.get(id);
+    const step = tries === undefined ? undefined : this.stepRecords.get(m);
+    if (step !== undefined && tries === LEFT_OUT_TRIES) step.live += 1;
     try {
-      const out = await this.request(lane, [{ mutantId: m, codeunits: [id] }], "liveMs");
+      // R1471: a codeunit that two steps left out is a live return of its own kind
+      const purpose: V3LivePurpose = tries === undefined ? "walk" : "walk-left-out";
+      const out = await this.request(
+        lane,
+        [{ mutantId: m, codeunits: [id] }],
+        "liveMs",
+        undefined,
+        purpose,
+      ).finally(() => {
+        if (step !== undefined) step.liveMs += monoNow() - started;
+      });
       const call = out.results.get(m)?.get(id);
       if (call === undefined) {
         // Its echo was the unkept entry, so nothing of the group stands: this mutant's `error`
         // with the reason (build review r1 L2), never a verdict and never a batch stop.
+        const why = `${m}'s echo did not run, so nothing of its group is trusted (${out.cutWhy ?? "no reason"})`;
+        if (this.extraTry(lane, m, id, "echo", why)) return this.liveCall(lane, ref);
         return {
           verdict: refusalVerdict(
             ref,
-            `entries-echo-mismatch: ${m}'s echo did not run, so nothing of its group is trusted (${out.cutWhy ?? "no reason"}); never scored (R635 §6)`,
+            `entries-echo-mismatch: ${why}; never scored (R635 §6)`,
             monoNow() - started,
           ),
         };
       }
+      lane.prefetch.leftOut.get(m)?.delete(id); // answered: from here a failure counts, as after a prefetch
       this.noteBaselineRows(lane, id, call.rows, true);
       lane.rowsByCodeunit.set(id, call);
       return { call };
     } catch (err) {
+      if (
+        err instanceof AlRunnerServerRequestError &&
+        this.extraTry(lane, m, id, "request", `${err.kind}: ${err.message.slice(0, 300)}`)
+      )
+        return this.liveCall(lane, ref);
       return { verdict: this.liveFailure(lane, ref, err, monoNow() - started) };
     }
+  }
+
+  /**
+   * R1453, rule 3: whether a live request that failed for codeunit `id` of `m` is sent once more. Only where step 2 was left
+   * out: there the prefetch used to take the first failure. It sent a lost echo once more and a failed request not, so a lost
+   * echo costs one of the two tries and a failed request costs both. Never after a stop, the memory guard's included.
+   */
+  private extraTry(
+    lane: Lane,
+    m: string,
+    id: number,
+    failed: "echo" | "request",
+    why: string,
+  ): boolean {
+    const tries = lane.prefetch.leftOut.get(m);
+    const left = tries?.get(id) ?? 0;
+    if (tries === undefined || left === 0 || this.stopHandle?.spent() === true) return false;
+    tries.set(id, failed === "echo" ? left - 1 : 0);
+    const step = this.stepRecords.get(m);
+    if (step !== undefined) step.retries += 1;
+    this.notify(
+      "al-runner-v3-left-out-retry",
+      `[lethal] al-runner-v3-left-out-retry: a live request for Codeunit${id} under ${m} gave no usable answer (${why}); its step 2 was left out, so it is sent once more (R1453).`,
+    );
+    return true;
   }
 
   /**
@@ -13560,7 +14621,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
         if (made !== undefined) return made;
       }
     }
-    return this.aloneCall(lane, ref);
+    return this.aloneCall(lane, ref, "alone-tail"); // R1471: a PR-297 tail test with no pack
   }
 
   /** PR-344: the other tests of mutant `m`'s covering set that `runRow` would route alone now, in discovery order. */
@@ -13624,7 +14685,13 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     this.tailPacks.sent += 1;
     let out: RequestOut;
     try {
-      out = await this.request(lane, [{ mutantId: m, codeunits: ids }], "liveMs", { calls, first });
+      out = await this.request(
+        lane,
+        [{ mutantId: m, codeunits: ids }],
+        "liveMs",
+        { calls, first },
+        "tail-pack",
+      );
     } catch (err) {
       const entries = err instanceof AlRunnerV3EntriesRefusedError;
       if (entries || err instanceof AlRunnerServerRequestError) {
@@ -13690,9 +14757,11 @@ export class AlRunnerV3Backend implements ExecutionBackend {
   private async aloneCall(
     lane: Lane,
     ref: TestMethodRef,
-    /** PR-256 (rule 5): the re-run of a ref the stop skipped goes without the stop. */
-    noStop = false,
+    /** R1471: why this test runs alone. `alone-rerun` is PR-256's rule 5: the re-run of a ref the stop skipped goes
+     *  without the stop. */
+    purpose: "alone-confirm" | "alone-cut" | "alone-rerun" | "alone-tail",
   ): Promise<{ readonly call: CallRows } | { readonly verdict: TestVerdict }> {
+    const noStop = purpose === "alone-rerun";
     const started = monoNow();
     if (this.entriesRefused !== undefined) {
       return { verdict: transportFailure(ref, this.entriesRefused.message, 0) };
@@ -13706,11 +14775,17 @@ export class AlRunnerV3Backend implements ExecutionBackend {
       this.discovered.filter((t) => t.codeunitId === ref.codeunitId).map((t) => t.method),
     );
     try {
-      const out = await this.request(lane, [{ mutantId: m, codeunits: [id] }], "liveMs", {
-        calls: new Map([[id, selection]]),
-        first: id,
-        ...(noStop ? { noStop: true as const } : {}),
-      });
+      const out = await this.request(
+        lane,
+        [{ mutantId: m, codeunits: [id] }],
+        "liveMs",
+        {
+          calls: new Map([[id, selection]]),
+          first: id,
+          ...(noStop ? { noStop: true as const } : {}),
+        },
+        purpose,
+      );
       const call = out.results.get(m)?.get(id);
       if (call === undefined) {
         return {
@@ -13781,7 +14856,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
       const windowT0 = this.now();
       this.inWindow = true;
       try {
-        await writeFile(lane.resourcePath(), m, "utf8");
+        await this.putMutant(lane, m);
         const echoOk = async (): Promise<string | undefined> => {
           lane.stats.echoRequests += 1;
           const why = echoMismatch(
@@ -13837,7 +14912,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
               : {}),
         };
       } finally {
-        await writeFile(lane.resourcePath(), SELECTOR_RESOURCE_NONE, "utf8");
+        await this.clearMutant(lane);
         this.inWindow = false;
         if (daemon.dirty)
           await this.closeLaneIn(
@@ -13909,6 +14984,7 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     const prev = lane.inFlight;
     lane.inFlight = "baseline";
     try {
+      // (R1223: a coverage or echo window scores a mutant's first run, so it reads the plain set; none re-runs a kill.)
       return await this.plainInFlight(lane, daemon, mode, call, coverage, stopSeconds, leaveOut);
     } finally {
       lane.inFlight = prev;
@@ -14015,6 +15091,20 @@ export class AlRunnerV3Backend implements ExecutionBackend {
     if (skipLine !== undefined) console.warn(skipLine);
     const premiseLine = this.carryPremiseLine();
     if (premiseLine !== undefined) console.warn(premiseLine);
+    // With nothing to split the line is said with zeros, unless the run already said that two steps are off.
+    if (
+      this.prefetchStepsKnob !== undefined &&
+      (this.allStepRecords.length > 0 || !this.stepsOffSaid)
+    ) {
+      for (const line of stepsSummary(this.prefetchStepsKnob, this.allStepRecords))
+        console.warn(line);
+      const out = process.env[PREFETCH_STEPS_OUT_ENV];
+      if (out !== undefined && out !== "")
+        writeFileSync(
+          out,
+          `${JSON.stringify(this.allStepRecords.map((r) => ({ ...r, rest: [...r.rest] })))}\n`,
+        );
+    }
     if (this.entries) {
       const s = this.entriesStats();
       const printPool = printPoolCounts();

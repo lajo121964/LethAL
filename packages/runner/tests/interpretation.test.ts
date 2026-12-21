@@ -46,11 +46,17 @@ test("every reach state has an interpretation (GH-24 added reached-unnoticed)", 
 });
 
 test("every caveat has an interpretation", () => {
-  expect(Object.keys(CAVEAT_INTERPRETATIONS).length).toBe(53); // PR-537: + shaped-recheck-kills; PR-538: + alone-recheck-verdicts; PR-584: + run-timings-void; PR-595: + resume-baseline-drift; PR-596: + recheck-budget-exhausted; PR-658: + run-froze; PR-671: + prune-audit-mismatch, + bc-reach-prune-sampled; PR-739: + al-runner-v3-measure-mode
+  expect(Object.keys(CAVEAT_INTERPRETATIONS).length).toBe(54); // R1412: + kill-ledger-on; PR-537: + shaped-recheck-kills; PR-538: + alone-recheck-verdicts; PR-584: + run-timings-void; PR-595: + resume-baseline-drift; PR-596: + recheck-budget-exhausted; PR-658: + run-froze; PR-671: + prune-audit-mismatch, + bc-reach-prune-sampled; PR-739: + al-runner-v3-measure-mode
 });
 
 test("R-236c: baseline-red names the refused, not-run case", () => {
   expect(CAVEAT_INTERPRETATIONS["baseline-red"].meaning).toContain("refused before sending");
+});
+
+test("R1450: bc-reach-prune-sampled says a stored replay is not proof of a healthy server", () => {
+  expect(CAVEAT_INTERPRETATIONS["bc-reach-prune-sampled"].meaning).toContain(
+    "can miss a server that was slow from the start",
+  );
 });
 
 test("every shipped interpretation's basis resolves", () => {

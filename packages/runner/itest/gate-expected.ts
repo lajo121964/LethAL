@@ -61,11 +61,12 @@ export const TABLES_FIGURES = {
   /** 342 killed + 83 survived scored, plus 17 warm-kill replays, plus (R582) 17 warm-kill re-runs
    *  under the mutant. PR-209: RECORDED on bc2 (tables record, `tables figures (first)` line): groupedCalls 459, warmKills
    *  17 (was 395 + 15 + 15 and 15). The kills at position 1 re-run as single calls, which are not grouped. */
-  groupedCalls: 425 + 17 + 17,
-  warmKills: 17,
+  // R1412, the fixed order: warmKills 17 -> 25, groupedCalls 459 -> 475. Predicted, then confirmed on bc2, 2026-12-14.
+  groupedCalls: 425 + 25 + 25,
+  warmKills: 25,
   killPositions: [
     { mutantCode: "M0192", killingTest: "ProcessedRequiresCategory", killPosition: 5 },
-    { mutantCode: "M0197", killingTest: "FlaggedFiresModifyTrigger", killPosition: 4 },
+    { mutantCode: "M0197", killingTest: "FlaggedFiresModifyTrigger", killPosition: 3 },
     { mutantCode: "M0187", killingTest: "CategoryGuardNeedsCalcFields", killPosition: 2 },
     { mutantCode: "M0005", killingTest: "BandReportSumsBands", killPosition: 3 },
     { mutantCode: "M0009", killingTest: "BandReportSumsBands", killPosition: 3 },
@@ -121,7 +122,8 @@ export const HANG_FIGURES = {
   /** The per-mutant budget: far above a terminating mutant's 66-141 ms, far below a real hang. */
   budgetMs: 20_000,
   /** R206: the ON leg's warm kills, all in the `SpinUntil` arm. */
-  warmKills: 4,
+  // R1412, the fixed order: 4 -> 5 (line 147). Predicted, then confirmed on bc2, 2026-12-14.
+  warmKills: 5,
   /** R516: cold confirms of the position-1 timeouts. */
   coldConfirmsOn: 4,
   coldConfirmsSingle: 5,
@@ -287,11 +289,13 @@ export type LendCode = keyof typeof LEND_MUTANTS;
  * PR-671 step 5 `itest:bcdev-prune`: the hand pre-commitment's figures
  * (docs/superpowers/specs/2026-12-06-pr671-step5-bcdev-prune-precommit.md §3 and §6, committed before any run). The
  * per-mutant table is `PRUNE_TABLE` (prune-fixture.ts); tests/pr671-prune-fixture.test.ts pins it to these counts.
+ * R1412 (docs/superpowers/specs/2026-12-14-r1412-fixed-order-precommit.md, committed before any run): in the fixed order M0100
+ * to M0103 are killed by P2Read at position 2 (63 / 52 before), and M0106 and M0107 move from position 1 to 2.
  */
 export const PRUNE_FIGURES = {
   mutants: 115,
-  killed: 63,
-  survived: 52,
+  killed: 67,
+  survived: 48,
   decisions: { e0: 27, suffixC: 8, ineligible: 2 },
   /** Condition 1: the hand build of `sandbox-prune-tests` (alc 18.1.43.24897), `appContentIdentity`. */
   testAppIdentity: "package:c2:23954e953b4f71276504fc29f09e3c7986be44ad4deea0424eaee3378a2a90cc",
@@ -304,17 +308,17 @@ export const PRUNE_FIGURES = {
   },
   acting: ["src/PruneLogic.al", "src/PruneStamp.al"],
   neverActed: ["src/PruneCarry.al", "src/PruneState.al"],
-  /** Criterion 2: REF kills whose ON decision is SUFFIX-C with a dropped tail (SC's mutant). */
-  criterion2: ["M0099"],
+  /** Criterion 2: REF kills whose ON decision is SUFFIX-C with a dropped tail (SC's mutant, and R1412's four). */
+  criterion2: ["M0099", "M0100", "M0101", "M0102", "M0103"],
   legs: {
-    on: { auditN: 10, stopped: 31, walkAudits: ["M0020", "M0039", "M0056"], batchEnd: ["M0098"] },
+    on: { auditN: 10, stopped: 27, walkAudits: ["M0020", "M0039", "M0056"], batchEnd: ["M0098"] },
     onAudit: {
       auditN: 5,
-      stopped: 29,
+      stopped: 25,
       walkAudits: ["M0020", "M0039", "M0056", "M0104", "M0105"],
       batchEnd: [] as string[],
     },
-    onMin: { auditN: 100, stopped: 34, walkAudits: [] as string[], batchEnd: ["M0015", "M0098"] },
+    onMin: { auditN: 100, stopped: 30, walkAudits: [] as string[], batchEnd: ["M0015", "M0098"] },
   },
 } as const;
 
@@ -427,8 +431,9 @@ export const GATE_WARNINGS: Readonly<Record<string, readonly string[]>> = {
   "tables/second": withStopOff(TABLES),
   // R746 (pre-commitment docs/superpowers/specs/2026-10-24-r746-chunked-pin-precommitment.md, master
   // d2516693): fenced-coverage-no-procedure-lines no longer fires for trigger-only coverage.
-  "chunked/control": withStopOff(["only-narrowed-run"]),
-  "chunked/chunked": withStopOff(["only-narrowed-run"]),
+  // R1412: both legs run with `--kill-ledger`, which warns (pre-committed; confirmed on bc1, 2026-12-14).
+  "chunked/control": withStopOff(["kill-ledger-on", "only-narrowed-run"]),
+  "chunked/chunked": withStopOff(["kill-ledger-on", "only-narrowed-run"]),
   "harden/a": withStopOff(HARDEN_DEPENDENTS),
   "harden/b": withStopOff(HARDEN_DEPENDENTS),
   // PR-671 step 5 (pre-commitment §6 amendment 5): every leg builds its backend in the itest without the stop, and
@@ -475,6 +480,19 @@ export const GATE_WARNINGS: Readonly<Record<string, readonly string[]>> = {
   // R918: MO and WR on serve-entries, expected to warn exactly as their one-shot legs do.
   "al-runner-v3/MOE": ["operator-narrowed-run"],
   "al-runner-v3/WRE": ["compiled-out-sites", "coverage-refused-mutants", "coverage-refused-object"],
+  // R1447: WRE's two sub-sessions on 2 lanes: WRE's own set and the lanes notice (the order's line is no warning event).
+  "al-runner-v3/WRE-O1": [
+    "al-runner-v3-lanes-started",
+    "compiled-out-sites",
+    "coverage-refused-mutants",
+    "coverage-refused-object",
+  ],
+  "al-runner-v3/WRE-O2": [
+    "al-runner-v3-lanes-started",
+    "compiled-out-sites",
+    "coverage-refused-mutants",
+    "coverage-refused-object",
+  ],
   // R948 amendment 3 (master bf8a68cf): K builds through cli.ts, which turns the memory guard on.
   "al-runner-v3/K": ["al-runner-v3-memory-guard"],
   // PR-144 amendment 3 (master fd8570ce): RC's session is a plain serve session; the recheck reports through its caveat.
@@ -499,6 +517,20 @@ export const GATE_WARNINGS: Readonly<Record<string, readonly string[]>> = {
     "alone-confirm",
   ],
   "al-runner-v3/TC-alone": ["al-runner-v3-isolate-tests"],
+  // PR-906 (spec 2026-12-16-pr906-two-step-send.md, section 8): TC-on's set (the app has a refused test and a killing tail
+  // test) and the lanes notice. The switch adds no warning event. Predicted, then observed on 2026-12-17, after an
+  // amendment before any mutant was scored: SR's demo-data notice is out (docs/gates/alrunner-v3.md, leg TS).
+  ...Object.fromEntries(
+    ["TS-off", "TS-2"].map((s) => [
+      `al-runner-v3/${s}`,
+      [
+        "al-runner-v3-baseline-refused-cut",
+        "al-runner-v3-lanes-started",
+        "al-runner-v3-refused-cut-tail",
+        "alone-confirm",
+      ],
+    ]),
+  ),
   // R866: leg ISO's own session runs under --isolate-tests, which says so.
   "al-runner-v3/ISO": ["al-runner-v3-isolate-tests"],
   "al-runner-v3/S1E": [],

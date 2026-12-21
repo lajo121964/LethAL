@@ -509,6 +509,16 @@ only the ones those tests reach. No verdict or score changes. To narrow it, run 
 the tests can run (see the next section). Measured on one customer project: 9 of 47 such survivors
 were killed on BC by a test v3 had refused (PR-381, PR-387).
 
+The same tests can hide coverage: a mutant that only they would reach reads `no-coverage`. So another line beside the score says
+it too, also when nothing survived:
+
+```text
+The 40 no-coverage mutant(s) can include code that only the 3 test(s) without a verdict at baseline reach (5 of them name one in their failureNote). Before you write a test, look whether one of those tests (notRunAtBaseline in the run report) already covers that code.
+```
+
+LethAL does not say which of the other mutants are affected, because it cannot know what a test that stopped early would have
+reached. Two ways to name the test were measured on one customer project, and neither was good enough (R1451).
+
 Two more fields worth knowing. `operatorName` names the rule that produced a change. For example,
 `lethal.conditional-boundary` turns `>` into `>=`. `basis` values like `R29` point at a numbered
 entry under [`docs/roadmap/`](docs/roadmap/) holding the evidence for a claim, so nothing in the
@@ -716,6 +726,11 @@ lethal clear-quarantine --server http://YourContainer --instance BC
 lethal clear-quarantine --config lethal.config.json
 ```
 
+**If the message says "timed out after headers" (or "aborted at the hard cap ... after headers") and then "the answer stopped
+after N body byte(s) ...: response truncated",** BC began to answer, but the rest did not arrive. The likely cause is a port forward or
+a proxy between LethAL and BC that stalls long answers. On a large project a coverage answer can be longer than 100 KB (estimated from its rows, R1246).
+Connect LethAL to BC directly, by an address that does not go through the forward or proxy, then use the two commands above and run again.
+
 If a publish failed once for a reason that had nothing to do with size (a container restarting,
 say), LethAL will keep refusing files that size. `lethal clear-ceiling` forgets that measurement:
 
@@ -738,7 +753,7 @@ read-only pre-flight in `lethal doctor --json`, a versioned JSON report, an NDJS
 flushed per event, and `lethal explain`, whose whole purpose is telling a consumer what the data
 means rather than making it guess. `lethal verify` then measures whether a test you wrote kills a
 named survivor on the build the run left installed; the reference's
-[hardening loop](docs/using-lethal-from-an-agent.md#the-hardening-loop-checked) walks the steps and
+[hardening loop](docs/using-lethal-from-an-agent.md#the-hardening-loop-guidance) walks the steps and
 its own exit codes.
 
 Under `fenced` coverage (bcdev's default), `lethal verify` sends a new or edited test only to the
@@ -823,8 +838,8 @@ Cost and recovery:
 | `--baseline-timeout-ms <n>` | `120000` | How long one baseline test may run before LethAL stops it. Raise it for a test that is slow rather than hung. Past the request ceiling minus 30 s, a run warns (`baseline-timeout-over-ceiling`): a hosting gateway can then cut a hung test's call before LethAL can stop it, and the run quarantines |
 | `--resume` / `--resume-run <id>` | *(none)* | Continue an aborted run, reusing verdicts it already measured. With `--progress-out`, give each segment a new path: a resume refuses a file that already holds events rather than truncate it (R1253). On `al-runner-v3`, a resume that ends before its run was recorded removes that file again, or empties it if it was there before (R1435) |
 | `--retry-stranded` | `false` | On resume, retry mutants that left the server stuck. Skipped by default: a mutant that never terminates blocks every mutant behind it |
+| `--kill-ledger` | off | bcdev only. Try a procedure's earlier killers first, not the default fixed order (narrowest test first, then name). It can report a killable mutant as `survived`: it can move a test ahead of another test of its codeunit whose leftover state it needs to fail (R1412). `killingTest` and cost also move. A resume must use the same setting. `--no-kill-ledger` is the default, and still accepted |
 | `--accept-baseline-drift` | `false` | On resume, go on although a baseline test that was green in an earlier run is red now and verdicts depend on it. Refused by default, because the report would mix two baselines. With it, the report lists the mutants it can name. It does not cover a batch with no green test (R1298) |
-| `--no-kill-ledger` | off | bcdev only. Try each mutant's tests in one fixed order (narrowest first, then name), not killers-first. Saves the second walk of survivors, but a kill can take more tests. Verdicts may differ from the default in either direction, where a test's outcome depends on the tests run before it. `killingTest` and cost also move. A resume must use the same setting |
 | `--allow-large-run` | `false` | Run more than 1,000 mutation sites |
 | `--workers <n>` | `1` | Must be 1; above 1 is refused for every backend |
 | `--isolate-tests` | `false` | `al-runner-v3` only: run every test alone. Refused on `bcdev` and where serve-entries is not available. Slower, and a run with it shares nothing with a run without it. See [Limits](#limits) |
@@ -1136,6 +1151,9 @@ a LethAL feature or a mode.
     `runner-refused`, never scored. Only where that is not proven (an unpinned build, or a session
     whose own probe does not read it) a covering pass that reaches a `Sleep` in the project reads
     `error`; one in a dependency is not caught.
+  - A `TestPage` finds a control that BC hides at the company's experience level, for example a Premium-only control in an
+    Essential company (#8333, [R1126](docs/roadmap/R1126.md)). A test that fails on BC then passes on v3, and its `killed` can be wrong. How to check one:
+    [What LethAL cannot measure](docs/using-lethal-from-an-agent.md#what-lethal-cannot-measure-guidance).
   - `serve-entries` is the default transport where it is proven (R761). A config with no `"transport"` key falls back to one-shot, with the warning `al-runner-v3-serve-default-fallback`, for a test name shape not yet proven under serve, a build with no serve path, or a `--resume` session under an explicit `"isolation"` of `"test"` or `"method"` (under the default `"auto"` a resume keeps serve). Multi-object and `#if`-wrapped files take serve since R918 (gate legs MOE and WRE). An explicit `"transport"` is always honoured, except that an explicit `serve-entries` with a dotted test method name is refused before any test runs (#5798, R722).
 
   `--isolate-tests` (R857, off by default) runs every test alone, so a work date, a language, a

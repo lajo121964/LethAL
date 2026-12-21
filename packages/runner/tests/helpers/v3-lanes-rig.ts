@@ -3,7 +3,7 @@
 // fake one-shot v3, a fake alc), cut down to what the lane tests read. No coverage, no windows.
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { initParser } from "@lethal/engine";
 import type { ServerProcessHandle, ServerSpawnFn } from "../../src/al-runner-server";
 import { AlRunnerV3Backend, type V3LaneView } from "../../src/al-runner-v3-backend";
@@ -158,9 +158,21 @@ export interface ServeCtl {
     lines: readonly Record<string, unknown>[],
     body: Readonly<Record<string, unknown>>,
   ) => readonly Record<string, unknown>[];
+  /** PR-918: the stderr lines a request prints (al-runner's `login start:` line), before its answer. */
+  stderr?: (n: number, req: Req, daemon: number) => readonly string[];
+  /** PR-907: awaited after the request is logged and before any of its rows is made (hold it, or fire a stop signal). */
+  hold?: (n: number, req: Req) => Promise<void> | void;
+  /**
+   * PR-907: the whole answer (its lines) to a request WITHOUT entries (the carry walk's batch-shaped request).
+   * Absent: such a request gets the empty summary, as before.
+   */
+  plain?: (
+    body: Readonly<Record<string, unknown>>,
+    active: string,
+  ) => Promise<readonly Record<string, unknown>[]>;
 }
 
-function fakeServe(ctl: ServeCtl) {
+export function fakeServe(ctl: ServeCtl) {
   const daemons: string[][] = [];
   const requests: Req[] = [];
   /** PR-256: each request's line as sent, by the index of `requests`. */
@@ -216,6 +228,11 @@ function fakeServe(ctl: ServeCtl) {
           };
           requests.push(req);
           bodies.push(line);
+          await ctl.hold?.(n, req); // PR-907
+          if (entries.length === 0 && ctl.plain !== undefined) {
+            for (const l of await ctl.plain(body, req.active)) out.push(JSON.stringify(l));
+            return;
+          }
           // PR-256: upstream's stop (PR-257): with `stopAfterFirstFailure`, after the first failing row of a
           // `stopGroup`, that group's later tests do not run and answer the pinned skip row.
           const stop = body.stopAfterFirstFailure === true;
@@ -319,6 +336,7 @@ function fakeServe(ctl: ServeCtl) {
           const cached = [...selected].every((c) => compiled.has(c));
           if (!cached) compiled = selected;
           lines.push({ type: "summary", cached, exitCode: 0, ...sums });
+          for (const l of ctl.stderr?.(n, req, daemon) ?? []) err.push(l); // PR-918: before the answer, as al-runner's are
           if (ctl.eofAt?.(n, req) === true) {
             if (ctl.eofBeforeSummary === true)
               for (const l of lines.slice(0, -1)) out.push(JSON.stringify(l));
@@ -342,15 +360,22 @@ export const timeoutSkipText = (test: string): string =>
 export const stopSkipText = (failed: string): string =>
   `NotRun: out-of-scope: the test ${failed} failed before it, and stopAfterFirstFailure (--stop-after-first-failure) runs no test of its codeunit or of a later entry of its group`;
 
-function fakeOneShot(rows: RowsFn) {
+export function fakeOneShot(rows: RowsFn) {
   const calls: string[][] = [];
   /** PR-402: the environment of each call (the spawn options' `env`), by call index. */
   const envs: (Record<string, string> | undefined)[] = [];
   const spawn: SpawnFn = async (argv, opts) => {
     calls.push([...argv]);
     envs.push(opts?.env);
-    const cu = Number(argv[argv.indexOf("--codeunit") + 1]);
-    const tests = rows("STATIC", cu, -1, -1).map((r) => ({
+    // PR-907: `--test-exact Codeunit<n>.<Method>` runs that one test (R857), `--codeunit <n>` the whole codeunit.
+    const exact = argv.indexOf("--test-exact");
+    const one = exact < 0 ? null : /^Codeunit(\d+)\.(.+)$/.exec(argv[exact + 1] ?? "");
+    const cu = Number(one?.[1] ?? argv[argv.indexOf("--codeunit") + 1]);
+    // The fourth argument tells a test alone (-2) from a whole codeunit (-1).
+    const picked = rows("STATIC", cu, -1, one === null ? -1 : -2).filter(
+      (r) => one === null || r.method.toLowerCase() === one[2]?.toLowerCase(),
+    );
+    const tests = picked.map((r) => ({
       codeunit: cu,
       method: r.method,
       name: `Codeunit${cu}.${r.method}`,
@@ -366,9 +391,10 @@ function fakeOneShot(rows: RowsFn) {
   return { spawn, calls, envs };
 }
 
-function fakeAlc(): ArtifactIo {
+export function fakeAlc(onSpawn?: () => Promise<void>): ArtifactIo {
   return {
     spawn: async (argv) => {
+      await onSpawn?.();
       const out = (argv.find((a) => a.startsWith("/out:")) ?? "").slice(5);
       await writeFile(out, "app");
       return { exitCode: 0, stdout: "", stderr: "" };
@@ -415,6 +441,10 @@ export async function lanesRig(
     targetAl?: string;
     mutants?: readonly string[];
     afterLaneCopy?: (dir: string) => Promise<void>;
+    /** R1446: more files of the batch, by their path in it. */
+    batchFiles?: Readonly<Record<string, string>>;
+    /** R1446: runs at each alc call, so after the batch is staged in `active` and before its proof is taken. */
+    beforeProof?: (active: string) => Promise<void>;
     /** R778: turn the kill-pair batch ON (default off: these tests measure today's per-kill pair). */
     pairBatch?: boolean;
     /** PR-644: the backend's `testWindowMethods` option (checked like the env value). */
@@ -433,8 +463,16 @@ export async function lanesRig(
     stopGroupsFact?: boolean;
     /** PR-402: `alRunnerV3.loginReplay` (true, false or absent). */
     loginReplay?: boolean;
+    /** R1468: the session's own results store, for the default known hangs. */
+    knownHangsOwnStore?: string;
     /** PR-402: the `login-replay` build fact (the seam; default: present when `loginReplay` is true). */
     loginReplayFact?: boolean;
+    /** PR-918 (R1223): the `confirmFreshKey` seam (absent: the shipped constant, true). */
+    confirmFreshKey?: boolean;
+    /** PR-918: run the census and the guard check (default false in the rig: the seam skips them). */
+    loginPreflight?: boolean;
+    /** PR-918: the target's app.json names no `application` and no dependency (no System Application). */
+    noApplication?: boolean;
     /** PR-679: add a second test codeunit (`CU2`, one test `C`) to the suite. */
     secondCu?: boolean;
     /** PR-679: `alRunnerV3.echoDrop`. */
@@ -472,7 +510,13 @@ export async function lanesRig(
   for (const d of [batch, testDir, deps]) await mkdir(d, { recursive: true });
   await writeFile(
     join(batch, "app.json"),
-    JSON.stringify({ id: TARGET_ID, name: "T", version: "1.0.0.0", runtime: "17.0" }),
+    JSON.stringify({
+      id: TARGET_ID,
+      name: "T",
+      version: "1.0.0.0",
+      runtime: "17.0",
+      ...(o.noApplication === true ? {} : { application: "28.0.0.0" }),
+    }),
   );
   await writeFile(
     join(batch, "mutant-manifest.json"),
@@ -489,6 +533,10 @@ export async function lanesRig(
   await writeFile(join(batch, "MutationSelector.Codeunit.al"), "codeunit 79199 x { }");
   await writeFile(join(batch, "MutationRegister.Codeunit.al"), "codeunit 79198 r { }");
   await writeFile(join(batch, "Logic.Codeunit.al"), o.targetAl ?? TARGET_AL);
+  for (const [rel, text] of Object.entries(o.batchFiles ?? {})) {
+    await mkdir(dirname(join(batch, rel)), { recursive: true });
+    await writeFile(join(batch, rel), text);
+  }
   await writeFile(
     join(testDir, "app.json"),
     JSON.stringify({ id: "ff7935bb-9fe2-4f7a-adf3-aa7132a41fe7", name: "Tests" }),
@@ -550,13 +598,14 @@ export async function lanesRig(
       ...(o.isolateTests !== undefined ? { isolateTests: o.isolateTests } : {}),
       ...(o.stopGroups !== undefined ? { stopGroups: o.stopGroups } : {}),
       ...(o.loginReplay !== undefined ? { loginReplay: o.loginReplay } : {}),
+      ...(o.knownHangsOwnStore !== undefined ? { knownHangsOwnStore: o.knownHangsOwnStore } : {}),
       ...(o.echoDrop !== undefined ? { echoDrop: o.echoDrop } : {}),
       ...(o.dotnetSidecar === true ? { dotnetSidecar: sidecarDll } : {}),
       ...(o.assemblyDirs !== undefined ? { assemblyProbingPaths: [...o.assemblyDirs] } : {}),
       ...(o.measure !== undefined ? { measure: o.measure } : {}),
     },
     one.spawn,
-    fakeAlc(),
+    fakeAlc(async () => o.beforeProof?.(join(scratch, "active"))),
     serve.spawn,
   );
   const notices: string[] = [];
@@ -568,6 +617,9 @@ export async function lanesRig(
     b.seams.stopGroupsFact = o.stopGroupsFact ?? true;
   if (o.loginReplayFact !== undefined || o.loginReplay === true)
     b.seams.loginReplayFact = o.loginReplayFact ?? true;
+  if (o.confirmFreshKey !== undefined) b.seams.confirmFreshKey = o.confirmFreshKey;
+  // PR-918: no census and no guard check unless a test asks for them (`loginPreflight: true`).
+  b.seams.skipLoginPreflight = o.loginPreflight !== true;
   // R778: these tests measure today's per-kill pair; the batch has its own tests.
   (b as unknown as { pairBatch: boolean }).pairBatch = o.pairBatch === true;
   if (o.afterLaneCopy !== undefined) b.seams.afterLaneCopy = o.afterLaneCopy;

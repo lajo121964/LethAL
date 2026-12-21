@@ -37,6 +37,7 @@ import {
   AlRunnerV3RowMissingError,
   AlRunnerV3SelectionError,
   AlRunnerV3UnprovenBatchError,
+  LOGIN_REPLAY_CONFIRM_FRESH_KEY,
   V3_NOT_RUN_SUFFIX,
   V3_REFUSED_NEARBY_TAG,
   V3_STALE_BUFFER_NOTE,
@@ -1098,10 +1099,12 @@ describe("R-762 B: the §6 Sleep rule is retired only on a pinned build whose pr
       }
     });
 
-  // PR-281: the details line names the unit-order knob only when the order is `costliest` (opt-in).
+  // PR-281: the details line names the unit-order knob only when it is not the default: `costliest` (opt-in), or
+  // (R1468) `manifest`, the old order. `costliest-last-window`, the default, is not named.
   // PR-592: and the look-ahead knob only when it is not the default 1.
   for (const [unitOrder, lookAhead] of [
     ["costliest", undefined],
+    ["costliest-last-window", undefined],
     ["manifest", undefined],
     [undefined, undefined],
     [undefined, 1],
@@ -1147,6 +1150,10 @@ describe("R-762 B: the §6 Sleep rule is retired only on a pinned build whose pr
           expect(s.details).toContain(
             "procedure scopes handed out costliest first by LETHAL_V3_UNIT_ORDER=costliest (PR-281)",
           );
+        else if (unitOrder === "manifest")
+          expect(s.details).toContain(
+            "; procedure scopes in manifest order by LETHAL_V3_UNIT_ORDER=manifest (R1468: the default asks for a batch's last window costliest first)",
+          );
         else expect(s.details).not.toContain("LETHAL_V3_UNIT_ORDER");
         if (lookAhead === 3)
           expect(s.details).toContain(
@@ -1176,6 +1183,8 @@ describe("PR-117: status() reads baseline batching from the build's own .gated",
     wantOk = true,
     /** PR-256 amendment 1: this session's probe reading of sleep-is-noop (gone: the rule is retired). */
     sleep: "gone" | "defect-present" = "gone",
+    /** PR-918 (R1223): the `confirmFreshKey` seam (default: the shipped constant, true). */
+    confirmFreshKey: boolean | undefined = undefined,
   ) {
     const sleepPin = pinsNs.V3_BUILD_PINS.find((p) => p.legC["sleep-is-noop"]?.verdict === "gone");
     if (sleepPin === undefined) throw new Error("no pin records sleep-is-noop gone");
@@ -1219,6 +1228,7 @@ describe("PR-117: status() reads baseline batching from the build's own .gated",
         },
       ],
     };
+    if (confirmFreshKey !== undefined) b.seams.confirmFreshKey = confirmFreshKey;
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
       const s = await b.status();
@@ -1283,6 +1293,22 @@ describe("PR-117: status() reads baseline batching from the build's own .gated",
     expect(lastWarns.filter((w) => w.includes("login replay"))).toEqual([]);
     await batching(eight, {}, true);
     expect(lastWarns.filter((w) => w.includes("login replay"))).toEqual([]);
+  });
+
+  // PR-918 (R1223). Red: remove the `confirmFreshKey` condition in status().
+  test("PR-918: loginReplay with the fact `matches` is refused by the R1223 code on a build without the fresh confirm key; fact absent keeps the old refusal; flag off is no refusal; the shipped constant is true", async () => {
+    expect(LOGIN_REPLAY_CONFIRM_FRESH_KEY).toBe(true);
+    const eight = Object.fromEntries(V3_CAPABILITY_FACTS.map((n) => [n, "matches"]));
+    const matches = { ...eight, "login-replay": "matches" };
+    await batching(matches, { loginReplay: true }, false, "gone", false);
+    expect(lastStatus?.details).toContain("al-runner-v3-login-replay-r1223");
+    expect(lastStatus?.details).toContain("R1223");
+    expect(lastWarns).not.toContain(NOTICE);
+    await batching(eight, { loginReplay: true }, false, "gone", false);
+    expect(lastStatus?.details).toContain("al-runner-v3-login-replay-unsupported");
+    expect(lastStatus?.details).not.toContain("r1223");
+    await batching(matches, {}, true, "gone", false);
+    await batching(matches, { loginReplay: false }, true, "gone", false);
   });
 
   test("PR-256 amendment 1 item 1: the fact present but the §6 Sleep rule in force (probe reads sleep-is-noop present): refused by name", async () => {

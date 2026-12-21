@@ -595,6 +595,11 @@ placeholder), when no other code ran just before it. A lost answer looks the sam
     test can also hide a kill on a mutant that other tests cover normally, and such a mutant is not marked. A run with
     `isolateTests` or method isolation runs every test alone, has the same risk and marks none.
 - **Before quoting a survivor as a test gap, check this caveat.**
+- **`no-coverage` has the same risk (R1451):** a mutant that only such a test would reach reads `no-coverage`. When a run has both, a
+  line beside the score says so, also when nothing survived. It has no caveat or field of its own.
+  - Some of these mutants name the test in their `failureNote`; the line counts them. The others carry no mark, because a test
+    that stopped early does not show what it would have reached.
+  - **Before you write a test for a `no-coverage` mutant,** look in `notRunAtBaseline` for one that already covers that code.
 
 ### `lethal explain report.json`: what it MEANS (checked)
 
@@ -1177,8 +1182,8 @@ database, and on `ForceResetLease`.
     the earlier run measured for the same instrumented source: the same tests, outcomes, start WorkDate
     and stored coverage. Any difference re-runs that batch (the warning `resume-across-restart` names
     it, once per batch, with both generations and ids). No saved baseline is reused in this mode.
-  - Kills and timeout kills are never carried: they are re-run, with the earlier killer tried first
-    (an ordering hint; it moves no verdict). `known-survivor`, no-coverage, error, degraded-window and
+  - Kills and timeout kills are never carried: they are re-run (with `--kill-ledger`, the earlier killer
+    is tried first). `known-survivor`, no-coverage, error, degraded-window and
     lost-batch rows never carry. A mutant a prior run stranded the tier on stays skipped (pass
     `--retry-stranded` to try it).
   - The report then carries the caveat `resumed-across-restart` (and a run that resumes that run keeps
@@ -1273,15 +1278,17 @@ mutant matched a survivor of the last run and no other `history-*` warning says 
 edit elsewhere: it leaves out survivors whose own procedure did not change. After any source edit, a survivor whose code stands
 twice in the same procedure name and file is run again. **After an edit to code that a skipped survivor calls, the old result may
 be wrong** (the same holds for a global or a table it uses): run without the flag before you trust the score (R474). After any change to the tests it skips nothing, because a
-new test is what might kill them. `--no-kill-ledger` (bcdev) can help in a first run where most mutants survive: the one measured
-pair, 318 mutants of one file, took 0.69 of the default's test time, but its kills took longer (R1235). Do not expect that figure elsewhere.
+new test is what might kill them.
 
-**A BC run can report `survived` for a mutant that your tests kill (R1412).** The default tries a procedure's earlier killers first. If one test leaves
-state that another test of the same codeunit fails on (a value in a single-instance codeunit, for example), that can put the failing test first; it then
-passes, and the mutant survives. Measured on BC on a fixture built for it: four of its 52 survivors were killed with `--no-kill-ledger`. Nobody has measured
-how often it happens in a real app. Until the default changes, `--no-kill-ledger` avoids this gap: every mutant's tests run in one fixed order, whatever was
-killed before. It does not promise more than that. The order is narrowest test first, then name, not the order your CI runs (R1235), so a kill that needs the
-declared order can still be missed, and a kill that rests on the default's own order becomes `survived`.
+**The order of a mutant's tests on BC (R1412).** Every mutant's tests run in one fixed order: the test that covers the least code first, then by
+name. Before R1412 the tests that had already killed a mutant in the same procedure ran first (the kill ledger). That order could hide a kill: in one test
+codeunit, test A leaves state behind (a value in a single-instance codeunit, for example) and test B fails only on that state. Once B had killed one mutant it
+ran before A, passed, and the next mutant was reported `survived`. Measured on BC on a fixture built for it: four of 52 survivors. Nobody has measured how often it
+happens in a real app. `--kill-ledger` brings the old order back, with the caveat `kill-ledger-on`. Three things to know:
+- **The fixed order is not your CI's order.** CI runs a codeunit's tests as they are declared, so a kill that needs that order can still be missed (R1235).
+- **A few mutants can move from killed to survived:** those whose killing test failed only because the old order ran another test before it.
+- **A one-time cost on upgrade.** The two orders never share verdicts. The first `--skip-known-survivors` run after the upgrade skips nothing. An unfinished
+  run from before it needs `--kill-ledger` to resume, and every other resume rule still applies. `lethal verify` always uses the fixed order on BC.
 
 **`--skip-known-survivors` checks each survivor's tests (R644).** A survivor ran only against the
 tests that passed at its run's baseline, and its row records them. After this session's baseline, a
@@ -1378,6 +1385,19 @@ Stated so a consumer does not read an absence as a finding.
   and a `Confirm` is raised to its handler. So a mutant behind `GuiAllowed` or a confirm wrapper can
   reach a different verdict on v3 than on bcdev. The console says so in its `GUI EXECUTION (al-runner
   v3)` line.
+- **A `killed` on al-runner v3 can be wrong when the killing test uses a page control that BC hides** (R1126, upstream #8333,
+  open). BC removes a control whose `ApplicationArea` the company's experience level (Essential, Premium) does not show, and
+  a `TestPage` then fails with `The field with ID = ... is not found on the page.` al-runner finds the control, so a test that
+  fails on BC is green on v3 and scores mutants. LethAL prints no warning for it.
+  - **Who is hit:** tests that open a page with controls in a Premium-only area, for example `Manufacturing`, or in your app's
+    own area that only Premium enables, while your company is Essential. In 86 projects these were 87 green tests and 5 kills,
+    nearly all in one Microsoft app. A test that sets the areas itself, through `Library - Application Area`, is not hit.
+  - **How to check a kill:** open its killing test. If it uses a `TestPage`, compare the control's `ApplicationArea` (its own,
+    else its group's or page's) with what your company shows.
+  - **The way out:** run that test on BC, without a mutant, outside LethAL (your CI or the AL Test Tool), in a company with the
+    experience level you support. If it fails with the text above, do not count its kills. Set the areas in the test, then
+    run LethAL again.
+  - **What does not help:** `--confirm-from` never re-checks a kill, and bcdev refuses a test that may open a `TestPage`.
 - `"alRunnerV3": { "noClient": true }` runs v3 without a client, as bcdev's path does (R-907). The
   report then records `executionContexts[].noClient: true` and prints the `NON-GUI EXECUTION` line, and
   `testMethods[].baselineFlagged` marks baseline passes al-runner flagged as resting on an unprobed

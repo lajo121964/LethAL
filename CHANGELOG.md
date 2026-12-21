@@ -13,6 +13,27 @@ each one, and [`ROADMAP.md`](ROADMAP.md) indexes them.
 
 ### Changed
 
+- **al-runner v3: the last window's order and known hangs are now the default** (R1468). With nothing set, `LETHAL_V3_UNIT_ORDER`
+  is `costliest-last-window` (below), and the known hangs come from the run's own results store (`--db`): its last finished run
+  before this one. With no store yet, or one that does not fit, one line says so and the run goes on without them; nothing is
+  refused. `LETHAL_V3_UNIT_ORDER=manifest` gives the old order, `LETHAL_V3_KNOWN_HANGS=off` reads no hangs, and a path there
+  still reads that store and refuses it by name if it does not fit. The order moves whole blocks only, never the tests inside a
+  mutant's walk, so it is designed not to change a verdict. Measured in full runs of one large project: the order alone and the
+  known hangs alone changed no verdict and no killing test, and most of the idle time at the end of the run was gone. A project
+  with few hangs gains little. A new line at the end of each mutant phase gives the idle lane
+  seconds after the lanes' last requests, so a run where the order stops helping shows it.
+- **On BC every mutant's tests now run in one fixed order; `--kill-ledger` brings the old order back** (R1412). The old default ran a procedure's earlier
+  killers first. That could put a test ahead of another test of its codeunit whose leftover state it needs to fail, and the mutant was reported `survived`.
+  In our own test project on BC, four mutants that a test can catch were reported `survived` until now; they are now `killed`. `lethal verify` changes too. What you lose: the two orders never share verdicts, so the first
+  `--skip-known-survivors` run skips nothing, and an unfinished older run needs `--kill-ledger` to resume (the identity scheme, below, can refuse it too). Some mutants can also move from killed to
+  survived, where the kill rested on the old order. `--no-kill-ledger` is the default and still accepted. al-runner-v3 does not change.
+  **Time:** measured on one area of a real app (173 mutants with covering tests, two runs an order): no verdict changed, and a mutant took 19 % less time in all. A kill took 2.7 times as long, because the killing test
+  comes later; a survivor was cheaper, because the old order often ran all its tests twice. So an app with many kills, and few survivors that ran twice, can take longer: up to about a tenth, by a replay of another area.
+- **al-runner v3: a third value of the opt-in setting `LETHAL_V3_UNIT_ORDER`** (R1447). With several lanes, a long run can end with most of them idle while one or two large blocks (one procedure's mutants each) finish.
+  `costliest-last-window` hands out the last window's blocks costliest first, and where packing is on, in packs of at most 32 entries. Blocks with the same estimated time go by their number of test runs (each mutant's tests, added up), larger first. A window is a share of the batch's work that LethAL plans together. With several lanes each batch says before its mutants start whether the setting applies: not with one window, and not under a time budget. The default stayed as it was then (it changed later, R1468, above). It costs no measurable extra CPU time: 0.4 % more a test on one part of a real app with 8 lanes, where two equal runs differ by 1.1 %. What it saves in full runs is in the R1468 entry above.
+- **al-runner v3: less waiting between requests on every lane but the first** (R1446). Before each request LethAL checks that the files are still the ones that were compiled. Every lane but the first works on a
+  copy, and the copy's file times were cut to whole milliseconds, so nearly all resources and packages in it were read and hashed again each time. Now each copy is compared by its bytes once, and after that with its own
+  sizes and times. A file changed later is still found, also when its modification time was put back, where the file system keeps a change time. Verdicts do not change.
 - **On a BC server, the refusal of a resume against another test app no longer says that its content must have changed** (PR-899, R1445). The same source, built again from a folder that lists its files in another order, also
   counts as another test app. The refusal and the `history-test-app-changed` warning now name both causes, and the refusal says how to resume where that is possible: publish the old package again. What is refused does not change.
 - **al-runner v3: an empty placeholder test no longer stops the run** (PR-892, R1434). al-runner reports no coverage for a green test when nothing ran in it or just before it. LethAL
@@ -122,6 +143,20 @@ each one, and [`ROADMAP.md`](ROADMAP.md) indexes them.
   anywhere inside such a procedure. The shape `repeat ... until NextRow() = 0` could otherwise run forever.
 
 ### Added
+
+- **al-runner v3: known hangs for the last window's order, `LETHAL_V3_KNOWN_HANGS=<earlier lethal.sqlite>`** (R1463). With
+  `LETHAL_V3_UNIT_ORDER=costliest-last-window`, a mutant that ran into the test time limit in the named store's last finished run
+  counts at its stored time there, so its block goes first in the last window instead of last, while the other lanes wait. It
+  matches by the identity `--resume` uses, so a mutant whose code changed since does not match. The order moves whole blocks
+  only, so no verdict changes. The store is opened read-only and never written. A store that does not fit (no finished run,
+  another identity scheme, missing columns) stops the run with a message that names it. Without the order it is not read and
+  changes nothing.
+
+- **al-runner v3: an opt-in two-step send, `LETHAL_V3_PREFETCH_STEPS=2`** (R1453). A mutant with 4 or more covering test codeunits first sends
+  the 2 that its walk asks for first, and the rest only if those gave no confirmed kill. A confirmed kill is a failing row, judged as the scorer
+  judges it, whose repeat check passed. A refusal, an error or a timeout never leaves anything out. The scorer does not change; a codeunit that was left out and is still
+  needed is asked for live. Off by default. On one large project no verdict changed, and on a part of it about 30 % fewer test runs were sent.
+  A project whose mutants have few covering codeunits gains little.
 
 - **A freeze watch: a run now sees sub-second task freezes that its suspend check cannot** (PR-658, R1336). A timer on
   its own thread fires every 50 ms. A firing 150 ms or more late counts as a freeze, as a failed suspend attempt

@@ -68,6 +68,7 @@ import {
   AlRunnerV3ServeFallbackWarmupError,
   CARRY_WALK_ENV,
   REACH_PRUNE_ENV,
+  UNIT_ORDER_ENV,
   V3_SINGLEINSTANCE_NOTE,
   readCarrySkip,
 } from "./al-runner-v3-backend";
@@ -345,6 +346,7 @@ import {
   zeroGreenIsolationRow,
 } from "./isolation-auto";
 import type { TestCodeunitShape } from "./isolation-shape";
+import { type KnownHangs, knownHangKeyOf } from "./known-hangs";
 import {
   assertMethodGuards,
   largeMethodSuspect,
@@ -405,11 +407,13 @@ import { nestedProjectWarning } from "./nested-project";
 import { checkObjectClashes, dependenciesOf } from "./object-clash";
 import { isRetrySafe, requiresUnsafeLatch } from "./operation-outcome";
 import {
+  LAST_WINDOW_PACK_ENTRIES,
   type LaneSink,
   type Latch,
   MAX_V3_WORKERS,
   OrderedCommit,
   ParallelStopError,
+  type V3UnitOrder,
   asParallelOwner,
   lanesNotice,
   orderUnitsCostliestFirst,
@@ -2191,6 +2195,8 @@ export interface SessionConfig {
    * shaped-survivor rechecks set it (`scaledRecheckBudget`); absent, the budget stays `timeBudgetSeconds`.
    */
   readonly rescaleTimeBudget?: (baselineSeconds: number) => number;
+  /** R1468: this is a recheck's nested session; its idle watch line says so, so the main run's line reads alone. */
+  readonly nestedRecheck?: true;
   /**
    * R955, test seam: registers the handler that spends the time budget on SIGTERM or SIGINT and
    * returns its remover (called when the session ends). Defaults to `registerProcessStopSignal`.
@@ -2224,15 +2230,14 @@ export interface SessionConfig {
    */
   readonly stopHungSessions?: boolean;
   /**
-   * PR-472 (R197, R1174), `--no-kill-ledger`, OPT-IN, bcdev only. `false` turns the kill ledger's
-   * test order off for the run: every mutant's covering tests go in the no-ledger order, so R1174's
-   * re-walk is never asked for. Verdicts may differ from the default in either direction: the flag
-   * uses one fixed order (narrowest first, then name), the same for every mutant and free of earlier
-   * kills; the default reorders by earlier kills. `killingTest` and the cost also move. Such a run neither lends to nor
-   * borrows from a default run (history, resume). Absent: today's ledger order. Any other backend
-   * refuses it by name.
+   * R1412, bcdev only. Absent or `false` (`--no-kill-ledger`): the FIXED order. Every mutant's covering tests
+   * go narrowest first, then by name, whatever was killed before. `true` (`--kill-ledger`): the kill ledger
+   * (R197), which puts a procedure's earlier killers first, with R1174's re-walk. The ledger can swap two tests
+   * of one codeunit, and state the first leaves can then hide a kill. A verdict can differ between the two orders in either
+   * direction, so they never lend to each other (history, resume). Neither is the codeunit's declared order,
+   * which CI runs (R1235). Any other backend refuses both values by name; al-runner-v3 always keeps the ledger.
    */
-  readonly killLedger?: false;
+  readonly killLedger?: boolean;
   /**
    * PR-466 (R1228, r5), `--tier-slowdown-stop`, OPT-IN, bcdev only. `true`: a tier-slowdown trigger STOPS the session
    * (a spent budget, the window dropped, resumable). Absent: the monitor only SHADOWS (an event and a report field,
@@ -4329,7 +4334,7 @@ interface ReuseRun {
 }
 
 /**
- * PR-847 (R1400): at a batch's end, whether its tier is known not to have slowed. When it is not, and nothing else made
+ * PR-847 (R1400): at a batch's end, whether it passed the slowdown check (its limits: R1450). When not, and nothing else made
  * the batch unclean (`othersClean`), the batch's files get no qualification, the queued evidence of an `unknown` batch goes
  * to the side file, and a warning says so. The caller stores nothing unless this returns true.
  */
@@ -5970,7 +5975,7 @@ function resolveResume(
     readonly otherRunnerBuild: string;
     readonly on: boolean;
   },
-  /** PR-472: the digest with `--no-kill-ledger` the other way, and this session's state of it; set only on bcdev. */
+  /** PR-472: the digest of the other test order (kill ledger or fixed), and this session's; set only on bcdev. */
   ledgerFlag?: { readonly otherFingerprint: string; readonly killLedgerOff: boolean },
   /** PR-466: the digest with `--tier-slowdown-stop` the other way, and this session's state of it; set only on bcdev. */
   slowdownFlag?: { readonly otherFingerprint: string; readonly stopOn: boolean },
@@ -6027,6 +6032,9 @@ function resolveResume(
           ledgerFlag !== undefined &&
           (row.runnerBuild === NO_KILL_LEDGER_BUILD_TAG) !== ledgerFlag.killLedgerOff
         ) {
+          // R1412: the site's own checks first. Every default run before R1412 is of the other order, and where another reason
+          // refuses the run too (its identity scheme, its symbols), "Pass --kill-ledger" would only lead to that refusal.
+          siteChecks();
           throw new KillLedgerResumeError(killLedgerResumeMessage(flag, ledgerFlag.killLedgerOff));
         }
         throw new Error(
@@ -6093,7 +6101,7 @@ function resolveResume(
             carryWalkResumeMessage(`--resume found run ${other}`, carryFlag.carryWalk),
           );
       }
-      // PR-472: likewise for an unfinished run recorded with `--no-kill-ledger` the other way.
+      // PR-472: likewise for an unfinished run recorded in the other test order.
       if (ledgerFlag !== undefined) {
         const other = cfg.store.findResumableRun({
           projectPath: cfg.projectDir,
@@ -6191,7 +6199,7 @@ function resolveResume(
         );
       }
       // R938: likewise for a v3 run recorded under another environment, or before it was recorded.
-      // PR-472: a bcdev `--no-kill-ledger` session also reaches this (its build is the "no-kill-ledger" tag, with no
+      // PR-472: a bcdev session in the fixed order also reaches this (its build is the "no-kill-ledger" tag, with no
       // environment tag), and finds nothing: the query skips a row whose build equals the session's.
       if (lendingSession?.runnerBuild !== undefined) {
         const otherEnv = cfg.store.unfinishedRunUnderOtherEnvironment({
@@ -6328,7 +6336,10 @@ function resolveResume(
       if (carryFlag !== undefined && row.configFingerprint === carryFlag.otherCarryFingerprint) {
         throw new CarryWalkError(carryWalkResumeMessage(`--resume-run ${id}`, carryFlag.carryWalk));
       }
-      if (ledgerFlag !== undefined && row.configFingerprint === ledgerFlag.otherFingerprint) {
+      // R1412: a run with no `carry_hidden` falls through to R442's refusal below: no flag makes it resumable.
+      const otherOrder =
+        ledgerFlag !== undefined && row.configFingerprint === ledgerFlag.otherFingerprint;
+      if (otherOrder && row.carryHidden !== null) {
         throw new KillLedgerResumeError(
           killLedgerResumeMessage(`--resume-run ${id}`, ledgerFlag.killLedgerOff),
         );
@@ -6344,7 +6355,7 @@ function resolveResume(
       ) {
         throw new Error(olderDefaultResumeMessage(`--resume-run ${id}`));
       }
-      if (row.configFingerprint !== configFingerprint) {
+      if (row.configFingerprint !== configFingerprint && !otherOrder) {
         throw new Error(
           `--resume-run ${id} was scoped differently from this session (--only/--tests-only/--exclude-test/--skip-known-survivors/selector ids/preprocessor symbols). Carrying its verdicts would report one scope's measurements as another's${
             row.configFingerprint === null
@@ -6407,18 +6418,16 @@ function resolveResume(
     message: `${
       restart !== undefined
         ? // PR-456: the restart wording. The numbers are CEILINGS: a survivor carries only when its batch's fresh baseline equals the prior run's.
-          `[lethal] --resume: reusing run ${priorRunId} across a server restart that lost the database (generation ${restart.priorGeneration} -> ${restart.generation}, database ${restart.priorDatabaseId} -> ${restart.databaseId}) — at most ${[...index.carryable.values()].filter((v) => v.verdict === "survived").length} survivor(s) may be carried, each only when its batch's fresh baseline equals the baseline run ${priorRunId} measured for the same instrumented source. ${[...index.carryable.values()].filter((v) => v.verdict === "killed" || v.verdict === "timeout-killed").length} prior kill(s) are NOT carried: they are re-run, and the prior killer is tried first (an ordering hint only; R197). Every batch is deployed and baselined fresh, and no baseline is reused (PR-456).`
+          `[lethal] --resume: reusing run ${priorRunId} across a server restart that lost the database (generation ${restart.priorGeneration} -> ${restart.generation}, database ${restart.priorDatabaseId} -> ${restart.databaseId}) — at most ${[...index.carryable.values()].filter((v) => v.verdict === "survived").length} survivor(s) may be carried, each only when its batch's fresh baseline equals the baseline run ${priorRunId} measured for the same instrumented source. ${[...index.carryable.values()].filter((v) => v.verdict === "killed" || v.verdict === "timeout-killed").length} prior kill(s) are NOT carried: they are re-run${ledgerFlag?.killLedgerOff === true ? " in the fixed test order" : ", and the prior killer is tried first (an ordering hint only; R197)"}. Every batch is deployed and baselined fresh, and no baseline is reused (PR-456).`
         : `[lethal] --resume: reusing run ${priorRunId} — ${index.carryable.size} mutant verdict(s) may be carried without re-executing.`
     }${
       // PR-456: in restart mode no kill is carried (the head above already says they are re-run and seeded).
-      // PR-472: with the ledger off, nothing seeds it.
-      restart === undefined && cfg.killLedger === false
-        ? " The kill ledger is off for this run (--no-kill-ledger): carried kills seed nothing, and every mutant's tests run in the no-ledger order (PR-472)."
-        : restart === undefined && seeds > 0
-          ? ` ${seeds} carried kill(s) may seed R197's kill ledger, so the remaining mutants' tests are ordered as in a fresh run (R1179).`
-          : ""
+      // R1412: in the fixed order (bcdev's default) there is no ledger to seed, so nothing is said of one.
+      restart === undefined && ledgerFlag?.killLedgerOff !== true && seeds > 0
+        ? ` ${seeds} carried kill(s) may seed R197's kill ledger, so the remaining mutants' tests are ordered as in a fresh run (R1179).`
+        : ""
     }${
-      restart === undefined && cfg.killLedger !== false && noSeed > 0
+      restart === undefined && ledgerFlag?.killLedgerOff !== true && noSeed > 0
         ? ` ${noSeed} carried kill(s) will not seed it: their killing test names no single covering test of this session (R1179).`
         : ""
     }${
@@ -6629,7 +6638,7 @@ interface BatchScope {
   /** PR-301: `--stop-hung-sessions` for this session, so an overrun's quarantine note can name it when
    *  off. Absent where the caller has no such setting (named mutants): unknown, and the note is silent. */
   readonly stopHungSessions?: boolean;
-  /** PR-472: `--no-kill-ledger` for this session; see `SessionConfig.killLedger`. */
+  /** The fixed test order for this session; see `SessionConfig.killLedger`. */
   readonly killLedgerOff?: boolean;
   /** PR-606: see `SessionConfig.bcReachPrune`. */
   readonly bcReachPrune?: BcReachPruneSettings;
@@ -7406,11 +7415,11 @@ function lostBatchNote(safety: SessionSafety): string {
  */
 export class NoMutableLinesError extends Error {}
 
-/** PR-472: `--no-kill-ledger` on a backend that is not bcdev. Extends `Error` directly. */
+/** PR-472: `--kill-ledger` or `--no-kill-ledger` on a backend that is not bcdev. Extends `Error` directly. */
 export class KillLedgerFlagBackendError extends Error {
-  constructor(backendKind: string) {
+  constructor(backendKind: string, killLedger: boolean) {
     super(
-      `kill-ledger-flag-backend: --no-kill-ledger is for the bcdev backend only (R1174's re-walk exists only there); this run's backend is ${backendKind}. Drop the flag.`,
+      `kill-ledger-flag-backend: ${killLedger ? "--kill-ledger" : "--no-kill-ledger"} is for the bcdev backend only (only there can the test order be chosen); this run's backend is ${backendKind}. Drop the flag.`,
     );
     this.name = "KillLedgerFlagBackendError";
   }
@@ -8682,6 +8691,7 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
   if (scope.parallel !== undefined) {
     await runMutantsParallel({ ...mutantLoopArgs, ...scope.parallel });
   } else {
+    backend.prefetchStepsOff?.("one worker sends no packed requests");
     await runMutantsOnBackend({ ...mutantLoopArgs, backend });
   }
   warmReplayCache.finish();
@@ -8692,7 +8702,7 @@ async function scoreBatch(scope: BatchScope, input: ScoreBatchInput): Promise<Sc
     !attestation.suspect &&
     store.degradedWindowOf(runId) === null &&
     scope.timeBudget?.reached === undefined;
-  // PR-847 (R1400): and only when the tier is known not to have slowed; "the monitor did not trigger" is not that.
+  // PR-847 (R1400): and only when it passed the slowdown check; "the monitor did not trigger" is not that.
   const tierOk = tierAllowsStoring(scope, prune, toExecute, batchIdx, batchClean);
   if (prune?.reuse !== undefined) reuseFlush(prune.reuse, batchClean && tierOk);
   // PR-671 §2: a seeding run qualifies files only if every batch had its lineage, reuse stayed on and the batch was clean.
@@ -9420,9 +9430,11 @@ async function runSessionBody(
     cfg.mutantTimeoutMs ?? MIN_MUTANT_BUDGET_MS,
     cfg.baselineTimeoutMs ?? BASELINE_TIMEOUT_DEFAULT,
   );
-  // PR-472: refused by name before any run on a backend that never re-walks.
-  if (cfg.killLedger === false && !isBcdev(caps.kind))
-    throw new KillLedgerFlagBackendError(caps.kind);
+  // PR-472: refused by name before any run on a backend whose test order cannot be chosen.
+  if (cfg.killLedger !== undefined && !isBcdev(caps.kind))
+    throw new KillLedgerFlagBackendError(caps.kind, cfg.killLedger);
+  // R1412: bcdev's fixed test order, the default there. Part of the digest, of what lends, and of every walk.
+  const ledgerOffOn = isBcdev(caps.kind) && cfg.killLedger !== true;
   // PR-479: a bcdev-client run is never mixed with another backend's runs, and switches no method off. Each is
   // refused by name before any backend call.
   if (isBcdevClient(caps.kind)) {
@@ -9538,6 +9550,12 @@ async function runSessionBody(
       baselineMsSoFar += e.elapsedMs;
       onBaselineLeft.rescale?.(baselineMsSoFar / 1000);
     },
+    // R1468: the default order's watch line, naming the session it measured
+    createTailIdleWatch(
+      monoNow,
+      (line) => console.warn(line),
+      cfg.nestedRecheck === true ? "a recheck's nested session" : "the main session",
+    ),
     // PR-252: a suspend is seen at the next event (ponytail: no timer; events are frequent in a run).
     () => {
       const s = suspendWatch.sample();
@@ -10254,7 +10272,7 @@ async function runSessionBody(
     runnerBuild:
       v3Build !== undefined
         ? lendingRunnerBuild(cfg.backend, v3Build)
-        : cfg.killLedger === false // PR-472: bcdev only (refused elsewhere); a default run stays undefined
+        : ledgerOffOn // PR-472: the fixed order records the tag; a ledger run stays undefined
           ? NO_KILL_LEDGER_BUILD_TAG
           : undefined,
   };
@@ -10367,8 +10385,6 @@ async function runSessionBody(
   // PR-347: `refusedCutTail` (PR-297) is on unless `false`; the key is in the digest only when on. A backend with no such
   // getter (every other backend) has `undefined` here and never gets the key or the cross-flag search.
   const cutTailOn = cfg.backend.refusedCutTail === true;
-  // PR-472: `--no-kill-ledger` (bcdev only, checked above); in the digest only when on.
-  const ledgerOffOn = cfg.killLedger === false;
   // PR-466: `--tier-slowdown-stop` (bcdev only, checked above); in the digest only when on.
   const slowdownStopOn = cfg.tierSlowdownStop === true;
   const fingerprintWith = (
@@ -10468,7 +10484,7 @@ async function runSessionBody(
           on: cutTailOn,
         }
       : undefined,
-    // PR-472: bcdev only; the flag is refused elsewhere.
+    // PR-472: bcdev only; the flags are refused elsewhere.
     isBcdev(caps.kind)
       ? {
           otherFingerprint: fingerprintWith(reachPrune, carryWalk, cutTailOn, !ledgerOffOn),
@@ -11003,12 +11019,12 @@ async function runSessionBody(
     });
   }
   // PR-472: the warning code is the caveat `buildReport` raises from it.
-  if (cfg.killLedger === false) {
+  if (cfg.killLedger === true) {
     emit({
       type: "warning",
-      code: "kill-ledger-off" satisfies Caveat,
+      code: "kill-ledger-on" satisfies Caveat,
       message:
-        "--no-kill-ledger is on: covering tests run in the no-ledger order, so R1174's re-walk is not needed, but a kill can take more tests to reach. Verdicts may differ from the default in either direction: this run uses one fixed order (narrowest first, then name), the same for every mutant and free of earlier kills; the default reorders by earlier kills. killingTest and cost also move. History, --resume and snapshots are not shared with a default run (PR-472).",
+        "--kill-ledger is on: a procedure's earlier killers run first, so the order of a mutant's tests depends on earlier kills. That can put a test ahead of another test of its own codeunit whose leftover state it needs to fail, and the mutant is then reported as survived (R1412). Verdicts may differ from the default in either direction. History, --resume and snapshots are not shared with a default run.",
     });
   }
   emit({ type: "phase-left", phase: "generate", elapsedMs: generateMutationSetMs });
@@ -11483,7 +11499,8 @@ async function runSessionBody(
     const scope: BatchScope = {
       stopHungSessions: cfg.stopHungSessions === true,
       // PR-479: the ledger (R197) and R1174's re-walk are off on bcdev-client: every mutant runs every codeunit.
-      killLedgerOff: cfg.killLedger === false || isBcdevClient(caps.kind),
+      // R1412: off on bcdev too, unless `--kill-ledger` asks for it.
+      killLedgerOff: ledgerOffOn || isBcdevClient(caps.kind),
       ...(cfg.bcReachPrune !== undefined ? { bcReachPrune: cfg.bcReachPrune } : {}),
       ...(cfg.bcReachPrune?.mode === "on" ? { sourceFiles: sourceSnapshot } : {}),
       ...(reuseRun !== undefined ? { reuseMemo: new Map(), reuseRun } : {}), // PR-653 (M1: `off` is the run-level flag a mismatch sets)
@@ -13077,7 +13094,8 @@ async function runSessionBody(
                 // Its prior killer goes into R197's ledger FIRST, as an ordering hint only (D6). A
                 // seeded killer moves no verdict (R577 reproduces the kill live).
                 restartKillsRerun += 1;
-                if (d.seed !== undefined) {
+                // R1412: the fixed order has no ledger, so nothing is seeded or reported as tried first.
+                if (d.seed !== undefined && !ledgerOffOn) {
                   seedKill(killLedger, m, d.seed);
                   restartSeeded += 1;
                 }
@@ -14293,6 +14311,8 @@ async function runNamedMutantsBody(
       emit,
       outcomes,
       killLedger: newKillLedger(),
+      // R1412: verify has no flag; on bcdev its tests run in the same fixed order as a default run's.
+      killLedgerOff: isBcdev(caps.kind),
       testCosts: new Map(),
       sessionReuse: { warned: false },
       groupRuns,
@@ -15015,7 +15035,7 @@ function carryWalkResumeMessage(subject: string, nowOn: boolean): string {
   return `carry-walk-resume-refused: ${subject} was recorded with ${CARRY_WALK_ENV} ${nowOn ? "off" : "on, or before the knob existed"}, and this session has it ${nowOn ? "on" : "off"}. A survivor scored with the carry walk must never be carried into a run without it as an ordinary one (PR-340). Set the knob as that run had it, or drop the resume flag to run from scratch.`;
 }
 
-/** PR-472: a resume or lend across a change of `--no-kill-ledger`. Extends `Error` directly. */
+/** PR-472: a resume or lend across the two test orders (kill ledger, fixed). Extends `Error` directly. */
 export class KillLedgerResumeError extends Error {
   constructor(message: string) {
     super(message);
@@ -15024,7 +15044,7 @@ export class KillLedgerResumeError extends Error {
 }
 
 function killLedgerResumeMessage(subject: string, nowOff: boolean): string {
-  return `kill-ledger-resume-refused: ${subject} was recorded with --no-kill-ledger ${nowOff ? "off" : "on"}, and this session has it ${nowOff ? "on" : "off"}. A kill or survivor scored in one order must never be carried into a run with the other (PR-472). Pass the flag as that run had it, or drop the resume flag to run from scratch.`;
+  return `kill-ledger-resume-refused: ${subject} was recorded ${nowOff ? "with the kill ledger on (the default before R1412)" : "in the fixed test order (the default)"}, and this session has it ${nowOff ? "off" : "on (--kill-ledger)"}. A kill or survivor scored in one order must never be carried into a run with the other (PR-472). ${nowOff ? "Pass --kill-ledger" : "Drop --kill-ledger"} to continue that run, or drop the resume flag to run from scratch.`;
 }
 
 /** PR-466: a resume across a change of `--tier-slowdown-stop`. Extends `Error` directly. */
@@ -18172,12 +18192,15 @@ async function runMutantsOnBackend(callArgs: RunMutantsArgs): Promise<void> {
     // PR-599: this mutant's `costMs`, the first walk's added on a re-walk (review 3). Review 1: a mutant that got a
     // prefetch share was answered from that prefetch (al-runner-v3), so its covering rows' time is already inside
     // `prefetch`: `covering` is 0 there, never counted twice. (A mutant served partly from a prefetch and partly live
-    // loses its live part from `covering`; named, rare.) `durationMs` is unchanged.
+    // loses its live part from `covering`; named, rare. R1453: not what two steps left out of the prefetch. On a re-walk
+    // that part is already in the first walk's.) `durationMs` is unchanged.
     const costOf = (coveringMs: number): MutantCostMs => {
       const prefetch = Math.round(prefetchShare.get(m.mutantId) ?? 0);
       const prior = rw.cur?.id === m.mutantId ? rw.cur.prior : undefined;
+      const liveMs =
+        prior === undefined ? Math.round(args.backend.leftOutOf?.(m.mutantId)?.liveMs ?? 0) : 0;
       return {
-        covering: (prefetch > 0 ? 0 : coveringMs) + (prior?.covering ?? 0),
+        covering: (prefetch > 0 ? liveMs : coveringMs) + (prior?.covering ?? 0),
         warmReplay: Math.round(extraMs.warmReplay + (prior?.warmReplay ?? 0)),
         reproduce: Math.round(extraMs.reproduce + (prior?.reproduce ?? 0)),
         confirm: Math.round(extraMs.confirm + (prior?.confirm ?? 0)),
@@ -20185,6 +20208,27 @@ function prefetchPlans(
 }
 
 /**
+ * R1453: `prefetchPlans` with each mutant's tests also in the walk's order without kill counts (the real counts are not
+ * final when the request goes out). `refs` keeps its order: the batched kill pairs take its first failing test.
+ */
+export function prefetchPlansWithOrder(
+  args: Pick<RunMutantsArgs, "mutants" | "perMutantTests" | "memberCountsByTest" | "addedByStart">,
+): { mutantId: string; refs: readonly TestMethodRef[]; order: readonly TestMethodRef[] }[] {
+  return args.mutants.flatMap((m) =>
+    prefetchPlans({ ...args, mutants: [m] }).map((p) => ({
+      ...p,
+      order: orderCoveringTests(
+        p.refs,
+        m,
+        newKillLedger(),
+        args.memberCountsByTest,
+        args.addedByStart?.get(m.mutantId),
+      ),
+    })),
+  );
+}
+
+/**
  * PR-599 (R1300): one prefetch request's wall, shared over the mutants it served by their test-call count (a mutant
  * with 10 covering tests carries twice the share of one with 5), into `share`. A request that served none charges
  * nobody.
@@ -20220,10 +20264,14 @@ async function runMutantsParallel(
       noteWindows?: (sizes: readonly number[]) => void;
       /** PR-241: the pack cap in entries (`LETHAL_V3_PACK_ENTRIES`), or undefined = off. */
       packEntryCap?: () => number | undefined;
-      /** PR-281: `costliest` (`LETHAL_V3_UNIT_ORDER=costliest`, opt-in) orders units costliest first under the split; absent or `manifest` keeps the manifest order. */
-      unitOrder?: () => "costliest" | "manifest";
+      /** PR-281: `LETHAL_V3_UNIT_ORDER` (opt-in): `costliest` orders units costliest first under the split, `costliest-last-window` (R1447) in the last window only; absent or `manifest` keeps the manifest order. */
+      unitOrder?: () => V3UnitOrder;
+      /** R1463: hangs of an earlier run (`LETHAL_V3_KNOWN_HANGS`), read only under `costliest-last-window`; absent or undefined: none. */
+      knownHangs?: () => KnownHangs | undefined;
       /** PR-592: the split look-ahead in windows (`LETHAL_V3_LOOKAHEAD`; Infinity: no bound); absent: 1. */
       lookAheadWindows?: () => number;
+      /** R1453: the two-step send (`LETHAL_V3_PREFETCH_STEPS`), or undefined = off. Only a packed prefetch uses it. */
+      prefetchSteps?: () => 2 | "count" | undefined;
       /** PR-644: TEST-ONLY window cap a lane, in test methods (`LETHAL_V3_TEST_WINDOW_METHODS`); undefined: production. */
       testWindowMethods?: () => number | undefined;
       /** PR-241: the entries a unit's plans would send. */
@@ -20279,6 +20327,15 @@ async function runMutantsParallel(
   // stop must lose at most one window's request (`budgeted`, above), never a packed one.
   const packCap = split && !budgeted ? owner.packEntryCap?.() : undefined;
   const packOn = packCap !== undefined && owner.prefetchEntryCount !== undefined;
+  const stepsOn = owner.prefetchSteps?.() !== undefined; // R1453: read in the packed prefetch alone
+  if (!packOn)
+    owner.prefetchStepsOff?.(
+      !budgeted
+        ? "requests are not packed"
+        : args.timeBudget?.internal === true
+          ? "the recheck runs under its own time budget, where requests are not packed"
+          : "requests are not packed under --time-budget",
+    );
   // PR-395 (R1200): the pack notice is said HERE, where the decision is made. It used to be printed by the
   // backend whenever the cap was set, so a budgeted run said "pack-entries 64" while running unpacked.
   const askedCap = split ? owner.packEntryCap?.() : undefined;
@@ -20357,19 +20414,54 @@ async function runMutantsParallel(
     // PR-281: under the split, the costliest scope first inside each window (the idle tail of the last
     // scopes). Whole units only: no scope's internal order moves, so no verdict does. `manifest` keeps today's.
     let queued = [...units.values()];
-    if (split && owner.unitOrder?.() === "costliest") {
-      const model = costModelOf(owner, args.measuredDuration, args.fallbackTimeoutMs);
-      const totals = codeunitTotals(model.baselineDuration);
+    const unitOrder = split ? (owner.unitOrder?.() ?? "manifest") : "manifest";
+    const windowOf = (u: readonly MutantManifestEntry[]): number =>
+      windowOfMutant.get(u[0]?.mutantId ?? "") ?? 0;
+    const lastWindow = windows.length - 1;
+    // R1447: the last window only. A budget wants answers before the costliest scopes, and with one window the
+    // "last" is the whole run: every record would wait for it (PR-121a). Said before the queue, so a run that fails shows it too.
+    let tailOn = false;
+    // R1463: a mutant that hung in an earlier run costs its stored time there, as this run's baseline cannot see it.
+    const hangs = unitOrder === "costliest-last-window" ? owner.knownHangs?.() : undefined;
+    if (unitOrder === "costliest-last-window") {
+      const tail = queued.filter((u) => windowOf(u) === lastWindow);
+      const why =
+        budgeted && args.timeBudget?.internal === true
+          ? "off under the recheck's own time budget"
+          : budgeted
+            ? "off under --time-budget"
+            : windows.length < 2
+              ? "off, this batch has one window"
+              : tail.length < 2
+                ? `no effect, the last of ${windows.length} windows has ${tail.length} block(s)`
+                : undefined;
+      tailOn = why === undefined;
+      const methods = windowMethodsTotal(tail.flat(), args.perMutantTests, windowCostModel);
+      console.warn(
+        `[lethal] al-runner-v3 unit order costliest-last-window, batch ${args.batchIndex + 1}: ${why ?? `in force, the ${tail.length} blocks of the last of ${windows.length} windows (${methods} test methods) go out costliest first${packCap !== undefined && packOn ? `, in packs of at most ${Math.min(LAST_WINDOW_PACK_ENTRIES, packCap)} entries` : ""}`}${hangs !== undefined ? `; known hangs: ${hangs.byKey.size} read from run ${hangs.runId} (ended ${hangs.finishedAt}) of ${hangs.path}, ${tail.flat().filter((m) => (args.perMutantTests.get(m.mutantId)?.length ?? 0) > 0 && hangs.byKey.has(knownHangKeyOf(m))).length} in this last window${tailOn ? "" : ", not used"} (R1463)` : ""} (R1447; the default since R1468, ${UNIT_ORDER_ENV}=manifest turns it off)`,
+      );
+    }
+    if (unitOrder === "costliest" || tailOn) {
+      const totals = codeunitTotals(windowCostModel.baselineDuration);
       queued = orderUnitsCostliestFirst(
         queued,
-        (u) => windowOfMutant.get(u[0]?.mutantId ?? "") ?? 0,
+        windowOf,
         (u) =>
-          u.reduce((sum, m) => {
-            const refs = args.perMutantTests.get(m.mutantId);
-            return refs === undefined || refs.length === 0
-              ? sum
-              : sum + mutantCost(refs, model, totals).ms;
-          }, 0),
+          unitOrder === "costliest" || windowOf(u) === lastWindow
+            ? u.reduce((sum, m) => {
+                const refs = args.perMutantTests.get(m.mutantId);
+                if (refs === undefined || refs.length === 0) return sum;
+                const est = mutantCost(refs, windowCostModel, totals).ms;
+                const hung = tailOn ? hangs?.byKey.get(knownHangKeyOf(m)) : undefined;
+                return sum + Math.max(est, hung ?? 0);
+              }, 0)
+            : 0,
+        // R1447: a test can measure 0 ms (al-runner reports whole milliseconds, R934) but still costs its run: blocks of equal
+        // time go by their test methods.
+        (u) =>
+          tailOn && windowOf(u) === lastWindow
+            ? windowMethodsTotal(u, args.perMutantTests, windowCostModel)
+            : 0,
       );
     }
     const ran = await runScopeQueue({
@@ -20419,13 +20511,20 @@ async function runMutantsParallel(
       ...(packOn && packCap !== undefined
         ? {
             pack: {
-              fits: (batch: readonly (readonly MutantManifestEntry[])[]) =>
-                batch.length === 1 ||
-                batch.reduce(
+              fits: (batch: readonly (readonly MutantManifestEntry[])[]) => {
+                if (batch.length === 1) return true;
+                // R1447: the reordered window ends in its smallest blocks; a full pack of them would be the last big piece again.
+                const inTail = (u: readonly MutantManifestEntry[] | undefined): boolean =>
+                  tailOn && u !== undefined && windowOf(u) === lastWindow;
+                const tail = inTail(batch.at(-1));
+                if (tail !== inTail(batch[0])) return false;
+                const entries = batch.reduce(
                   (n, u) =>
                     n + (owner.prefetchEntryCount?.(prefetchPlans({ ...args, mutants: u })) ?? 0),
                   0,
-                ) <= packCap,
+                );
+                return entries <= (tail ? Math.min(LAST_WINDOW_PACK_ENTRIES, packCap) : packCap);
+              },
               prefetch: async (
                 k: number,
                 batch: readonly (readonly MutantManifestEntry[])[],
@@ -20435,14 +20534,22 @@ async function runMutantsParallel(
                 if (backend === undefined) throw new Error(`runMutantsParallel: no lane ${k}`);
                 if (backend.prefetchMutants === undefined || sink.closed || args.safety.isUnsafe)
                   return;
-                const per = batch.map((u) => prefetchPlans({ ...args, mutants: u }));
+                const plansOf = stepsOn ? prefetchPlansWithOrder : prefetchPlans;
+                const per = batch.map((u) => plansOf({ ...args, mutants: u }));
                 try {
                   const t0 = costNow();
                   await backend.prefetchMutants(per.flat(), {
                     ...prefetchOpts,
                     unitSizes: per.map((p) => p.length),
                   });
-                  chargePrefetch(prefetchShareMs, per.flat(), costNow() - t0); // PR-599
+                  // R1453: a mutant is charged for what was sent, not for a step 2 that was left out.
+                  const sent = per.flat().map((p) => {
+                    const left = backend.leftOutOf?.(p.mutantId)?.codeunits;
+                    return left === undefined
+                      ? p
+                      : { ...p, refs: p.refs.filter((r) => !left.has(r.codeunitId)) };
+                  });
+                  chargePrefetch(prefetchShareMs, sent, costNow() - t0); // PR-599
                 } catch (err) {
                   commit.fail(batch[0]?.[0]?.mutantId, err);
                   throw err;
@@ -21699,4 +21806,32 @@ export function record(
     });
   }
   return mutantRowId;
+}
+
+/**
+ * R1468's watch line, now that the last window's order is the default: at each mutant phase's end, the idle lane
+ * seconds after the lanes' last requests, as R1447 measured them (the phase's end minus each lane's last timed
+ * request, summed). A request's event comes when it ends. Printed only when the phase timed any request.
+ */
+export function createTailIdleWatch(
+  now: () => number = monoNow,
+  warn: (line: string) => void = (line) => console.warn(line),
+  session = "the main session",
+): (e: RunEvent) => void {
+  let lastByLane: Map<number, number> | undefined;
+  return (e) => {
+    if (e.type === "phase-entered" && e.phase === "mutants") lastByLane = new Map();
+    else if (e.type === "serve-request-timed" && lastByLane !== undefined)
+      lastByLane.set(e.lane, now());
+    else if (e.type === "phase-left" && e.phase === "mutants" && lastByLane !== undefined) {
+      const end = now();
+      const lanes = [...lastByLane.values()];
+      lastByLane = undefined;
+      if (lanes.length === 0) return;
+      const idleS = lanes.reduce((sum, t) => sum + (end - t), 0) / 1000;
+      warn(
+        `[lethal] al-runner-v3 idle at the end of the mutant phase of ${session}: ${Math.round(idleS)} lane second(s) after the lanes' last requests, over ${lanes.length} lane(s) (R1468's watch line: two full runs over 600 bring the last window's order back for review)`,
+      );
+    }
+  };
 }
